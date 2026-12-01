@@ -351,15 +351,14 @@ impl BaseDocument {
     }
 
     pub fn flush_styles_to_layout(&mut self, node_id: usize) {
-        // Clear all previous stacking contexts across the slab before rebuilding
-        // them for the live layout tree. Nodes that became `display: none`,
-        // stopped being stacking-context roots, or were detached from the
-        // document would otherwise retain stale `HoistedPaintChildren` pointing
-        // to freed slab keys (panicking in `place_hoisted_boxes` / `compute_content_size`)
-        // or double-paint hoisted children.
-        for (_, node) in self.nodes.iter_mut() {
-            node.stacking_context = None;
+        // Clear previously populated stacking contexts before rebuilding them
+        // for the live layout tree in O(K) instead of scanning the entire slab.
+        for id in self.hoisted_stacking_roots.drain(..) {
+            if let Some(node) = self.nodes.get_mut(id) {
+                node.stacking_context = None;
+            }
         }
+        self.has_container_query_nodes = false;
         self.flush_styles_to_layout_impl(node_id, None);
     }
 
@@ -387,6 +386,18 @@ impl BaseDocument {
             let Some(style) = primary_styles else {
                 return;
             };
+
+            if !self.has_container_query_nodes
+                && style
+                    .get_box()
+                    .clone_container_type()
+                    .intersects(
+                        style::values::computed::ContainerType::SIZE
+                            | style::values::computed::ContainerType::INLINE_SIZE,
+                    )
+            {
+                self.has_container_query_nodes = true;
+            }
 
             node.style = crate::stylo_bridge::to_taffy_style(style);
             node.display_constructed_as = style.clone_display();
@@ -525,8 +536,11 @@ impl BaseDocument {
                 );
             }
 
-            // Sort layout_children
-            if is_flex_or_grid {
+            // Sort layout_children (skip trivial 0/1-child lists or uniform `order: 0`)
+            if is_flex_or_grid
+                && children.len() > 1
+                && children.iter().any(|&id| self.nodes[id].order() != 0)
+            {
                 children.sort_by(|left, right| {
                     let left_node = self.nodes.get(*left).unwrap();
                     let right_node = self.nodes.get(*right).unwrap();
@@ -576,32 +590,48 @@ impl BaseDocument {
                 }
             }
 
-            // Sort paint_children
-            paint_children.sort_by(|left, right| {
-                let left_node = self.nodes.get(*left).unwrap();
-                let right_node = self.nodes.get(*right).unwrap();
-                node_to_paint_order(left_node, is_flex_or_grid)
-                    .cmp(&node_to_paint_order(right_node, is_flex_or_grid))
-            });
+            // Sort paint_children only when multiple items are out of paint order
+            // (avoids O(N log N) `primary_styles()` locks on the common ordered case).
+            if paint_children.len() > 1 {
+                let mut prev = node_to_paint_order(&self.nodes[paint_children[0]], is_flex_or_grid);
+                let mut sorted = true;
+                for &id in &paint_children[1..] {
+                    let cur = node_to_paint_order(&self.nodes[id], is_flex_or_grid);
+                    if cur < prev {
+                        sorted = false;
+                        break;
+                    }
+                    prev = cur;
+                }
+                if !sorted {
+                    let nodes = &self.nodes;
+                    paint_children.sort_by_cached_key(|&id| {
+                        node_to_paint_order(&nodes[id], is_flex_or_grid)
+                    });
+                }
+            }
 
             // Put children back
             *self.nodes[node_id].layout_children.borrow_mut() = Some(children);
         }
 
         if let Some(parent_stacking_context) = parent_stacking_context {
-            let position = self.nodes[node_id].final_layout.location;
-            let scroll_offset = self.nodes[node_id].scroll_offset;
-            for hoisted in stacking_context.children.iter_mut() {
-                hoisted.position.x += position.x - scroll_offset.x as f32;
-                hoisted.position.y += position.y - scroll_offset.y as f32;
+            if !stacking_context.children.is_empty() {
+                let position = self.nodes[node_id].final_layout.location;
+                let scroll_offset = self.nodes[node_id].scroll_offset;
+                for hoisted in stacking_context.children.iter_mut() {
+                    hoisted.position.x += position.x - scroll_offset.x as f32;
+                    hoisted.position.y += position.y - scroll_offset.y as f32;
+                }
+                parent_stacking_context
+                    .children
+                    .append(&mut stacking_context.children);
             }
-            parent_stacking_context
-                .children
-                .extend(stacking_context.children.iter().cloned());
-        } else {
-            stacking_context.sort();
-            stacking_context.compute_content_size(self);
+        } else if !new_stacking_context.children.is_empty() {
+            new_stacking_context.sort();
+            new_stacking_context.compute_content_size(self);
             self.nodes[node_id].stacking_context = Some(Box::new(new_stacking_context));
+            self.hoisted_stacking_roots.push(node_id);
         }
     }
 }

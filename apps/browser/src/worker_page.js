@@ -2,9 +2,10 @@
 // its own (worker.rs). Messages cross as clones (clone.js); the event bridge
 // hands the page what its workers sent (`__zippWorkerDeliver`) when the window
 // next wakes.
-var __zippWorkerDeliver;
-var Worker = (function () {
+(function () {
   "use strict";
+  if (globalThis.__zippWorkerPageInstalled) return;
+  globalThis.__zippWorkerPageInstalled = true;
   var workers = {};
   function Worker(url, options) {
     if (!(this instanceof Worker)) throw new TypeError("Worker constructor: 'new' is required");
@@ -48,7 +49,7 @@ var Worker = (function () {
     }
     return true;
   };
-  __zippWorkerDeliver = function (id, kind, payload) {
+  globalThis.__zippWorkerDeliverImpl = function (id, kind, payload) {
     var worker = workers[id];
     if (!worker) return;
     var event = { type: kind, target: worker, currentTarget: worker, preventDefault: function () {}, stopPropagation: function () {} };
@@ -64,8 +65,6 @@ var Worker = (function () {
     }
     worker.dispatchEvent(event);
   };
-  return Worker;
+  globalThis.Worker = Worker;
+  if (typeof window !== "undefined" && window !== globalThis) window.Worker = Worker;
 })();
-window.Worker = Worker;
-var structuredClone = function (v) { return __zippClone.decode(__zippClone.encode(v)); };
-window.structuredClone = structuredClone;

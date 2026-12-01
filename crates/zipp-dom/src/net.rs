@@ -49,8 +49,8 @@ use crate::{document::DocumentEvent, util::ImageType};
 /// A loaded resource, ready to be applied to the document.
 #[derive(Clone, Debug)]
 pub enum Resource {
-    /// A decoded raster image with its type, dimensions, and raw RGBA8 pixel data.
-    Image(ImageType, u32, u32, Arc<Vec<u8>>),
+    /// A decoded raster image with its type, dimensions, raw RGBA8 pixel data, and opacity flag.
+    Image(ImageType, u32, u32, Arc<Vec<u8>>, bool),
     /// A parsed SVG tree (requires the `svg` feature).
     #[cfg(feature = "svg")]
     Svg(ImageType, Arc<usvg::Tree>),
@@ -646,6 +646,46 @@ pub(crate) fn dispatch_font_face(
     );
 }
 
+/// Like [`fetch_font_face`], but only scans `nodes` for codepoints if the
+/// stylesheet actually contains at least one `@font-face` rule.
+/// Returns `true` if `nodes` was scanned (so the caller can clear `text_content_dirty`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fetch_font_face_for_nodes(
+    tx: Sender<DocumentEvent>,
+    doc_id: usize,
+    node_id: Option<usize>,
+    sheet: &Stylesheet,
+    network_provider: &Arc<dyn NetProvider>,
+    shell_provider: &Arc<dyn ShellProvider>,
+    read_guard: &SharedRwLockReadGuard,
+    seen_fonts: Option<&mut HashSet<(String, Option<String>)>>,
+    nodes: &slab::Slab<crate::Node>,
+    deferred: Option<&mut Vec<DeferredFontFace>>,
+) -> bool {
+    let has_font_face = sheet
+        .contents(read_guard)
+        .rules(read_guard)
+        .iter()
+        .any(|rule| matches!(rule, CssRule::FontFace(_)));
+    if !has_font_face {
+        return false;
+    }
+    let codepoints = DocCodepoints::from_nodes(nodes);
+    fetch_font_face(
+        tx,
+        doc_id,
+        node_id,
+        sheet,
+        network_provider,
+        shell_provider,
+        read_guard,
+        seen_fonts,
+        Some(&codepoints),
+        deferred,
+    );
+    true
+}
+
 /// Scans a stylesheet for `@font-face` rules and fetches the fonts they reference
 /// whose `unicode-range` intersects the document's text (deferring unmatched
 /// subsets like Cyrillic/Greek/Vietnamese on Latin-only pages).
@@ -779,13 +819,16 @@ pub(crate) fn fetch_font_face(
 // Image handling
 // ---------------------------------------------------------------------------
 
-type DecodedRaster = (u32, u32, Arc<Vec<u8>>);
+type DecodedRaster = (u32, u32, Arc<Vec<u8>>, bool, u64);
 const MAX_DECODED_IMAGES: usize = 64;
 const MAX_DECODED_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_DECODED_IMAGE_DIM: u32 = 16_384;
+const MAX_DECODED_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
 
 struct DecodedImageCache {
     entries: HashMap<(String, usize, u64), DecodedRaster>,
     total_bytes: usize,
+    clock: u64,
 }
 
 fn decoded_image_cache() -> &'static Mutex<DecodedImageCache> {
@@ -794,22 +837,63 @@ fn decoded_image_cache() -> &'static Mutex<DecodedImageCache> {
         Mutex::new(DecodedImageCache {
             entries: HashMap::new(),
             total_bytes: 0,
+            clock: 0,
         })
     })
 }
 
+/// Fast full-buffer 64-bit word hash (no sparse sampling collisions).
 fn hash_image_bytes(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    // Sample head, middle, and tail for large images so hashing stays O(1) microseconds.
-    let step = (bytes.len() / 256).max(1);
-    let mut i = 0;
-    while i < bytes.len() {
-        h ^= u64::from(bytes[i]);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-        i += step;
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let mut h: u64 = (bytes.len() as u64).wrapping_mul(K);
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in chunks.by_ref() {
+        let word = u64::from_le_bytes(chunk.try_into().unwrap());
+        h = (h.rotate_left(5) ^ word).wrapping_mul(K);
     }
-    h ^= bytes.len() as u64;
-    h
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut tail = 0u64;
+        for (i, &b) in rem.iter().enumerate() {
+            tail |= u64::from(b) << (i * 8);
+        }
+        h = (h.rotate_left(5) ^ tail).wrapping_mul(K);
+    }
+    h ^ (h >> 33)
+}
+
+#[cfg(feature = "svg")]
+#[inline]
+fn looks_like_svg(bytes: &[u8], resolved_url: &str) -> bool {
+    let trimmed = bytes
+        .iter()
+        .position(|&b| !b.is_ascii_whitespace())
+        .map_or(&[][..], |i| &bytes[i..]);
+    if trimmed.starts_with(b"<svg") || trimmed.starts_with(b"<?xml") || trimmed.starts_with(b"<!DOCTYPE svg") {
+        return true;
+    }
+    let path_end = resolved_url.find(['?', '#']).unwrap_or(resolved_url.len());
+    let path = &resolved_url.as_bytes()[..path_end];
+    path.len() >= 4
+        && path[path.len() - 4..].eq_ignore_ascii_case(b".svg")
+        && trimmed.starts_with(b"<")
+}
+
+/// Check whether an RGBA8 buffer has alpha == 255 for every pixel.
+#[inline]
+fn rgba_is_opaque(rgba: &[u8]) -> bool {
+    let mut chunks = rgba.chunks_exact(16);
+    for c in chunks.by_ref() {
+        if (c[3] & c[7] & c[11] & c[15]) != 255 {
+            return false;
+        }
+    }
+    for px in chunks.remainder().chunks_exact(4) {
+        if px[3] != 255 {
+            return false;
+        }
+    }
+    true
 }
 
 /// Handler-specific data for fetching an image (raster or SVG).
@@ -826,29 +910,56 @@ impl ImageHandler {
 
 impl NetHandler for ResourceHandler<ImageHandler> {
     fn bytes(self: Box<Self>, resolved_url: String, bytes: Bytes) {
+        // Skip raster probing + decoded raster cache lookup for SVG payloads.
+        #[cfg(feature = "svg")]
+        if looks_like_svg(&bytes, &resolved_url) {
+            if let Ok(tree) = crate::util::parse_svg_cached(&bytes) {
+                return self.respond(resolved_url, Ok(Resource::Svg(self.data.kind, tree)));
+            }
+        }
+
         let key = (resolved_url.clone(), bytes.len(), hash_image_bytes(&bytes));
-        if let Ok(cache) = decoded_image_cache().lock() {
-            if let Some((w, h, rgba)) = cache.entries.get(&key) {
+        if let Ok(mut cache) = decoded_image_cache().lock() {
+            let next_clock = cache.clock.wrapping_add(1);
+            cache.clock = next_clock;
+            if let Some((w, h, rgba, is_opaque, last_used)) = cache.entries.get_mut(&key) {
+                *last_used = next_clock;
                 let kind = self.data.kind;
-                let res = Resource::Image(kind, *w, *h, Arc::clone(rgba));
+                let res = Resource::Image(kind, *w, *h, Arc::clone(rgba), *is_opaque);
                 drop(cache);
                 return self.respond(resolved_url, Ok(res));
             }
         }
         let result = self.data.parse(bytes);
-        if let Ok(Resource::Image(_, w, h, ref rgba)) = result {
+        if let Ok(Resource::Image(_, w, h, ref rgba, is_opaque)) = result {
             let sz = rgba.len();
             if sz <= MAX_DECODED_IMAGE_BYTES / 2
                 && let Ok(mut cache) = decoded_image_cache().lock()
             {
-                if cache.entries.len() >= MAX_DECODED_IMAGES
-                    || cache.total_bytes.saturating_add(sz) > MAX_DECODED_IMAGE_BYTES
+                let next_clock = cache.clock.wrapping_add(1);
+                cache.clock = next_clock;
+                while !cache.entries.is_empty()
+                    && (cache.entries.len() >= MAX_DECODED_IMAGES
+                        || cache.total_bytes.saturating_add(sz) > MAX_DECODED_IMAGE_BYTES)
                 {
-                    cache.entries.clear();
-                    cache.total_bytes = 0;
+                    // Evict least-recently-used entry instead of clearing the entire cache.
+                    if let Some(evict_key) = cache
+                        .entries
+                        .iter()
+                        .min_by_key(|(_, entry)| entry.4)
+                        .map(|(k, _)| k.clone())
+                    {
+                        if let Some((_, _, old_rgba, _, _)) = cache.entries.remove(&evict_key) {
+                            cache.total_bytes = cache.total_bytes.saturating_sub(old_rgba.len());
+                        }
+                    } else {
+                        break;
+                    }
                 }
                 cache.total_bytes += sz;
-                cache.entries.insert(key, (w, h, Arc::clone(rgba)));
+                cache
+                    .entries
+                    .insert(key, (w, h, Arc::clone(rgba), is_opaque, next_clock));
             }
         }
         self.respond(resolved_url, result)
@@ -859,27 +970,43 @@ impl ImageHandler {
     /// Attempt to decode the raw bytes as a raster image, falling back to SVG
     /// if the `svg` feature is enabled.
     fn parse(&self, bytes: Bytes) -> Result<Resource, String> {
-        // Try parse as raster image
-        if let Ok(image) = image::ImageReader::new(Cursor::new(&bytes))
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(MAX_DECODED_IMAGE_DIM);
+        limits.max_image_height = Some(MAX_DECODED_IMAGE_DIM);
+        limits.max_alloc = Some(MAX_DECODED_ALLOC_BYTES);
+
+        let mut reader = image::ImageReader::new(Cursor::new(&bytes))
             .with_guessed_format()
-            .expect("IO errors impossible with Cursor")
-            .decode()
-        {
+            .expect("IO errors impossible with Cursor");
+        reader.limits(limits);
+
+        // Try parse as raster image
+        if let Ok(image) = reader.decode() {
             let (width, height) = (image.width(), image.height());
+            let known_opaque = matches!(
+                image,
+                image::DynamicImage::ImageRgb8(_)
+                    | image::DynamicImage::ImageLuma8(_)
+                    | image::DynamicImage::ImageRgb16(_)
+                    | image::DynamicImage::ImageLuma16(_)
+                    | image::DynamicImage::ImageRgb32F(_)
+            );
             let raw_rgba8_data = image.into_rgba8().into_raw();
+            let is_opaque = known_opaque || rgba_is_opaque(&raw_rgba8_data);
             return Ok(Resource::Image(
                 self.kind,
                 width,
                 height,
                 Arc::new(raw_rgba8_data),
+                is_opaque,
             ));
         };
 
         #[cfg(feature = "svg")]
         {
-            use crate::util::parse_svg;
-            if let Ok(tree) = parse_svg(&bytes) {
-                return Ok(Resource::Svg(self.kind, Arc::new(tree)));
+            use crate::util::parse_svg_cached;
+            if let Ok(tree) = parse_svg_cached(&bytes) {
+                return Ok(Resource::Svg(self.kind, tree));
             }
         }
 

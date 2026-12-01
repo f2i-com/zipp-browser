@@ -139,6 +139,32 @@ pub fn render(
         r#"<span class="zp-badge zp-badge-ok"><span class="zp-dot zp-dot-ok"></span>Sound On</span>"#
     };
 
+    let active_ua = settings::effective_user_agent(crate::is_mobile_view());
+    let ua_preset_label = settings::preset_label(&cfg.user_agent_preset);
+    let ua_badge = if cfg.user_agent_preset == settings::DEFAULT_UA_PRESET {
+        r#"<span class="zp-badge zp-badge-ok"><span class="zp-dot zp-dot-ok"></span>ZIPP Default</span>"#.to_string()
+    } else {
+        format!(
+            r#"<span class="zp-badge zp-badge-incog"><span class="zp-dot zp-dot-incog"></span>Spoofing · {}</span>"#,
+            escape_html(ua_preset_label),
+        )
+    };
+    let ua_preset_links: String = settings::UA_PRESETS
+        .iter()
+        .map(|(id, label, _)| {
+            let cls = if cfg.user_agent_preset.eq_ignore_ascii_case(id) {
+                "zp-preset zp-preset-active"
+            } else {
+                "zp-preset"
+            };
+            format!(
+                r#"<a class="{cls}" href="zipp-settings:set-ua?__zipp_chrome={token}&amp;preset={id}">{label}</a>"#,
+                label = escape_html(label),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n                ");
+
     let history_body = if incognito {
         r#"<div class="zp-empty">
             <div class="zp-empty-icon">
@@ -327,6 +353,34 @@ pub fn render(
             <div class="zp-card-head">
                 <div class="zp-head-left">
                     <div class="zp-icon-box">
+                        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M8 21h8"/><path d="M12 18v3"/></svg>
+                    </div>
+                    <div>
+                        <h2>Browser User-Agent</h2>
+                        <p class="zp-sub">Choose a browser identity preset (Firefox, Chrome, Safari, Edge) or edit a custom User-Agent string sent in HTTP headers and <code>navigator.userAgent</code>.</p>
+                    </div>
+                </div>
+                {ua_badge}
+            </div>
+            <form class="zp-form-row" action="zipp-settings:save-ua" method="GET">
+                <input type="hidden" name="__zipp_chrome" value="{token}" />
+                <div class="zp-input-wrap">
+                    <svg class="zp-input-ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+                    <input class="zp-input" type="text" name="ua" value="{active_ua}" placeholder="Mozilla/5.0 ..." />
+                </div>
+                <button class="zp-btn zp-btn-primary" type="submit">Apply User-Agent</button>
+                <a class="zp-btn zp-btn-ghost" href="zipp-settings:reset-ua?__zipp_chrome={token}">Reset</a>
+            </form>
+            <div class="zp-quick-row">
+                <span class="zp-quick-label">Browser presets</span>
+                {ua_preset_links}
+            </div>
+        </section>
+
+        <section class="zp-card">
+            <div class="zp-card-head">
+                <div class="zp-head-left">
+                    <div class="zp-icon-box">
                         <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/></svg>
                     </div>
                     <div>
@@ -414,6 +468,7 @@ pub fn render(
             </div>
         </section>"#,
         start_page = escape_html(&cfg.start_page),
+        active_ua = escape_html(&active_ua),
         preset_newtab = preset_cls("zipp:newtab"),
         preset_zipp = preset_cls("https://www.zipp.org"),
         preset_softn = preset_cls("https://softn.com"),

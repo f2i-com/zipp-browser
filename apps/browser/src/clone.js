@@ -2,8 +2,11 @@
 // (worker.rs), and `structuredClone`. Plain JSON would lose what workers send
 // most -- typed arrays, ArrayBuffers, Maps, Sets, Dates, `undefined`, NaN --
 // so those travel as objects tagged `$z`; a page's own `$z` key is escaped.
-var __zippClone = (function () {
+(function () {
   "use strict";
+  if (globalThis.__zippCloneInstalled) return;
+  globalThis.__zippCloneInstalled = true;
+  var impl = (function () {
   var B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   function toB64(u8) {
     var out = [], i;
@@ -156,4 +159,12 @@ var __zippClone = (function () {
     out: function (v) { return out(v, [], false); },
     back: back,
   };
+  })();
+  globalThis.__zippClone = impl;
+  var sc = function structuredClone(v) { return impl.decode(impl.encode(v)); };
+  globalThis.structuredClone = sc;
+  if (typeof window !== "undefined" && window !== globalThis) {
+    window.__zippClone = impl;
+    window.structuredClone = sc;
+  }
 })();

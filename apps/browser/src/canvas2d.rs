@@ -213,6 +213,15 @@ impl Font {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Baseline {
+    Alphabetic,
+    Top,
+    Hanging,
+    Middle,
+    Bottom,
+}
+
 #[derive(Clone)]
 struct State {
     transform: Transform,
@@ -228,8 +237,7 @@ struct State {
     blend: BlendMode,
     font: Font,
     align: Align,
-    /// Where the baseline is, as a fraction of (ascent, descent) to move by.
-    baseline: String,
+    baseline: Baseline,
     smoothing: bool,
     clip: Option<Arc<Mask>>,
 }
@@ -250,7 +258,7 @@ impl Default for State {
             blend: BlendMode::SourceOver,
             font: Font { size: 10.0, bold: false, italic: false, family: "sans-serif".into() },
             align: Align::Left,
-            baseline: "alphabetic".into(),
+            baseline: Baseline::Alphabetic,
             smoothing: true,
             clip: None,
         }
@@ -510,6 +518,17 @@ fn read_pixels(pixmap: &Pixmap, x: i32, y: i32, w: i32, h: i32) -> Result<Vec<u8
     if w == 0 || h == 0 {
         return Ok(out);
     }
+    // Precomputed fixed-point reciprocals for fast division-free unpremultiplication:
+    // `(c * UNPREMUL_RECIP[a] + (1 << 15)) >> 16` matches `(c * 255 + a / 2) / a` across 0..=255.
+    const UNPREMUL_RECIP: [u32; 256] = {
+        let mut t = [0u32; 256];
+        let mut a = 1usize;
+        while a < 256 {
+            t[a] = ((255u32 << 16) + (a as u32 / 2)) / (a as u32);
+            a += 1;
+        }
+        t
+    };
     // Fast path for in-bounds rectangles (including full-canvas `present()`).
     if x >= 0
         && y >= 0
@@ -522,16 +541,20 @@ fn read_pixels(pixmap: &Pixmap, x: i32, y: i32, w: i32, h: i32) -> Result<Vec<u8
         for row in 0..h as usize {
             let src_row = &data[(y as usize + row) * src_stride + x_off..][..dst_stride];
             let dst_row = &mut out[row * dst_stride..][..dst_stride];
+            // Opaque rows (common in full-canvas games/charts) are already identical in straight RGBA.
+            if src_row.chunks_exact(4).all(|s| s[3] == 255) {
+                dst_row.copy_from_slice(src_row);
+                continue;
+            }
             for (d, s) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
                 match s[3] {
                     255 => d.copy_from_slice(s),
                     0 => {}
                     a => {
-                        let a32 = a as u32;
-                        let half = a32 / 2;
-                        d[0] = ((s[0] as u32 * 255 + half) / a32).min(255) as u8;
-                        d[1] = ((s[1] as u32 * 255 + half) / a32).min(255) as u8;
-                        d[2] = ((s[2] as u32 * 255 + half) / a32).min(255) as u8;
+                        let recip = UNPREMUL_RECIP[a as usize];
+                        d[0] = (((s[0] as u32 * recip + 0x8000) >> 16).min(255)) as u8;
+                        d[1] = (((s[1] as u32 * recip + 0x8000) >> 16).min(255)) as u8;
+                        d[2] = (((s[2] as u32 * recip + 0x8000) >> 16).min(255)) as u8;
                         d[3] = a;
                     }
                 }
@@ -617,12 +640,12 @@ fn text(state: &State, s: &str, x: f32, y: f32, max_width: Option<f32>) -> (f32,
         Align::Right => shown,
         Align::Center => shown / 2.0,
     };
-    let y0 = y + match state.baseline.as_str() {
-        "top" => ascent,
-        "hanging" => ascent * 0.8,
-        "middle" => (ascent - descent) / 2.0,
-        "ideographic" | "bottom" => -descent,
-        _ => 0.0,
+    let y0 = y + match state.baseline {
+        Baseline::Top => ascent,
+        Baseline::Hanging => ascent * 0.8,
+        Baseline::Middle => (ascent - descent) / 2.0,
+        Baseline::Bottom => -descent,
+        Baseline::Alphabetic => 0.0,
     };
     let outlines = font.outline_glyphs();
     let mut pen_x = 0.0;
@@ -727,12 +750,9 @@ impl Canvas2D {
         draw(&mut self.pixmap, &paint, clip.as_deref());
     }
 
-    fn fill_path(&mut self, path: &SegPath, rule: FillRule) {
-        let Some(path) = path.to_path() else {
-            return;
-        };
+    fn fill_skia_path(&mut self, path: &Path, rule: FillRule) {
         let style = self.state.fill.clone();
-        self.with_paint(&style, |pixmap, paint, clip| pixmap.fill_path(&path, paint, rule, Transform::identity(), clip));
+        self.with_paint(&style, |pixmap, paint, clip| pixmap.fill_path(path, paint, rule, Transform::identity(), clip));
     }
 
     fn stroke(&self) -> Stroke {
@@ -747,17 +767,29 @@ impl Canvas2D {
     }
 
     /// Stroke a device-space path in the user space of the moment.
-    fn stroke_path(&mut self, path: &SegPath) {
+    fn stroke_skia_path(&mut self, path: &Path) {
         let t = self.state.transform;
-        let (Some(path), Some(inverse)) = (path.to_path(), t.invert()) else {
+        let Some(inverse) = t.invert() else {
             return;
         };
-        let Some(user) = path.transform(inverse) else {
+        let Some(user) = path.clone().transform(inverse) else {
             return;
         };
         let stroke = self.stroke();
         let style = self.state.stroke.clone();
         self.with_paint(&style, |pixmap, paint, clip| pixmap.stroke_path(&user, paint, &stroke, t, clip));
+    }
+
+    fn axis_aligned_rect(&self, x: f32, y: f32, w: f32, h: f32) -> Option<tiny_skia::Rect> {
+        let t = &self.state.transform;
+        if t.kx != 0.0 || t.ky != 0.0 {
+            return None;
+        }
+        let x0 = t.sx * x + t.tx;
+        let x1 = t.sx * (x + w) + t.tx;
+        let y0 = t.sy * y + t.ty;
+        let y1 = t.sy * (y + h) + t.ty;
+        tiny_skia::Rect::from_ltrb(x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1))
     }
 
     fn rect_path(&self, x: f32, y: f32, w: f32, h: f32) -> SegPath {
@@ -771,22 +803,23 @@ impl Canvas2D {
         p
     }
 
-    /// A `Path2D`'s commands, or the current path when there are none.
-    fn path_arg(&self, cmd: Option<&Json>) -> SegPath {
+    /// Convert a `Path2D` argument — or borrow `self.path` directly without cloning —
+    /// into a finished tiny-skia `Path`.
+    fn path_arg_to_path(&self, cmd: Option<&Json>) -> Option<Path> {
         match cmd.and_then(Json::as_array) {
             Some(cmds) => {
                 let mut path = SegPath::default();
                 for c in cmds {
                     path_command(&mut path, &self.state.transform, c);
                 }
-                path
+                path.to_path()
             }
-            None => self.path.clone(),
+            None => self.path.to_path(),
         }
     }
 
-    fn clip(&mut self, path: &SegPath, rule: FillRule) {
-        let Some(path) = path.to_path() else {
+    fn clip_skia_path(&mut self, path: Option<Path>, rule: FillRule) {
+        let Some(path) = path else {
             // Clipping to nothing leaves nothing drawable.
             self.state.clip = Mask::new(self.pixmap.width(), self.pixmap.height()).map(Arc::new);
             return;
@@ -1124,7 +1157,15 @@ fn run(context: u32, cmd: &Json, payload: &[u8], reply: &mut Reply) -> Result<()
                             _ => Align::Left,
                         }
                     }
-                    "textBaseline" => state.baseline = s.to_string(),
+                    "textBaseline" => {
+                        state.baseline = match s {
+                            "top" => Baseline::Top,
+                            "hanging" => Baseline::Hanging,
+                            "middle" => Baseline::Middle,
+                            "ideographic" | "bottom" => Baseline::Bottom,
+                            _ => Baseline::Alphabetic,
+                        }
+                    }
                     "imageSmoothingEnabled" => state.smoothing = value.as_bool().unwrap_or(true),
                     _ => {}
                 }
@@ -1145,34 +1186,47 @@ fn run(context: u32, cmd: &Json, payload: &[u8], reply: &mut Reply) -> Result<()
                 path_command(&mut canvas.path, &t, cmd);
             }
             "fill" => {
-                let path = canvas.path_arg(cmd.get(2));
-                canvas.fill_path(&path, fill_rule(cmd.get(1)));
+                if let Some(path) = canvas.path_arg_to_path(cmd.get(2)) {
+                    canvas.fill_skia_path(&path, fill_rule(cmd.get(1)));
+                }
             }
             "stroke" => {
-                let path = canvas.path_arg(cmd.get(1));
-                canvas.stroke_path(&path);
+                if let Some(path) = canvas.path_arg_to_path(cmd.get(1)) {
+                    canvas.stroke_skia_path(&path);
+                }
             }
             "clip" => {
-                let path = canvas.path_arg(cmd.get(2));
-                canvas.clip(&path, fill_rule(cmd.get(1)));
+                let path = canvas.path_arg_to_path(cmd.get(2));
+                canvas.clip_skia_path(path, fill_rule(cmd.get(1)));
             }
             "fillRect" => {
-                let path = canvas.rect_path(n(1), n(2), n(3), n(4));
-                canvas.fill_path(&path, FillRule::Winding);
+                let (x, y, w, h) = (n(1), n(2), n(3), n(4));
+                if let Some(rect) = canvas.axis_aligned_rect(x, y, w, h) {
+                    let style = canvas.state.fill.clone();
+                    canvas.with_paint(&style, |pixmap, paint, clip| {
+                        pixmap.fill_rect(rect, paint, Transform::identity(), clip);
+                    });
+                } else if let Some(path) = canvas.rect_path(x, y, w, h).to_path() {
+                    canvas.fill_skia_path(&path, FillRule::Winding);
+                }
             }
             "strokeRect" => {
-                let path = canvas.rect_path(n(1), n(2), n(3), n(4));
-                canvas.stroke_path(&path);
+                if let Some(path) = canvas.rect_path(n(1), n(2), n(3), n(4)).to_path() {
+                    canvas.stroke_skia_path(&path);
+                }
             }
             "clearRect" => {
-                if let Some(path) = canvas.rect_path(n(1), n(2), n(3), n(4)).to_path() {
-                    let paint = Paint { blend_mode: BlendMode::Clear, ..Paint::default() };
-                    let clip = canvas.state.clip.clone();
+                let (x, y, w, h) = (n(1), n(2), n(3), n(4));
+                let paint = if canvas.opaque {
+                    Paint { shader: Shader::SolidColor(Color::BLACK), blend_mode: BlendMode::Source, ..Paint::default() }
+                } else {
+                    Paint { blend_mode: BlendMode::Clear, ..Paint::default() }
+                };
+                let clip = canvas.state.clip.clone();
+                if let Some(rect) = canvas.axis_aligned_rect(x, y, w, h) {
+                    canvas.pixmap.fill_rect(rect, &paint, Transform::identity(), clip.as_deref());
+                } else if let Some(path) = canvas.rect_path(x, y, w, h).to_path() {
                     canvas.pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), clip.as_deref());
-                    if canvas.opaque {
-                        let paint = Paint { shader: Shader::SolidColor(Color::BLACK), ..Paint::default() };
-                        canvas.pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), clip.as_deref());
-                    }
                 }
             }
             "fillText" | "strokeText" => {
@@ -1180,11 +1234,9 @@ fn run(context: u32, cmd: &Json, payload: &[u8], reply: &mut Reply) -> Result<()
                 let (_, _, _, user) = text(state, &text_arg(1), n(2), n(3), max);
                 if op == "fillText" {
                     let t = state.transform;
-                    let mut device = SegPath::default();
                     if let Some(p) = user.to_path().and_then(|p| p.transform(t)) {
-                        device.segs = path_segments(&p);
+                        canvas.fill_skia_path(&p, FillRule::Winding);
                     }
-                    canvas.fill_path(&device, FillRule::Winding);
                 } else if let Some(p) = user.to_path() {
                     let (t, stroke) = (state.transform, canvas.stroke());
                     let style = canvas.state.stroke.clone();
@@ -1234,35 +1286,45 @@ fn run(context: u32, cmd: &Json, payload: &[u8], reply: &mut Reply) -> Result<()
                 let src_end = at.checked_add(len).ok_or("bytes out of range")?;
                 let src = payload.get(at..src_end).ok_or("bytes out of range")?;
                 let (pw, ph) = (canvas.pixmap.width() as i32, canvas.pixmap.height() as i32);
+                let opaque = canvas.opaque;
                 let data = canvas.pixmap.data_mut();
-                let row_end = ry.saturating_add(rh).min(h);
-                let col_end = rx.saturating_add(rw).min(w);
-                for row in ry.max(0)..row_end {
-                    let Some(y) = dy.checked_add(row) else {
-                        continue;
-                    };
-                    if y < 0 || y >= ph {
-                        continue;
-                    }
-                    for col in rx.max(0)..col_end {
-                        let Some(x) = dx.checked_add(col) else {
-                            continue;
+                let row_start = (ry as i64).max(0).max(-(dy as i64));
+                let row_end = (ry as i64 + rh as i64).min(h as i64).min(ph as i64 - dy as i64);
+                let col_start = (rx as i64).max(0).max(-(dx as i64));
+                let col_end = (rx as i64 + rw as i64).min(w as i64).min(pw as i64 - dx as i64);
+                if row_start < row_end && col_start < col_end {
+                    let src_stride = (w as usize).saturating_mul(4);
+                    let dst_stride = (pw as usize).saturating_mul(4);
+                    let max_cols = (col_end - col_start) as usize;
+                    for row in row_start..row_end {
+                        let Some(src_row_start) = (row as usize)
+                            .checked_mul(src_stride)
+                            .and_then(|n| n.checked_add((col_start as usize).saturating_mul(4)))
+                        else {
+                            break;
                         };
-                        if x < 0 || x >= pw {
+                        if src_row_start + 4 > src.len() {
+                            break;
+                        }
+                        let avail_cols = ((src.len() - src_row_start) / 4).min(max_cols);
+                        if avail_cols == 0 {
                             continue;
                         }
-                        let Some(from) = (row as usize)
-                            .checked_mul(w as usize)
-                            .and_then(|n| n.checked_add(col as usize))
-                            .and_then(|n| n.checked_mul(4))
-                        else {
-                            continue;
-                        };
-                        let Some(src_px) = from.checked_add(4).and_then(|e| src.get(from..e)) else {
-                            continue;
-                        };
-                        let to = ((y as usize) * (pw as usize) + (x as usize)) * 4;
-                        premultiply_into(&mut data[to..to + 4], src_px);
+                        let copy_bytes = avail_cols * 4;
+                        let dst_row_start =
+                            ((dy as i64 + row) as usize) * dst_stride + ((dx as i64 + col_start) as usize) * 4;
+                        let src_slice = &src[src_row_start..src_row_start + copy_bytes];
+                        let dst_slice = &mut data[dst_row_start..dst_row_start + copy_bytes];
+                        if opaque {
+                            for (o, s) in dst_slice.chunks_exact_mut(4).zip(src_slice.chunks_exact(4)) {
+                                o[0] = s[0];
+                                o[1] = s[1];
+                                o[2] = s[2];
+                                o[3] = 255;
+                            }
+                        } else {
+                            premultiply_into(dst_slice, src_slice);
+                        }
                     }
                 }
             }
@@ -1273,8 +1335,7 @@ fn run(context: u32, cmd: &Json, payload: &[u8], reply: &mut Reply) -> Result<()
                 reply.result = Json::String(url).to_string();
             }
             "isPointInPath" | "isPointInStroke" => {
-                let path = canvas.path_arg(cmd.get(4));
-                let inside = path.to_path().is_some_and(|p| {
+                let inside = canvas.path_arg_to_path(cmd.get(4)).is_some_and(|p| {
                     if op == "isPointInPath" {
                         canvas.contains(&p, fill_rule(cmd.get(3)), n(1), n(2))
                     } else {
@@ -1290,20 +1351,6 @@ fn run(context: u32, cmd: &Json, payload: &[u8], reply: &mut Reply) -> Result<()
         }
         Ok(())
     })
-}
-
-/// A tiny-skia path's segments, to fill as a `SegPath`.
-fn path_segments(path: &Path) -> Vec<Seg> {
-    use tiny_skia::PathSegment as P;
-    path.segments()
-        .map(|s| match s {
-            P::MoveTo(p) => Seg::Move(p),
-            P::LineTo(p) => Seg::Line(p),
-            P::QuadTo(c, p) => Seg::Quad(c, p),
-            P::CubicTo(c1, c2, p) => Seg::Cubic(c1, c2, p),
-            P::Close => Seg::Close,
-        })
-        .collect()
 }
 
 /// A 2D canvas's whole picture, straight alpha: `[width, height, bytes]`.

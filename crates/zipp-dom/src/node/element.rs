@@ -257,6 +257,14 @@ impl ElementData {
         }
     }
 
+    #[cfg(feature = "svg")]
+    pub fn svg_arc(&self) -> Option<&Arc<usvg::Tree>> {
+        match self.image_data()? {
+            ImageData::Svg(data) => Some(data),
+            _ => None,
+        }
+    }
+
     #[inline]
     pub fn text_input_data(&self) -> Option<&TextInputData> {
         match &self.special_data {
@@ -477,6 +485,8 @@ pub struct RasterImageData {
     pub height: u32,
     /// The raw image data in RGBA8 format
     pub data: Blob<u8>,
+    /// True when every pixel in `data` is known to have alpha == 255.
+    pub is_opaque: bool,
 }
 impl RasterImageData {
     pub fn new(width: u32, height: u32, data: Arc<Vec<u8>>) -> Self {
@@ -484,6 +494,16 @@ impl RasterImageData {
             width,
             height,
             data: Blob::new(data),
+            is_opaque: false,
+        }
+    }
+
+    pub fn new_with_opaque(width: u32, height: u32, data: Arc<Vec<u8>>, is_opaque: bool) -> Self {
+        Self {
+            width,
+            height,
+            data: Blob::new(data),
+            is_opaque,
         }
     }
 }

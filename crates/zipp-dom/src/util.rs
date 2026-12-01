@@ -5,7 +5,9 @@ use style::color::AbsoluteColor;
 pub type Color = AlphaColor<Srgb>;
 
 #[cfg(feature = "svg")]
-use std::sync::{Arc, LazyLock};
+use std::collections::HashMap;
+#[cfg(feature = "svg")]
+use std::sync::{Arc, LazyLock, Mutex};
 #[cfg(feature = "svg")]
 use usvg::fontdb;
 #[cfg(feature = "svg")]
@@ -19,6 +21,15 @@ pub(crate) static FONT_DB: LazyLock<Arc<fontdb::Database>> = LazyLock::new(|| {
     crate::fonts::load_embedded_into_fontdb(&mut db);
     Arc::new(db)
 });
+
+#[cfg(feature = "svg")]
+type SvgTreeCache = HashMap<(u64, usize), (Vec<u8>, Arc<usvg::Tree>)>;
+
+/// Bounded cross-node cache for parsed `usvg::Tree`s so repeated inline/external
+/// icons share one parsed `Arc<usvg::Tree>` (and get instant SVG raster cache hits).
+#[cfg(feature = "svg")]
+static SVG_TREE_CACHE: LazyLock<Mutex<SvgTreeCache>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[derive(Clone, Copy, Debug)]
 pub enum ImageType {
@@ -130,6 +141,34 @@ pub fn parse_svg(source: &[u8]) -> Result<usvg::Tree, usvg::Error> {
     };
 
     let tree = usvg::Tree::from_data(source, &options)?;
+    Ok(tree)
+}
+
+/// Parse an SVG with a bounded global `Arc<usvg::Tree>` cache keyed by content hash +
+/// exact byte match so repeated icons (e.g. Lucide/UI icon grids) parse once.
+#[cfg(feature = "svg")]
+pub fn parse_svg_cached(source: &[u8]) -> Result<Arc<usvg::Tree>, usvg::Error> {
+    use std::hash::{Hash, Hasher};
+    // Skip caching unusually large SVGs (>256 KB) to keep memory tightly bounded.
+    if source.len() > 256 * 1024 {
+        return parse_svg(source).map(Arc::new);
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    source.hash(&mut h);
+    let key = (h.finish(), source.len());
+    if let Ok(cache) = SVG_TREE_CACHE.lock()
+        && let Some((cached_src, tree)) = cache.get(&key)
+        && cached_src.as_slice() == source
+    {
+        return Ok(Arc::clone(tree));
+    }
+    let tree = Arc::new(parse_svg(source)?);
+    if let Ok(mut cache) = SVG_TREE_CACHE.lock() {
+        if cache.len() >= 192 {
+            cache.clear();
+        }
+        cache.insert(key, (source.to_vec(), Arc::clone(&tree)));
+    }
     Ok(tree)
 }
 

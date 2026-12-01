@@ -76,13 +76,9 @@ impl StyloData {
 
     #[inline]
     pub fn primary_styles(&self) -> Option<StyleDataRef<'_>> {
-        let stylo_element_data = self.get();
-        if stylo_element_data
-            .as_ref()
-            .and_then(|d| d.styles.get_primary())
-            .is_some()
-        {
-            Some(StyleDataRef(self.get().unwrap()))
+        let data = self.get()?;
+        if data.styles.get_primary().is_some() {
+            Some(StyleDataRef(data))
         } else {
             None
         }

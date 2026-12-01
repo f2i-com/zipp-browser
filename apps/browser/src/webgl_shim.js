@@ -16,12 +16,10 @@
 // Page script, like the host (`ScriptState::call_global`), finds globals by
 // the program's top-level bindings, not by properties set on `globalThis`
 // later: hence the `var`s here, set from what the layer returns.
-var __zippAnimationFrame, __zippHasAnimationFrame, __zippWebGLContexts, __zippPresentCanvases, createImageBitmap;
-// Every canvas context that draws frames (WebGL here, WebGPU in
-// webgpu_shim.js): each has a `_present()` the frame calls at its end.
-var __zippCanvasContexts = [];
-var __zippWebGL = (function () {
+(function () {
   "use strict";
+  if (globalThis.__zippWebGLInstalled) return;
+  globalThis.__zippWebGLInstalled = true;
 
   // ---- WebGL 1 constants ---------------------------------------------------
   var GL = {
@@ -235,13 +233,35 @@ var __zippWebGL = (function () {
     if (offset || length) a = a.subarray(offset || 0, length ? (offset || 0) + length : a.length);
     return Array.prototype.slice.call(a);
   }
-  // The same values as a new typed array: a copy, since the page may change
-  // its own array before the batch goes (three.js reuses one per matrix).
-  function copied(v, Kind, offset, length) {
+  // View a uniform's values as bytes without copying: `_bytes()` copies straight
+  // into the context's staging buffer synchronously, so scratch arrays reused by
+  // three.js between calls are captured immediately without extra allocations.
+  function uniformBytes(v, Kind, offset, length) {
     var a = v instanceof Kind ? v : new Kind(v);
     if (offset || length) a = a.subarray(offset || 0, length ? (offset || 0) + length : a.length);
-    return new Kind(a);
+    return new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
   }
+  var _f32Scratch = new Float32Array(4);
+  var _f32Views = [
+    new Uint8Array(_f32Scratch.buffer, 0, 4),
+    new Uint8Array(_f32Scratch.buffer, 0, 8),
+    new Uint8Array(_f32Scratch.buffer, 0, 12),
+    new Uint8Array(_f32Scratch.buffer, 0, 16),
+  ];
+  var _i32Scratch = new Int32Array(4);
+  var _i32Views = [
+    new Uint8Array(_i32Scratch.buffer, 0, 4),
+    new Uint8Array(_i32Scratch.buffer, 0, 8),
+    new Uint8Array(_i32Scratch.buffer, 0, 12),
+    new Uint8Array(_i32Scratch.buffer, 0, 16),
+  ];
+  var _u32Scratch = new Uint32Array(4);
+  var _u32Views = [
+    new Uint8Array(_u32Scratch.buffer, 0, 4),
+    new Uint8Array(_u32Scratch.buffer, 0, 8),
+    new Uint8Array(_u32Scratch.buffer, 0, 12),
+    new Uint8Array(_u32Scratch.buffer, 0, 16),
+  ];
   // Bytes per pixel of `format`/`type`, for `readPixels`.
   function pixelBytes(format, type) {
     switch (type) {
@@ -274,7 +294,7 @@ var __zippWebGL = (function () {
     ctx._ctx = nextContext++;
     ctx._version = version;
     ctx._cmds = [];
-    ctx._parts = [];
+    ctx._stage = new Uint8Array(65536);
     ctx._partLen = 0;
     ctx._dirty = false;
     ctx._attrs = attributes || {};
@@ -305,13 +325,23 @@ var __zippWebGL = (function () {
 
   P._cmd = function (c) { this._cmds.push(c); };
   // Bytes travel beside the batch: a command names their offset and length.
-  // Copy immediately so reusing a scratch typed array before `_flush()` cannot
-  // corrupt earlier batched bufferData/bufferSubData/texImage2D uploads.
+  // Copy straight into a single growable staging buffer so reusing a scratch
+  // typed array before `_flush()` cannot corrupt earlier uploads and no
+  // per-call slice/array allocations occur.
   P._bytes = function (u8) {
     var at = this._partLen;
-    var snap = u8 && u8.length ? u8.slice() : u8;
-    this._parts.push(snap);
-    this._partLen += snap.length;
+    var n = u8 ? u8.length : 0;
+    if (n === 0) return at;
+    var need = at + n;
+    if (this._stage.length < need) {
+      var cap = this._stage.length || 65536;
+      while (cap < need) cap *= 2;
+      var next = new Uint8Array(cap);
+      if (at > 0) next.set(this._stage.subarray(0, at), 0);
+      this._stage = next;
+    }
+    this._stage.set(u8, at);
+    this._partLen = need;
     return at;
   };
   // Send the batch; the host's answer to its last command comes back.
@@ -322,12 +352,10 @@ var __zippWebGL = (function () {
       if (__zippHostBytes.length < len) {
         __zippHostBytes = new Uint8Array(Math.max(len, __zippHostBytes.length * 2));
       }
-      var at = 0;
-      for (var i = 0; i < this._parts.length; i++) { __zippHostBytes.set(this._parts[i], at); at += this._parts[i].length; }
+      __zippHostBytes.set(this._stage.subarray(0, len), 0);
     }
     var cmds = JSON.stringify(this._cmds);
     this._cmds = [];
-    this._parts = [];
     this._partLen = 0;
     var raw = __zippHostCall("gl", String(this._ctx), cmds, String(len));
     return raw === "" ? null : JSON.parse(raw);
@@ -509,20 +537,26 @@ var __zippWebGL = (function () {
   // values go as bytes beside the batch: as numbers in its JSON, a frame of a
   // three.js scene's matrices was hundreds of kilobytes of decimals to write
   // out and parse back.
-  function uniform(ctx, loc, kind, values, transpose) {
+  function uniform(ctx, loc, kind, u8, transpose) {
     if (!loc) return;
-    var u8 = new Uint8Array(values.buffer, values.byteOffset, values.byteLength);
     ctx._cmd(["uniform", loc._program, loc._name, kind, ctx._bytes(u8), u8.length, !!transpose]);
   }
+  P.uniform1f = function (loc, x) { if (!loc) return; _f32Scratch[0] = x; uniform(this, loc, "1f", _f32Views[0]); };
+  P.uniform2f = function (loc, x, y) { if (!loc) return; _f32Scratch[0] = x; _f32Scratch[1] = y; uniform(this, loc, "2f", _f32Views[1]); };
+  P.uniform3f = function (loc, x, y, z) { if (!loc) return; _f32Scratch[0] = x; _f32Scratch[1] = y; _f32Scratch[2] = z; uniform(this, loc, "3f", _f32Views[2]); };
+  P.uniform4f = function (loc, x, y, z, w) { if (!loc) return; _f32Scratch[0] = x; _f32Scratch[1] = y; _f32Scratch[2] = z; _f32Scratch[3] = w; uniform(this, loc, "4f", _f32Views[3]); };
+  P.uniform1i = function (loc, x) { if (!loc) return; _i32Scratch[0] = x; uniform(this, loc, "1i", _i32Views[0]); };
+  P.uniform2i = function (loc, x, y) { if (!loc) return; _i32Scratch[0] = x; _i32Scratch[1] = y; uniform(this, loc, "2i", _i32Views[1]); };
+  P.uniform3i = function (loc, x, y, z) { if (!loc) return; _i32Scratch[0] = x; _i32Scratch[1] = y; _i32Scratch[2] = z; uniform(this, loc, "3i", _i32Views[2]); };
+  P.uniform4i = function (loc, x, y, z, w) { if (!loc) return; _i32Scratch[0] = x; _i32Scratch[1] = y; _i32Scratch[2] = z; _i32Scratch[3] = w; uniform(this, loc, "4i", _i32Views[3]); };
   ["1", "2", "3", "4"].forEach(function (n) {
-    P["uniform" + n + "f"] = function (loc) { uniform(this, loc, n + "f", copied(Array.prototype.slice.call(arguments, 1), Float32Array)); };
-    P["uniform" + n + "i"] = function (loc) { uniform(this, loc, n + "i", copied(Array.prototype.slice.call(arguments, 1), Int32Array)); };
-    P["uniform" + n + "fv"] = function (loc, v, off, len) { uniform(this, loc, n + "f", copied(v, Float32Array, off, len)); };
-    P["uniform" + n + "iv"] = function (loc, v, off, len) { uniform(this, loc, n + "i", copied(v, Int32Array, off, len)); };
+    P["uniform" + n + "fv"] = function (loc, v, off, len) { if (!loc) return; uniform(this, loc, n + "f", uniformBytes(v, Float32Array, off, len)); };
+    P["uniform" + n + "iv"] = function (loc, v, off, len) { if (!loc) return; uniform(this, loc, n + "i", uniformBytes(v, Int32Array, off, len)); };
   });
   ["2", "3", "4"].forEach(function (n) {
     P["uniformMatrix" + n + "fv"] = function (loc, transpose, v, off, len) {
-      uniform(this, loc, "m" + n, copied(v, Float32Array, off, len), !!transpose);
+      if (!loc) return;
+      uniform(this, loc, "m" + n, uniformBytes(v, Float32Array, off, len), !!transpose);
     };
   });
 
@@ -721,13 +755,17 @@ var __zippWebGL = (function () {
   P2.readBuffer = function (src) { this._cmd(["readBuffer", src]); };
 
   // Uniforms
+  P2.uniform1ui = function (loc, x) { if (!loc) return; _u32Scratch[0] = x; uniform(this, loc, "1u", _u32Views[0]); };
+  P2.uniform2ui = function (loc, x, y) { if (!loc) return; _u32Scratch[0] = x; _u32Scratch[1] = y; uniform(this, loc, "2u", _u32Views[1]); };
+  P2.uniform3ui = function (loc, x, y, z) { if (!loc) return; _u32Scratch[0] = x; _u32Scratch[1] = y; _u32Scratch[2] = z; uniform(this, loc, "3u", _u32Views[2]); };
+  P2.uniform4ui = function (loc, x, y, z, w) { if (!loc) return; _u32Scratch[0] = x; _u32Scratch[1] = y; _u32Scratch[2] = z; _u32Scratch[3] = w; uniform(this, loc, "4u", _u32Views[3]); };
   ["1", "2", "3", "4"].forEach(function (n) {
-    P2["uniform" + n + "ui"] = function (loc) { uniform(this, loc, n + "u", copied(Array.prototype.slice.call(arguments, 1), Uint32Array)); };
-    P2["uniform" + n + "uiv"] = function (loc, v, off, len) { uniform(this, loc, n + "u", copied(v, Uint32Array, off, len)); };
+    P2["uniform" + n + "uiv"] = function (loc, v, off, len) { if (!loc) return; uniform(this, loc, n + "u", uniformBytes(v, Uint32Array, off, len)); };
   });
   ["2x3", "2x4", "3x2", "3x4", "4x2", "4x3"].forEach(function (n) {
     P2["uniformMatrix" + n + "fv"] = function (loc, transpose, v, off, len) {
-      uniform(this, loc, "m" + n.replace("x", ""), copied(v, Float32Array, off, len), !!transpose);
+      if (!loc) return;
+      uniform(this, loc, "m" + n.replace("x", ""), uniformBytes(v, Float32Array, off, len), !!transpose);
     };
   });
   P2.getUniformBlockIndex = function (p, name) { return this._ask(["getUniformBlockIndex", p._id, String(name)]); };
@@ -841,205 +879,24 @@ var __zippWebGL = (function () {
     return r && { name: r[0], size: r[1], type: r[2] };
   };
 
-  // ---- <canvas> -----------------------------------------------------------
-  // `width` and `height` reflect the attributes on a canvas (300x150 unless
-  // set), so a size set from script reaches the page's layout. On an image
-  // they are the attribute, else the image's own size (0 until a scripted
-  // image has loaded); elsewhere they are plain properties, as they were.
-  ["width", "height"].forEach(function (dim) {
-    var fallback = dim === "width" ? 300 : 150;
-    var store = "__" + dim;
-    Object.defineProperty(Element.prototype, dim, {
-      configurable: true,
-      get: function () {
-        if (this.tagName === "IMG") {
-          var given = this.getAttribute(dim);
-          if (given !== null) return parseInt(given, 10) || 0;
-          if (this.complete === false || !this.getAttribute("src")) return 0;
-          return imageSize(this)[dim === "width" ? 0 : 1];
-        }
-        if (this.tagName !== "CANVAS") return this[store];
-        var v = this.getAttribute(dim);
-        return v === null ? fallback : (parseInt(v, 10) || 0);
-      },
-      set: function (v) {
-        if (this.tagName === "IMG") { this.setAttribute(dim, String(Math.max(0, Math.floor(Number(v)) || 0))); return; }
-        if (this.tagName !== "CANVAS") { this[store] = v; return; }
-        this.setAttribute(dim, String(Math.max(0, Math.floor(Number(v)) || 0)));
-        var ctx = this._zippCanvasContext;
-        if (ctx) {
-          ctx._cmd(["resize", this.width, this.height]);
-          if (ctx._onResize) ctx._onResize();
-        }
-      },
-    });
-  });
-  // One context per canvas: asking for another kind than it has gives null.
-  Element.prototype.getContext = function (type, attributes) {
-    if (this.tagName !== "CANVAS") return undefined;
-    type = String(type);
-    var gl = type === "webgl" || type === "experimental-webgl" ? 1 : type === "webgl2" ? 2 : 0;
-    if (type === "2d") {
-      var current = this._zippCanvasContext;
-      if (current) return current instanceof CanvasRenderingContext2D ? current : null;
-      if (this._zippGPUContext) return null;
-      this._zippCanvasContext = new CanvasRenderingContext2D(this, attributes);
-      return this._zippCanvasContext;
-    }
-    if (gl) {
-      var existing = this._zippCanvasContext;
-      if (existing) return existing._version === gl ? existing : null;
-      if (this._zippGPUContext) return null;
-      this._zippCanvasContext = gl === 2 ? new WebGL2RenderingContext(this, attributes) : new WebGLRenderingContext(this, attributes);
-      return this._zippCanvasContext;
-    }
-    if (type === "webgpu" && typeof __zippWebGPUContext === "function") {
-      if (this._zippCanvasContext) return null;
-      if (!this._zippGPUContext) this._zippGPUContext = __zippWebGPUContext(this);
-      return this._zippGPUContext;
-    }
-    return null;
-  };
-  Element.prototype.toDataURL = function () { return "data:,"; };
-  // Pointer capture: a drag on a canvas keeps getting moves off it. Every move
-  // already reaches the document's listeners, which is where drag code
-  // (OrbitControls, for one) follows the pointer, so there is nothing to do.
-  Element.prototype.setPointerCapture = function () {};
-  Element.prototype.releasePointerCapture = function () {};
-  Element.prototype.hasPointerCapture = function () { return false; };
-
-  // ---- <img>: `src` loads, then `onload` ------------------------------------
-  // A texture from an image needs its `load` event; nothing fired it, so a
-  // WebGL page waiting for one never drew. Setting `src` now fires `load` on
-  // the next turn. The image's size is fetched only when it is read
-  // (`naturalWidth`/`naturalHeight`): fetching every image a page sets up
-  // front made lance.name's scripts seven times slower.
-  function imageSize(img) {
-    var src = img.getAttribute("src");
-    if (img.__sizeOf !== src) {
-      var info = null;
-      try { info = JSON.parse(__zippHostCall("image_info", __zippAbsoluteUrl(src || ""))); } catch (e) {}
-      img.__sizeOf = src;
-      img.__size = info && info.width > 0 ? [info.width, info.height] : [0, 0];
-    }
-    return img.__size;
-  }
-  Object.defineProperty(Element.prototype, "naturalWidth", {
-    configurable: true,
-    get: function () { return this.tagName === "IMG" && this.getAttribute("src") ? imageSize(this)[0] : 0; },
-  });
-  Object.defineProperty(Element.prototype, "naturalHeight", {
-    configurable: true,
-    get: function () { return this.tagName === "IMG" && this.getAttribute("src") ? imageSize(this)[1] : 0; },
-  });
-  Object.defineProperty(Element.prototype, "src", {
-    configurable: true,
-    // The attribute as written: pages read `src` a lot (script loaders scan
-    // every <script>). Texture uploads resolve it themselves.
-    get: function () { var v = this.getAttribute("src"); return v === null ? "" : v; },
-    set: function (v) {
-      this.setAttribute("src", String(v));
-      if (this.tagName !== "IMG") return;
-      var img = this;
-      setTimeout(function () {
-        img.complete = true;
-        // To its listeners, `onload` among them (a handler property is one).
-        if (img.dispatchEvent) { try { img.dispatchEvent({ type: "load", target: img }); } catch (e) {} }
-      }, 0);
-    },
-  });
-  window.Image = function Image(width, height) {
-    var img = document.createElement("img");
-    if (width !== undefined) img.setAttribute("width", String(width));
-    if (height !== undefined) img.setAttribute("height", String(height));
-    img.complete = false;
-    return img;
-  };
-  // `img.decode()`: the image is ready as soon as its `src` is.
-  Element.prototype.decode = function () { return Promise.resolve(); };
-  // An ImageBitmap stands for its image's URL, as `src`; uploads from it
-  // (`texImage2D`, `copyExternalImageToTexture`) fetch and decode on the host.
-  function ImageBitmap(src, size, ownedBlob) {
-    this.src = src;
-    this.width = size[0];
-    this.height = size[1];
-    this._ownedBlob = !!ownedBlob;
-  }
-  ImageBitmap.prototype.close = function () {
-    if (this._ownedBlob && this.src) {
-      var u = this.src;
-      this._ownedBlob = false;
-      // Delay revocation so queued WebGL texImage2DUrl batches still decode it.
-      setTimeout(function () { try { URL.revokeObjectURL(u); } catch (e) {} }, 10000);
-    }
-  };
-  createImageBitmap = function (source) {
-    if (source instanceof ImageBitmap) return Promise.resolve(source);
-    if (source && source.tagName === "IMG") {
-      return Promise.resolve(new ImageBitmap(__zippAbsoluteUrl(source.getAttribute("src") || ""), imageSize(source), false));
-    }
-    // A Blob from `fetch(url).then(r => r.blob())` remembers its URL; an
-    // in-memory Blob (e.g. an embedded PNG/JPEG/WebP inside a Three.js GLB)
-    // is registered in the host blob store so Rust's image decoder can read it.
-    if (source && (source._url || (typeof Blob === "function" && source instanceof Blob) || source._bytes)) {
-      var url = source._url;
-      var owned = false;
-      if (!url) {
-        url = URL.createObjectURL(source instanceof Blob ? source : new Blob([source._bytes || new Uint8Array(0)]));
-        owned = true;
-      }
-      var info = null;
-      try { info = JSON.parse(__zippHostCall("image_info", url)); } catch (e) {}
-      return Promise.resolve(new ImageBitmap(url, info && info.width > 0 ? [info.width, info.height] : [0, 0], owned));
-    }
-    return Promise.reject(new TypeError("createImageBitmap: unsupported source"));
-  };
-  window.createImageBitmap = createImageBitmap;
-
-  // ---- Frames ---------------------------------------------------------------
-  // One animation frame, driven by the window whenever a page has queued
-  // `requestAnimationFrame` callbacks or live WebGL contexts: runs the frame's
-  // callbacks with a `performance.now()` timestamp (matching the HTML spec time
-  // origin), drains microtasks/queues, then presents each WebGL context.
-  // Bit 1: another frame is wanted. Bit 2: the DOM changed, so relayout/repaint.
-  __zippAnimationFrame = function (now) {
-    var mutations = __domMutations;
-    var ts = typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : now;
-    __zippRunAnimationFrame(ts);
-    __zippDrainQueues(8);
-    for (var i = 0; i < __zippCanvasContexts.length; i++) {
-      try { __zippCanvasContexts[i]._present(); } catch (e) { console.error("canvas: " + e); }
-    }
-    return (__rafQueue.length > 0 ? 1 : 0) | (__domMutations !== mutations ? 2 : 0);
-  };
-  __zippHasAnimationFrame = function () { return __rafQueue.length; };
-  __zippWebGLContexts = function () { return __zippCanvasContexts.length; };
-  // Show what canvases drew outside a frame (a timer, a worker's message).
-  __zippPresentCanvases = function () {
-    for (var i = 0; i < __zippCanvasContexts.length; i++) {
-      try { __zippCanvasContexts[i]._present(); } catch (e) { console.error("canvas: " + e); }
-    }
-  };
-
   var exported = {
-    Image: window.Image, ImageBitmap: ImageBitmap, WebGLRenderingContext: WebGLRenderingContext,
-    WebGL2RenderingContext: WebGL2RenderingContext, WebGLBuffer: WebGLBuffer,
-    WebGLTexture: WebGLTexture, WebGLProgram: WebGLProgram, WebGLShader: WebGLShader,
-    WebGLFramebuffer: WebGLFramebuffer, WebGLRenderbuffer: WebGLRenderbuffer,
-    WebGLUniformLocation: WebGLUniformLocation, WebGLVertexArrayObject: WebGLVertexArrayObject,
-    WebGLSampler: WebGLSampler, WebGLQuery: WebGLQuery, WebGLSync: WebGLSync,
+    WebGLRenderingContext: WebGLRenderingContext,
+    WebGL2RenderingContext: WebGL2RenderingContext,
+    WebGLBuffer: WebGLBuffer,
+    WebGLTexture: WebGLTexture,
+    WebGLProgram: WebGLProgram,
+    WebGLShader: WebGLShader,
+    WebGLFramebuffer: WebGLFramebuffer,
+    WebGLRenderbuffer: WebGLRenderbuffer,
+    WebGLUniformLocation: WebGLUniformLocation,
+    WebGLVertexArrayObject: WebGLVertexArrayObject,
+    WebGLSampler: WebGLSampler,
+    WebGLQuery: WebGLQuery,
+    WebGLSync: WebGLSync,
     WebGLTransformFeedback: WebGLTransformFeedback,
   };
-  for (var name in exported) window[name] = exported[name];
-  return exported;
+  for (var name in exported) {
+    globalThis[name] = exported[name];
+    if (typeof window !== "undefined" && window !== globalThis) window[name] = exported[name];
+  }
 })();
-var Image = __zippWebGL.Image, ImageBitmap = __zippWebGL.ImageBitmap;
-var WebGLRenderingContext = __zippWebGL.WebGLRenderingContext;
-var WebGL2RenderingContext = __zippWebGL.WebGL2RenderingContext;
-var WebGLBuffer = __zippWebGL.WebGLBuffer, WebGLTexture = __zippWebGL.WebGLTexture;
-var WebGLProgram = __zippWebGL.WebGLProgram, WebGLShader = __zippWebGL.WebGLShader;
-var WebGLFramebuffer = __zippWebGL.WebGLFramebuffer, WebGLRenderbuffer = __zippWebGL.WebGLRenderbuffer;
-var WebGLUniformLocation = __zippWebGL.WebGLUniformLocation;
-var WebGLVertexArrayObject = __zippWebGL.WebGLVertexArrayObject, WebGLSampler = __zippWebGL.WebGLSampler;
-var WebGLQuery = __zippWebGL.WebGLQuery, WebGLSync = __zippWebGL.WebGLSync;
-var WebGLTransformFeedback = __zippWebGL.WebGLTransformFeedback;

@@ -180,6 +180,8 @@ const ZIPP_DOM_SHIM: &str =
     include_str!("../../../apps/browser/src/dom_shim.js");
 const ZIPP_IDB_SHIM: &str =
     include_str!("../../../apps/browser/src/indexeddb_shim.js");
+const ZIPP_CANVAS_CORE_SHIM: &str =
+    include_str!("../../../apps/browser/src/canvas_core_shim.js");
 const ZIPP_WEBGL_SHIM: &str =
     include_str!("../../../apps/browser/src/webgl_shim.js");
 const ZIPP_CANVAS2D_SHIM: &str =
@@ -2221,7 +2223,7 @@ fn boot_frontend_vm(
     let vh_str = logical_h.to_string();
 
     let template = format!(
-        "{HOST_PRELUDE_JS}\n{ZIPP_CONSOLE_SHIM}\n{ZIPP_CLONE_JS}\n{ZIPP_DOM_SHIM}\n{ZIPP_IDB_SHIM}\n{ZIPP_WEBGL_SHIM}\n{ZIPP_CANVAS2D_SHIM}\n{SOFTN_PRELUDE_JS}"
+        "{HOST_PRELUDE_JS}\n{ZIPP_CONSOLE_SHIM}\n{ZIPP_CLONE_JS}\n{ZIPP_DOM_SHIM}\n{ZIPP_IDB_SHIM}\n{ZIPP_CANVAS_CORE_SHIM}\n{ZIPP_WEBGL_SHIM}\n{ZIPP_CANVAS2D_SHIM}\n{SOFTN_PRELUDE_JS}"
     );
     let shim = replace_placeholders(
         &template,

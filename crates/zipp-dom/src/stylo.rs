@@ -403,7 +403,7 @@ impl selectors::Element for DomNode<'_> {
 #[inline]
     fn prev_sibling_element(&self) -> Option<Self> {
         let children = &self.tree()[self.parent?].children;
-        let idx = children.iter().position(|&id| id == self.id)?;
+        let idx = self.child_index()?;
         for &sib_id in children[..idx].iter().rev() {
             let node = self.with(sib_id);
             if node.is_element() {
@@ -416,7 +416,7 @@ impl selectors::Element for DomNode<'_> {
 #[inline]
     fn next_sibling_element(&self) -> Option<Self> {
         let children = &self.tree()[self.parent?].children;
-        let idx = children.iter().position(|&id| id == self.id)?;
+        let idx = self.child_index()?;
         for &sib_id in &children[idx + 1..] {
             let node = self.with(sib_id);
             if node.is_element() {

@@ -98,8 +98,10 @@ pub(crate) fn fetch_document(url: &str, allow_download: bool) -> Result<FetchedD
         zipp_shell::cache::Lookup::Miss => None,
     };
 
+    let ua = crate::active_user_agent();
     let mut req = crate::http_client()
         .get(url)
+        .header(reqwest::header::USER_AGENT, ua.as_str())
         .header(reqwest::header::ACCEPT, NAVIGATION_ACCEPT)
         .header("Sec-Fetch-Dest", "document")
         .header("Sec-Fetch-Mode", "navigate")
@@ -204,7 +206,12 @@ pub(crate) fn save_pdf(url: &str) -> Result<String, String> {
         }
         std::fs::read(&path).map_err(|e| e.to_string())?
     } else if url.starts_with("http://") || url.starts_with("https://") {
-        let response = crate::http_client().get(url).send().map_err(|e| e.to_string())?;
+        let ua = crate::active_user_agent();
+        let response = crate::http_client()
+            .get(url)
+            .header(reqwest::header::USER_AGENT, ua.as_str())
+            .send()
+            .map_err(|e| e.to_string())?;
         crate::read_response_capped(response, MAX_DOC_BYTES, url)?
     } else {
         return Err(format!("unsupported save scheme: {url}"));

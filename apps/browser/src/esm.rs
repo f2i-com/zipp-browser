@@ -627,7 +627,7 @@ const MAX_LINKED_MODULES: usize = 512;
 pub fn link_graph(
     entries: &[String],
     fetch: &(dyn Fn(&str) -> Result<String, String> + Sync),
-    resolve: &dyn Fn(&str, &str) -> String,
+    resolve: &(dyn Fn(&str, &str) -> String + Sync),
 ) -> Linked {
     link_impl(entries, &[], &HashSet::new(), true, true, None, fetch, resolve)
 }
@@ -643,7 +643,7 @@ pub fn link_graph_lazy(
     entries: &[String],
     import_map_fp: u64,
     fetch: &(dyn Fn(&str) -> Result<String, String> + Sync),
-    resolve: &dyn Fn(&str, &str) -> String,
+    resolve: &(dyn Fn(&str, &str) -> String + Sync),
 ) -> Linked {
     link_impl(entries, &[], &HashSet::new(), true, false, Some(import_map_fp), fetch, resolve)
 }
@@ -657,7 +657,7 @@ pub fn link_graph_lazy_with_preloads(
     modulepreloads: &[String],
     import_map_fp: u64,
     fetch: &(dyn Fn(&str) -> Result<String, String> + Sync),
-    resolve: &dyn Fn(&str, &str) -> String,
+    resolve: &(dyn Fn(&str, &str) -> String + Sync),
 ) -> Linked {
     link_impl(entries, modulepreloads, &HashSet::new(), true, false, Some(import_map_fp), fetch, resolve)
 }
@@ -670,7 +670,7 @@ pub fn link_more(
     linked: &HashSet<String>,
     run: bool,
     fetch: &(dyn Fn(&str) -> Result<String, String> + Sync),
-    resolve: &dyn Fn(&str, &str) -> String,
+    resolve: &(dyn Fn(&str, &str) -> String + Sync),
 ) -> Linked {
     link_impl(entries, &[], linked, run, true, None, fetch, resolve)
 }
@@ -684,7 +684,7 @@ pub fn link_more_lazy(
     run: bool,
     import_map_fp: u64,
     fetch: &(dyn Fn(&str) -> Result<String, String> + Sync),
-    resolve: &dyn Fn(&str, &str) -> String,
+    resolve: &(dyn Fn(&str, &str) -> String + Sync),
 ) -> Linked {
     link_impl(entries, &[], linked, run, false, Some(import_map_fp), fetch, resolve)
 }
@@ -698,7 +698,7 @@ fn link_impl(
     eager_dynamic: bool,
     cache_map_fp: Option<u64>,
     fetch: &(dyn Fn(&str) -> Result<String, String> + Sync),
-    resolve: &dyn Fn(&str, &str) -> String,
+    resolve: &(dyn Fn(&str, &str) -> String + Sync),
 ) -> Linked {
     let mut wave: Vec<String> = entries.iter().filter(|e| !linked.contains(*e)).cloned().collect();
     let mut seen: HashSet<String> = entries.iter().chain(linked.iter()).cloned().collect();
@@ -789,6 +789,13 @@ fn link_impl(
             })
             .collect();
 
+        struct WaveItem {
+            url: String,
+            source: String,
+            cache_key: Option<(String, bool, u64, u64, usize)>,
+            rewritten: Option<Result<Rewritten, String>>,
+        }
+        let mut items: Vec<WaveItem> = Vec::with_capacity(fetched.len());
         for (url, res) in fetched {
             let source = match res {
                 Ok(s) => s,
@@ -808,40 +815,109 @@ fn link_impl(
             let cache_key = cache_map_fp.map(|fp| {
                 (url.clone(), eager_dynamic, fp, hash_bytes(source.as_bytes()), source.len())
             });
-            let cached = cache_key.as_ref().and_then(|k| {
-                REWRITE_CACHE.lock().ok().and_then(|c| c.get(k).cloned())
-            });
-            let rw_res = match cached {
-                Some(rw) => Ok(rw),
-                None => {
-                    let r = rewrite_module(&url, &source, eager_dynamic, resolve);
-                    if let (Ok(rw), Some(key)) = (&r, cache_key)
-                        && let Ok(mut cache) = REWRITE_CACHE.lock()
-                    {
-                        if cache.len() >= MAX_REWRITE_CACHE {
-                            cache.clear();
-                        }
-                        cache.insert(key, rw.clone());
-                    }
-                    r
+            items.push(WaveItem { url, source, cache_key, rewritten: None });
+        }
+
+        // Batch-check rewrite cache under a single lock.
+        if cache_map_fp.is_some()
+            && let Ok(cache) = REWRITE_CACHE.lock()
+        {
+            for item in &mut items {
+                if let Some(key) = &item.cache_key
+                    && let Some(hit) = cache.get(key)
+                {
+                    item.rewritten = Some(Ok(hit.clone()));
                 }
-            };
-            match rw_res {
+            }
+        }
+
+        // Parse & rewrite uncached modules (in parallel when >=2 modules arrived in the wave).
+        let uncached_indices: Vec<usize> = items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, item)| item.rewritten.is_none().then_some(i))
+            .collect();
+        if uncached_indices.len() == 1 {
+            let i = uncached_indices[0];
+            items[i].rewritten = Some(rewrite_module(&items[i].url, &items[i].source, eager_dynamic, resolve));
+        } else if uncached_indices.len() > 1 {
+            let max_threads = std::thread::available_parallelism()
+                .map_or(4, |n| n.get())
+                .min(uncached_indices.len())
+                .min(8);
+            let next_job = std::sync::atomic::AtomicUsize::new(0);
+            let slots: Vec<std::sync::Mutex<Option<Result<Rewritten, String>>>> =
+                (0..uncached_indices.len()).map(|_| std::sync::Mutex::new(None)).collect();
+            let items_ref = &items;
+            let indices_ref = &uncached_indices;
+            let slots_ref = &slots;
+            std::thread::scope(|s| {
+                for _ in 0..max_threads {
+                    s.spawn(|| {
+                        loop {
+                            let j = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if j >= indices_ref.len() {
+                                break;
+                            }
+                            let idx = indices_ref[j];
+                            let res = rewrite_module(&items_ref[idx].url, &items_ref[idx].source, eager_dynamic, resolve);
+                            *slots_ref[j].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                        }
+                    });
+                }
+            });
+            for (j, idx) in uncached_indices.iter().copied().enumerate() {
+                items[idx].rewritten = slots[j]
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+            }
+        }
+
+        // Store freshly rewritten entries in REWRITE_CACHE under a single lock.
+        if cache_map_fp.is_some()
+            && !uncached_indices.is_empty()
+            && let Ok(mut cache) = REWRITE_CACHE.lock()
+        {
+            for &idx in &uncached_indices {
+                let item = &mut items[idx];
+                if let (Some(Ok(rw)), Some(key)) = (&item.rewritten, item.cache_key.take()) {
+                    if cache.len() >= MAX_REWRITE_CACHE {
+                        cache.clear();
+                    }
+                    cache.insert(key, rw.clone());
+                }
+            }
+        }
+
+        for item in items {
+            match item.rewritten.unwrap_or_else(|| Err("rewrite did not complete".into())) {
                 Ok(rw) => {
                     for d in &rw.deps {
                         if seen.insert(d.clone()) {
                             wave.push(d.clone());
                         }
                     }
-                    loaded_modules.push((url.clone(), source));
-                    modules.push((url, rw));
+                    loaded_modules.push((item.url.clone(), item.source));
+                    modules.push((item.url, rw));
                 }
-                Err(e) => failures.push((url, format!("parse failed: {e}"))),
+                Err(e) => failures.push((item.url, format!("parse failed: {e}"))),
             }
         }
     }
 
-    let mut out = String::new();
+    let est_cap: usize = modules
+        .iter()
+        .map(|(url, rw)| {
+            url.len()
+                + rw.body.len()
+                + rw.export_calls.iter().map(|c| c.len() + 1).sum::<usize>()
+                + 96
+        })
+        .sum::<usize>()
+        + entries.iter().map(|e| e.len() + 24).sum::<usize>()
+        + 64;
+    let mut out = String::with_capacity(est_cap);
     out.push_str("\n;(function(){\n");
     for (url, rw) in &modules {
         out.push_str(&format!(

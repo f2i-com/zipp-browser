@@ -227,7 +227,9 @@ pub(crate) fn parse_html_json(html: &str) -> Option<String> {
 }
 
 fn parse_html_json_inner(html: &str, keep_all: bool) -> Option<String> {
-    let sink = Sink { nodes: RefCell::new(vec![Node { kind: Kind::Document, parent: None, children: Vec::new() }]) };
+    let mut init_nodes = Vec::with_capacity((html.len() / 40).clamp(16, 16_384));
+    init_nodes.push(Node { kind: Kind::Document, parent: None, children: Vec::new() });
+    let sink = Sink { nodes: RefCell::new(init_nodes) };
     let opts = ParseOpts {
         tree_builder: TreeBuilderOpts { scripting_enabled: !keep_all, drop_doctype: true, ..Default::default() },
         ..Default::default()
@@ -333,21 +335,37 @@ fn write_attrs(out: &mut String, attrs: &[Attribute]) {
 }
 
 /// A JSON string, which is also a JS string literal: U+2028 and U+2029 are
-/// escaped too.
+/// escaped too. Copies unescaped runs in bulk slices instead of pushing char-by-char.
 fn write_str(out: &mut String, s: &str) {
     out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
+    let mut last = 0usize;
+    for (idx, ch) in s.char_indices() {
+        let esc = match ch {
+            '"' => Some("\\\""),
+            '\\' => Some("\\\\"),
+            '\n' => Some("\\n"),
+            '\r' => Some("\\r"),
+            '\t' => Some("\\t"),
             c if (c as u32) < 0x20 || c == '\u{2028}' || c == '\u{2029}' => {
+                if idx > last {
+                    out.push_str(&s[last..idx]);
+                }
                 let _ = write!(out, "\\u{:04x}", c as u32);
+                last = idx + ch.len_utf8();
+                continue;
             }
-            c => out.push(c),
+            _ => None,
+        };
+        if let Some(rep) = esc {
+            if idx > last {
+                out.push_str(&s[last..idx]);
+            }
+            out.push_str(rep);
+            last = idx + ch.len_utf8();
         }
+    }
+    if last < s.len() {
+        out.push_str(&s[last..]);
     }
     out.push('"');
 }

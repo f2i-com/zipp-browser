@@ -21,7 +21,7 @@
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast as ox;
@@ -29,8 +29,17 @@ use oxc_ast_visit::Visit;
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType};
 
-fn script_cache() -> &'static Mutex<HashMap<(u64, usize), String>> {
-    static CACHE: OnceLock<Mutex<HashMap<(u64, usize), String>>> = OnceLock::new();
+/// Cached rewrite outcome: `None` means the source required no AST rewrites,
+/// avoiding pinning multi-megabyte unchanged bundles in static memory.
+type CachedRewrite = Option<Arc<str>>;
+
+fn script_cache() -> &'static Mutex<HashMap<(u64, usize), CachedRewrite>> {
+    static CACHE: OnceLock<Mutex<HashMap<(u64, usize), CachedRewrite>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn aggressive_cache() -> &'static Mutex<HashMap<(u64, usize), CachedRewrite>> {
+    static CACHE: OnceLock<Mutex<HashMap<(u64, usize), CachedRewrite>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -77,6 +86,28 @@ const AGGRESSIVE: Config = Config {
     chunk_max_stmts: 250,
 };
 
+fn run_pipeline(source: &str, cfg: Config) -> Option<String> {
+    let (pass1, needs_chunk1, saw_large_lit1) = run_pass(source, cfg, false, false);
+    if saw_large_lit1 {
+        let cur1 = pass1.as_deref().unwrap_or(source);
+        let (pass2, needs_chunk2, _) = run_pass(cur1, cfg, true, false);
+        let merged2 = pass2.or(pass1);
+        if needs_chunk2 || needs_chunk1 {
+            let cur2 = merged2.as_deref().unwrap_or(source);
+            let (pass3, _, _) = run_pass(cur2, cfg, false, true);
+            pass3.or(merged2)
+        } else {
+            merged2
+        }
+    } else if needs_chunk1 {
+        let cur1 = pass1.as_deref().unwrap_or(source);
+        let (pass2, _, _) = run_pass(cur1, cfg, false, true);
+        pass2.or(pass1)
+    } else {
+        pass1
+    }
+}
+
 /// Prepare a classic script before handing it to `zipp-vm`.
 ///
 /// Small scripts without `.setValue(` skip parsing completely so there is no
@@ -87,36 +118,82 @@ pub(crate) fn prepare_script(source: &str) -> String {
     }
     let key = hash_source(source);
     if let Some(hit) = script_cache().lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-        return hit.clone();
+        return match hit {
+            Some(rewritten) => rewritten.to_string(),
+            None => source.to_string(),
+        };
     }
-    let (pass1, needs_chunk1) = run_pass(source, STANDARD, false, false);
-    let result = if pass1.len() >= 65_536 || needs_chunk1 {
-        let (pass2, needs_chunk2) = run_pass(&pass1, STANDARD, true, false);
-        if needs_chunk2 {
-            run_pass(&pass2, STANDARD, false, true).0
-        } else {
-            pass2
-        }
-    } else {
-        pass1
-    };
+    let rewritten = run_pipeline(source, STANDARD);
     let mut cache = script_cache().lock().unwrap_or_else(|e| e.into_inner());
     if cache.len() >= 64 {
         cache.clear();
     }
-    cache.insert(key, result.clone());
-    result
+    match rewritten {
+        Some(out) => {
+            cache.insert(key, Some(Arc::from(out.as_str())));
+            out
+        }
+        None => {
+            cache.insert(key, None);
+            source.to_string()
+        }
+    }
+}
+
+/// Owned counterpart to [`prepare_script`] that moves `source` zero-copy when
+/// no AST rewrite is required.
+pub(crate) fn prepare_script_owned(source: String) -> String {
+    if source.len() < 4096 && !source.contains(".setValue(") {
+        return source;
+    }
+    let key = hash_source(&source);
+    if let Some(hit) = script_cache().lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return match hit {
+            Some(rewritten) => rewritten.to_string(),
+            None => source,
+        };
+    }
+    let rewritten = run_pipeline(&source, STANDARD);
+    let mut cache = script_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= 64 {
+        cache.clear();
+    }
+    match rewritten {
+        Some(out) => {
+            cache.insert(key, Some(Arc::from(out.as_str())));
+            out
+        }
+        None => {
+            cache.insert(key, None);
+            source
+        }
+    }
 }
 
 /// Aggressive fallback used only when `zipp-vm` reports a 32,768-register
 /// overflow on a huge minified bundle.
 pub(crate) fn prepare_script_aggressive(source: &str) -> String {
-    let (pass1, _) = run_pass(source, AGGRESSIVE, false, false);
-    let (pass2, needs_chunk) = run_pass(&pass1, AGGRESSIVE, true, false);
-    if needs_chunk {
-        run_pass(&pass2, AGGRESSIVE, false, true).0
-    } else {
-        pass2
+    let key = hash_source(source);
+    if let Some(hit) = aggressive_cache().lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return match hit {
+            Some(rewritten) => rewritten.to_string(),
+            None => source.to_string(),
+        };
+    }
+    let rewritten = run_pipeline(source, AGGRESSIVE);
+    let mut cache = aggressive_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= 32 {
+        cache.clear();
+    }
+    match rewritten {
+        Some(out) => {
+            cache.insert(key, Some(Arc::from(out.as_str())));
+            out
+        }
+        None => {
+            cache.insert(key, None);
+            source.to_string()
+        }
     }
 }
 
@@ -125,11 +202,11 @@ pub(crate) fn is_register_limit_error(err: &str) -> bool {
     err.contains("more than 32768 registers") || err.contains("too many locals, temporaries or literal elements")
 }
 
-fn run_pass(source: &str, cfg: Config, enable_builders: bool, enable_chunking: bool) -> (String, bool) {
+fn run_pass(source: &str, cfg: Config, enable_builders: bool, enable_chunking: bool) -> (Option<String>, bool, bool) {
     let allocator = Allocator::default();
     let ret = Parser::new(&allocator, source, SourceType::script()).parse();
     if !ret.errors.is_empty() {
-        return (source.to_string(), false);
+        return (None, false, false);
     }
 
     let mut edits: Vec<Edit> = Vec::new();
@@ -140,15 +217,17 @@ fn run_pass(source: &str, cfg: Config, enable_builders: bool, enable_chunking: b
         enable_chunking,
         in_unsafe_control_flow: 0,
         saw_large_stmt_list: false,
+        saw_large_literal: false,
         edits: &mut edits,
     };
     visitor.visit_program(&ret.program);
     let needs_chunk = visitor.saw_large_stmt_list;
+    let saw_large_lit = visitor.saw_large_literal;
 
     if edits.is_empty() {
-        return (source.to_string(), needs_chunk);
+        return (None, needs_chunk, saw_large_lit);
     }
-    (apply_edits(source, edits), needs_chunk)
+    (Some(apply_edits(source, edits)), needs_chunk, saw_large_lit)
 }
 
 fn apply_edits(source: &str, mut edits: Vec<Edit>) -> String {
@@ -181,6 +260,7 @@ struct OptVisitor<'a, 'b> {
     /// dynamic scope lookups.
     in_unsafe_control_flow: u32,
     saw_large_stmt_list: bool,
+    saw_large_literal: bool,
     edits: &'b mut Vec<Edit>,
 }
 
@@ -457,16 +537,18 @@ impl<'a> Visit<'a> for OptVisitor<'a, '_> {
                 return;
             }
         }
-        if self.enable_builders
-            && it.properties.len() >= self.cfg.obj_builder_min_props
-            && let Some(builder) = build_object_iife(it, self.source)
-        {
-            self.edits.push(Edit {
-                start: span.start,
-                end: span.end,
-                text: builder,
-            });
-            return;
+        if it.properties.len() >= self.cfg.obj_builder_min_props {
+            self.saw_large_literal = true;
+            if self.enable_builders
+                && let Some(builder) = build_object_iife(it, self.source)
+            {
+                self.edits.push(Edit {
+                    start: span.start,
+                    end: span.end,
+                    text: builder,
+                });
+                return;
+            }
         }
         oxc_ast_visit::walk::walk_object_expression(self, it);
     }
@@ -485,16 +567,18 @@ impl<'a> Visit<'a> for OptVisitor<'a, '_> {
                 return;
             }
         }
-        if self.enable_builders
-            && it.elements.len() >= self.cfg.arr_builder_min_elems
-            && let Some(builder) = build_array_iife(it, self.source)
-        {
-            self.edits.push(Edit {
-                start: span.start,
-                end: span.end,
-                text: builder,
-            });
-            return;
+        if it.elements.len() >= self.cfg.arr_builder_min_elems {
+            self.saw_large_literal = true;
+            if self.enable_builders
+                && let Some(builder) = build_array_iife(it, self.source)
+            {
+                self.edits.push(Edit {
+                    start: span.start,
+                    end: span.end,
+                    text: builder,
+                });
+                return;
+            }
         }
         oxc_ast_visit::walk::walk_array_expression(self, it);
     }

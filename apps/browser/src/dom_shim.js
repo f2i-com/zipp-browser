@@ -219,8 +219,8 @@ function __parseCssDecls(style, text) {
             var old = __moCount && this._el ? __styleText(this) : null;
             __clearStyle(this);
             __parseCssDecls(this, v);
-            if (this._el && this._el.attributes) delete this._el.attributes.style;
-            __domMutations++;
+            if (this._el && this._el._attributes) delete this._el._attributes.style;
+            if (this._el) __markMut(this._el); else __domMutations++;
             if (__moCount && this._el) __moNotify(this._el, "attributes", "style", old, null, null);
         }
     });
@@ -260,8 +260,8 @@ function __parseCssDecls(style, text) {
             if (imp) this._imp[k] = true;
             else delete this._imp[k];
         }
-        if (this._el && this._el.attributes) delete this._el.attributes.style;
-        __domMutations++;
+        if (this._el && this._el._attributes) delete this._el._attributes.style;
+        if (this._el) __markMut(this._el); else __domMutations++;
         if (__moCount && this._el) __moNotify(this._el, "attributes", "style", old, null, null);
     });
     // Either spelling: `style.backgroundColor = x` then
@@ -287,8 +287,8 @@ function __parseCssDecls(style, text) {
         if (n !== k) delete this[n];
         delete this._imp[k];
         delete this._imp[n];
-        if (this._el && this._el.attributes) delete this._el.attributes.style;
-        __domMutations++;
+        if (this._el && this._el._attributes) delete this._el._attributes.style;
+        if (this._el) __markMut(this._el); else __domMutations++;
         if (__moCount && this._el) __moNotify(this._el, "attributes", "style", old, null, null);
         return v;
     });
@@ -320,8 +320,8 @@ var __styleProxyHandler = {
         if (t[k] === v) return true;
         var old = __moCount && t._el ? __styleText(t) : null;
         t[k] = v;
-        if (t._el && t._el.attributes) delete t._el.attributes.style;
-        __domMutations++;
+        if (t._el && t._el._attributes) delete t._el._attributes.style;
+        if (t._el) __markMut(t._el); else __domMutations++;
         if (__moCount && t._el) __moNotify(t._el, "attributes", "style", old, null, null);
         return true;
     },
@@ -329,18 +329,19 @@ var __styleProxyHandler = {
         if (k !== "_el" && k !== "_imp" && Object.prototype.hasOwnProperty.call(t, k)) {
             var old = __moCount && t._el ? __styleText(t) : null;
             delete t[k];
-            if (t._el && t._el.attributes) delete t._el.attributes.style;
-            __domMutations++;
+            if (t._el && t._el._attributes) delete t._el._attributes.style;
+            if (t._el) __markMut(t._el); else __domMutations++;
             if (__moCount && t._el) __moNotify(t._el, "attributes", "style", old, null, null);
             return true;
         }
         return delete t[k];
     }
 };
-function __makeStyle(el) {
+function __makeStyle(el, initialCss) {
     var s = Object.create(__styleProto);
     Object.defineProperty(s, '_el', { value: el || null, enumerable: false, writable: true, configurable: true });
     Object.defineProperty(s, '_imp', { value: {}, enumerable: false, writable: true, configurable: true });
+    if (initialCss) __parseCssDecls(s, initialCss);
     return new Proxy(s, __styleProxyHandler);
 }
 
@@ -359,14 +360,22 @@ var ClassList = class ClassList {
         var old = this._el.className || "";
         if (old === next) return;
         this._el.className = next;
-        __domMutations++;
+        __markMut(this._el);
         if (__moCount) __moNotify(this._el, "attributes", "class", old, null, null);
     }
     get length() { return this._list().length; }
     item(index) { var l=this._list(); return index>=0&&index<l.length?l[index]:null; }
     add() { var c=this._list(); for(var i=0;i<arguments.length;i++) if(c.indexOf(arguments[i])<0) c.push(arguments[i]); this._commit(c.join(" ")); }
     remove() { var c=this._list(); for(var i=0;i<arguments.length;i++){var j=c.indexOf(arguments[i]);if(j>=0)c.splice(j,1);} this._commit(c.join(" ")); }
-    contains(v) { return (" "+(this._el.className||"")+" ").indexOf(" "+v+" ")>=0; }
+    contains(v) {
+        var s = this._el.className;
+        if (!s) return false;
+        v = String(v);
+        if (!v || /\s/.test(v)) return false;
+        if (s === v) return true;
+        if (s.indexOf(v) < 0) return false;
+        return this._list().indexOf(v) >= 0;
+    }
     toggle(v,f) { if(f!==undefined){f?this.add(v):this.remove(v);return !!f;} if(this.contains(v)){this.remove(v);return false;} this.add(v);return true; }
     replace(oldCls,newCls) { var c=this._list(); var i=c.indexOf(oldCls); if(i<0) return false; c[i]=newCls; this._commit(c.join(" ")); return true; }
     get value() { return this._el.className||""; }
@@ -398,10 +407,12 @@ function __keepNode(node) {
     __nodesById[node._id] = node;
     __nodeCount++;
     var kept = null;
-    for (var t in node._listeners) {
-        if (node._listeners[t].length) {
-            kept = kept || {};
-            kept[t] = node._listeners[t].slice();
+    if (node._listeners) {
+        for (var t in node._listeners) {
+            if (node._listeners[t].length) {
+                kept = kept || {};
+                kept[t] = node._listeners[t].slice();
+            }
         }
     }
     if (kept) { __eventHandlers[node._id] = kept; __listenerVersion++; }
@@ -563,16 +574,16 @@ var DOMNode = class DOMNode extends EventTarget {
         this.nodeName = nodeName || "";
         this._childNodes = [];
         this._parentNode = null;
-        // Use _id-based lookup since VM indexOf may fail on object references
-        this._findChild = function(target) {
-            var kids = this._childNodes;
-            for (var i = 0; i < kids.length; i++) {
-                if (kids[i] === target || (kids[i] && target && kids[i]._id === target._id)) return i;
-            }
-            return -1;
-        };
         this.ownerDocument = null;
-        this._listeners = {};
+        this._listeners = null;
+    }
+    // Use _id-based lookup on prototype (avoids allocating a closure per DOM node).
+    _findChild(target) {
+        var kids = this._childNodes;
+        for (var i = 0; i < kids.length; i++) {
+            if (kids[i] === target || (kids[i] && target && kids[i]._id === target._id)) return i;
+        }
+        return -1;
     }
     get childNodes() { return this._childNodes; }
     get parentNode() { return this._parentNode; }
@@ -620,7 +631,12 @@ var DOMNode = class DOMNode extends EventTarget {
         }
         return old;
     }
-    contains(o) { if(this===o)return true; for(var i=0;i<this.childNodes.length;i++) if(this.childNodes[i].contains(o))return true; return false; }
+    contains(o) {
+        for (var cur = o; cur; cur = cur._parentNode) {
+            if (cur === this) return true;
+        }
+        return false;
+    }
     isSameNode(o) { return this === o; }
     // Where `o` is from here, in DOCUMENT_POSITION_* bits: React and xyflow
     // put nodes in document order with it.
@@ -656,6 +672,7 @@ var DOMNode = class DOMNode extends EventTarget {
                 arr.push(item);
             }
         }
+        if (!this._listeners) this._listeners = {};
         if(!this._listeners[t]) this._listeners[t]=[];
         insert(this._listeners[t], wrapped);
         if(!__eventHandlers[this._id]) __eventHandlers[this._id]={};
@@ -668,7 +685,7 @@ var DOMNode = class DOMNode extends EventTarget {
     // Must also drop it from __eventHandlers: that registry is what Rust reads
     // to decide which nodes get events, so a listener removed here but left
     // there keeps being called for the life of the page.
-    removeEventListener(t,fn) { if(this._listeners[t]) this._listeners[t]=this._listeners[t].filter(function(f){return f!==fn && f.__orig!==fn;}); var m=__eventHandlers[this._id]; if(m&&m[t]) m[t]=m[t].filter(function(f){return f!==fn && f.__orig!==fn;}); __listenerVersion++; }
+    removeEventListener(t,fn) { if(this._listeners && this._listeners[t]) this._listeners[t]=this._listeners[t].filter(function(f){return f!==fn && f.__orig!==fn;}); var m=__eventHandlers[this._id]; if(m&&m[t]) m[t]=m[t].filter(function(f){return f!==fn && f.__orig!==fn;}); __listenerVersion++; }
     // An event script dispatches: to this node's listeners, then -- one that
     // bubbles -- each ancestor's, up to the document (which keeps the
     // window's), until one stops it. It reached the target's own listeners
@@ -748,49 +765,50 @@ var __attrMapProto = Object.create(Object.prototype, {
 Object.defineProperty(__attrMapProto, Symbol.iterator, {
     value: function () { var self = this; return __attrNames(this).map(function (n) { return __attrNode(self, n); })[Symbol.iterator](); }
 });
+var __attrProxyHandler = {
+    get: function (t, k) {
+        if (typeof k === "string" && k.length > 0) {
+            var c0 = k.charCodeAt(0);
+            if (c0 >= 48 && c0 <= 57 && /^(0|[1-9]\d*)$/.test(k)) {
+                var name = __attrNames(t)[Number(k)];
+                return name === undefined ? undefined : __attrNode(t, name);
+            }
+        }
+        var v = t[k];
+        return typeof v === "function" ? v.bind(t) : v;
+    }
+};
 function __makeAttrMap(el) {
     var map = Object.create(__attrMapProto);
     Object.defineProperty(map, "__el", { value: el });
-    return new Proxy(map, {
-        get: function (t, k) {
-            if (typeof k === "string" && k.length > 0) {
-                var c0 = k.charCodeAt(0);
-                if (c0 >= 48 && c0 <= 57 && /^(0|[1-9]\d*)$/.test(k)) {
-                    var name = __attrNames(t)[Number(k)];
-                    return name === undefined ? undefined : __attrNode(t, name);
-                }
-            }
-            var v = t[k];
-            return typeof v === "function" ? v.bind(t) : v;
-        }
-    });
+    return new Proxy(map, __attrProxyHandler);
+}
+var __idCache = Object.create(null);
+var __idDup = {};
+function __idCacheSet(el, oldId, newId) {
+    if (oldId && __idCache[oldId] === el) delete __idCache[oldId];
+    if (newId) {
+        var cur = __idCache[newId];
+        if (cur === undefined) __idCache[newId] = el;
+        else if (cur !== el) __idCache[newId] = __idDup;
+    }
 }
 
 var Element = class Element extends DOMNode {
     constructor(tag,ns) {
         super(1, tag.toUpperCase());
         var ltag = tag.toLowerCase();
-        // Define built-in DOM fields as own properties via defineProperty so
-        // custom element subclasses that define prototype setters (e.g.
-        // Polymer's `set style`/`set dataset`) never fire before `super()`
-        // finishes initializing subclass state.
-        Object.defineProperties(this, {
-            tagName: { value: tag.toUpperCase(), writable: true, enumerable: true, configurable: true },
-            localName: { value: ltag, writable: true, enumerable: true, configurable: true },
-            namespaceURI: { value: ns || "http://www.w3.org/1999/xhtml", writable: true, enumerable: true, configurable: true },
-            attributes: { value: __makeAttrMap(this), writable: true, enumerable: true, configurable: true },
-            style: { value: __makeStyle(this), writable: true, enumerable: true, configurable: true },
-            _className: { value: "", writable: true, configurable: true },
-            _domId: { value: "", writable: true, configurable: true },
-            dataset: { value: _makeDataset(this), writable: true, enumerable: true, configurable: true },
-            classList: { value: new ClassList(this), writable: true, enumerable: true, configurable: true },
-            offsetTop: { value: 0, writable: true, enumerable: true, configurable: true },
-            offsetLeft: { value: 0, writable: true, enumerable: true, configurable: true },
-            clientTop: { value: 0, writable: true, enumerable: true, configurable: true },
-            clientLeft: { value: 0, writable: true, enumerable: true, configurable: true },
-        });
+        // Lazy-initialize `attributes`, `style`, `dataset`, and `classList` on
+        // prototype getters (instead of eagerly allocating 3 Proxies + ~12 closures
+        // + 14 property descriptors in every constructor). Also never assigns to
+        // `this.style`/`this.dataset` during `super()`, keeping Polymer subclasses safe.
+        this.tagName = tag.toUpperCase();
+        this.localName = ltag;
+        this.namespaceURI = ns || "http://www.w3.org/1999/xhtml";
+        this._className = "";
+        this._domId = "";
         if (ltag === "input" || ltag === "button" || ltag === "select" || ltag === "option" || ltag === "textarea" || ltag === "fieldset" || ltag === "optgroup") {
-            this.checked = false;
+            this._checked = false;
             this.defaultValue = "";
             this.defaultChecked = false;
             this.defaultSelected = false;
@@ -799,19 +817,61 @@ var Element = class Element extends DOMNode {
         }
     }
 
+    get attributes() {
+        if (!this._attributes) {
+            var m = __makeAttrMap(this);
+            if (this._className) m["class"] = this._className;
+            if (this._domId) m["id"] = this._domId;
+            this._attributes = m;
+        }
+        return this._attributes;
+    }
+    set attributes(v) { this._attributes = v; }
+    get style() {
+        if (!this._style) {
+            var raw = this._attributes && Object.prototype.hasOwnProperty.call(this._attributes, "style")
+                ? this._attributes.style : "";
+            this._style = __makeStyle(this, raw);
+        }
+        return this._style;
+    }
+    set style(v) {
+        if (v && typeof v === "object" && v.__moProxy) { this._style = v; return; }
+        this.style.cssText = v == null ? "" : String(v);
+    }
+    get dataset() {
+        if (!this._dataset) this._dataset = _makeDataset(this);
+        return this._dataset;
+    }
+    set dataset(v) { this._dataset = v; }
+    get classList() {
+        if (!this._classList) this._classList = new ClassList(this);
+        return this._classList;
+    }
+    set classList(v) { this._classList = v; }
+    get checked() { return !!this._checked; }
+    set checked(v) {
+        v = !!v;
+        if (this._checked !== v) {
+            this._checked = v;
+            __markMut(this);
+        }
+    }
+
     get className() { return this._className || ""; }
     set className(v) {
         v = v == null ? "" : String(v);
         if (this._className !== v) __markMut(this);
         this._className = v;
-        this.attributes["class"] = v;
+        if (this._attributes) this._attributes["class"] = v;
     }
     get id() { return this._domId || ""; }
     set id(v) {
         v = v == null ? "" : String(v);
         if (this._domId !== v) __markMut(this);
+        __idCacheSet(this, this._domId, v);
         this._domId = v;
-        this.attributes["id"] = v;
+        if (this._attributes) this._attributes["id"] = v;
     }
 
     /// The `<option>` elements under a `<select>`, in document order.
@@ -837,29 +897,92 @@ var Element = class Element extends DOMNode {
     setAttribute(n,v) {
         n=String(n); v=String(v);
         var old = (__ceCount > 0 || __moCount > 0) ? this.getAttribute(n) : null;
-        if(this.attributes[n]!==v) __markMut(this); this.attributes[n]=v; if(n==="class")this._className=v; if(n==="id")this._domId=v; if(n==="style"){__clearStyle(this.style);this._ps(v);}
+        if (n === "class") {
+            if (this._className !== v) __markMut(this);
+            this._className = v;
+            if (this._attributes) this._attributes["class"] = v;
+        } else if (n === "id") {
+            if (this._domId !== v) __markMut(this);
+            __idCacheSet(this, this._domId, v);
+            this._domId = v;
+            if (this._attributes) this._attributes["id"] = v;
+        } else {
+            var attrs = this.attributes;
+            if (attrs[n] !== v) __markMut(this);
+            attrs[n] = v;
+            if (n === "style" && this._style) { __clearStyle(this._style); this._ps(v); }
+        }
         if (this.tagName === "LINK" && (n === "rel" || n === "href")) __maybeFireLinkLoad(this);
         if (__moCount > 0) __moNotify(this, "attributes", n, old, null, null);
         if (__ceCount > 0) __ceAttributeChanged(this, n, old, v);
     }
-    getAttribute(n) { n=String(n); if(n==="class")return Object.prototype.hasOwnProperty.call(this.attributes,"class")?this.attributes["class"]:(this._className||null); if(n==="id")return Object.prototype.hasOwnProperty.call(this.attributes,"id")?this.attributes["id"]:(this._domId||null); if(n==="style"){ if(Object.prototype.hasOwnProperty.call(this.attributes,"style"))return this.attributes.style; var st=__styleText(this.style); return st||null; } return Object.prototype.hasOwnProperty.call(this.attributes,n)?this.attributes[n]:null; }
+    getAttribute(n) {
+        n = String(n);
+        var a = this._attributes;
+        if (n === "class") return (a && Object.prototype.hasOwnProperty.call(a, "class")) ? a["class"] : (this._className || null);
+        if (n === "id") return (a && Object.prototype.hasOwnProperty.call(a, "id")) ? a["id"] : (this._domId || null);
+        if (n === "style") {
+            if (a && Object.prototype.hasOwnProperty.call(a, "style")) return a.style;
+            if (!this._style) return null;
+            var st = __styleText(this._style);
+            return st || null;
+        }
+        return (a && Object.prototype.hasOwnProperty.call(a, n)) ? a[n] : null;
+    }
     removeAttribute(n) {
-        n=String(n);
+        n = String(n);
         var old = this.getAttribute(n);
-        if(old===null) return;
-        __markMut(this); delete this.attributes[n];
-        if(n==="class")this._className=""; if(n==="id")this._domId=""; if(n==="style")__clearStyle(this.style);
+        if (old === null) return;
+        __markMut(this);
+        if (this._attributes) delete this._attributes[n];
+        if (n === "class") this._className = "";
+        if (n === "id") {
+            __idCacheSet(this, this._domId, "");
+            this._domId = "";
+        }
+        if (n === "style" && this._style) __clearStyle(this._style);
         if (__moCount > 0) __moNotify(this, "attributes", n, old, null, null);
         if (__ceCount > 0) __ceAttributeChanged(this, n, old, null);
     }
-    hasAttribute(n) { n=String(n); return Object.prototype.hasOwnProperty.call(this.attributes,n)||!!(n==="class"&&this.className)||!!(n==="id"&&this.id)||!!(n==="style"&&__styleText(this.style)); }
-    hasAttributes() { return __attrNames(this.attributes).length>0; }
+    hasAttribute(n) {
+        n = String(n);
+        var a = this._attributes;
+        return !!(a && Object.prototype.hasOwnProperty.call(a, n))
+            || !!(n === "class" && this._className)
+            || !!(n === "id" && this._domId)
+            || !!(n === "style" && this._style && __styleText(this._style));
+    }
+    hasAttributes() {
+        return !!(this._className || this._domId || (this._attributes && __attrNames(this._attributes).length > 0) || (this._style && __styleText(this._style)));
+    }
     setAttributeNS(ns,n,v) { this.setAttribute(n,v); }
     getAttributeNS(ns,n) { return this.getAttribute(n); }
     hasAttributeNS(ns,n) { return this.hasAttribute(n); }
     removeAttributeNS(ns,n) { this.removeAttribute(n); }
     getElementsByTagName(tag) { var r=[]; tag=tag.toUpperCase(); function w(n){for(var i=0;i<n.childNodes.length;i++){var c=n.childNodes[i];if(c.nodeType===1&&(tag==="*"||c.tagName===tag))r.push(c);if(c.nodeType===1)w(c);}} w(this); return r; }
-    getElementsByClassName(cls) { var r=[]; function w(n){for(var i=0;i<n.childNodes.length;i++){var c=n.childNodes[i];if(c.nodeType===1&&c.classList&&c.classList.contains(cls))r.push(c);if(c.nodeType===1)w(c);}} w(this); return r; }
+    getElementsByClassName(cls) {
+        var want = String(cls || "").trim().split(/\s+/).filter(function(x){return x;});
+        if (!want.length) return [];
+        var r = [];
+        function w(n) {
+            for (var i = 0; i < n._childNodes.length; i++) {
+                var c = n._childNodes[i];
+                if (c.nodeType === 1) {
+                    var cn = c._className;
+                    if (cn) {
+                        var ok = true;
+                        for (var j = 0; j < want.length; j++) {
+                            if (cn.indexOf(want[j]) < 0 || !c.classList.contains(want[j])) { ok = false; break; }
+                        }
+                        if (ok) r.push(c);
+                    }
+                    w(c);
+                }
+            }
+        }
+        w(this);
+        return r;
+    }
     querySelector(sel) { return _qs(this,sel,false); }
     querySelectorAll(sel) { return _qs(this,sel,true); }
     // Its box in the viewport, from the last layout (zeros before there is one).
@@ -1083,7 +1206,15 @@ var CharacterData = class CharacterData extends DOMNode {
     // text node through `nodeValue` (a count going from 3 to 4), and nothing
     // on the screen, or read back through `textContent`, changed.
     get data() { return this._d; }
-    set data(v) { v = v == null ? "" : String(v); if (v !== this._d) { this._d = v; __domMutations++; } }
+    set data(v) {
+        v = v == null ? "" : String(v);
+        if (v !== this._d) {
+            var old = this._d;
+            this._d = v;
+            __markMut(this);
+            if (__moCount) __moNotify(this, "characterData", null, old, null, null);
+        }
+    }
     get nodeValue() { return this._d; }
     set nodeValue(v) { this.data = v; }
     get textContent() { return this._d; }
@@ -2182,6 +2313,7 @@ function __parseCssRules(css, sheet, parentRule, inStyleRule) {
     return out;
 }
 
+var __cssSheetMutGen = 0;
 var CSSStyleSheet = class CSSStyleSheet {
     constructor() { this._rawText = ""; this._dirty = false; this.cssRules = []; }
     get _text() {
@@ -2195,6 +2327,7 @@ var CSSStyleSheet = class CSSStyleSheet {
         this._dirty = false;
         this.cssRules = __parseCssRules(s, this, null, false);
         __domMutations++;
+        __cssSheetMutGen = __domMutations;
     }
     replace(text) { this.replaceSync(text); return Promise.resolve(this); }
     insertRule(rule, idx) {
@@ -2208,6 +2341,7 @@ var CSSStyleSheet = class CSSStyleSheet {
         this.cssRules.splice(pos, 0, r);
         this._dirty = true;
         __domMutations++;
+        __cssSheetMutGen = __domMutations;
         return pos;
     }
     deleteRule(idx) {
@@ -2218,6 +2352,7 @@ var CSSStyleSheet = class CSSStyleSheet {
         this.cssRules.splice(pos, 1);
         this._dirty = true;
         __domMutations++;
+        __cssSheetMutGen = __domMutations;
     }
 };
 Object.defineProperty(CSSStyleSheet.prototype, Symbol.toStringTag, { value: "CSSStyleSheet", configurable: true });
@@ -2235,7 +2370,7 @@ var ShadowRoot = class ShadowRoot extends DocumentFragment {
         __shadowRootsById[this._id] = this;
     }
     get innerHTML() { return __sc(this); }
-    set innerHTML(v) { while (this._childNodes.length) __rawRemoveChild(this, this._childNodes[this._childNodes.length - 1]); if (v) __rawAppendChild(this, __markupText(String(v))); __domMutations++; }
+    set innerHTML(v) { while (this._childNodes.length) __rawRemoveChild(this, this._childNodes[this._childNodes.length - 1]); if (v) __rawAppendChild(this, __markupText(String(v))); __markMut(this); }
     get activeElement() { var a = doc.activeElement; return a && this.contains(a) ? a : null; }
     getElementById(id) { function w(n) { for (var i = 0; i < n.childNodes.length; i++) { var c = n.childNodes[i]; if (c.nodeType === 1 && c.id === id) return c; var f = w(c); if (f) return f; } return null; } return w(this); }
     querySelector(s) { return _qs(this, s, false); }
@@ -2245,7 +2380,7 @@ Element.prototype.attachShadow = function (init) {
     if (!init || (init.mode !== "open" && init.mode !== "closed")) throw new TypeError("Failed to execute 'attachShadow' on 'Element': The provided value is not a valid enum value of type ShadowRootMode.");
     if (this._shadowRoot) throw new DOMException("Failed to execute 'attachShadow' on 'Element': Shadow root cannot be created on a host which already hosts a shadow tree.", "NotSupportedError");
     this._shadowRoot = new ShadowRoot(this, init);
-    __domMutations++;
+    __markMut(this);
     return this._shadowRoot;
 };
 Object.defineProperty(Element.prototype, "shadowRoot", {
@@ -2525,7 +2660,10 @@ Object.defineProperty(Element.prototype, "value", {
         if (this.tagName === "OPTION") { this.setAttribute("value", v); return; }
         if (this.tagName === "TEXTAREA") v = v.replace(/\r\n?/g, "\n");
         else if (this.tagName === "INPUT" && !/^(checkbox|radio|file|hidden|range|color)$/i.test(this.getAttribute && this.getAttribute("type") || "")) v = v.replace(/[\r\n]/g, "");
-        this._value = v;
+        if (this._value !== v) {
+            this._value = v;
+            __markMut(this);
+        }
     }
 });
 // <select> and its <option>s, as the DOM has them: one option chosen (the
@@ -2552,7 +2690,7 @@ function __selectValue(sel, v) {
     for (var i = 0; i < opts.length; i++) if (opts[i].value === v) { opts[i].selected = true; return; }
     for (var k = 0; k < opts.length; k++) opts[k]._sel = false;
     sel._noChoice = true;
-    __domMutations++;
+    __markMut(sel);
 }
 Object.defineProperty(Element.prototype, "selected", {
     configurable: true,
@@ -2572,7 +2710,7 @@ Object.defineProperty(Element.prototype, "selected", {
         }
         if (sel && v) sel._noChoice = false;
         this._sel = v;
-        __domMutations++;
+        __markMut(sel || this);
     }
 });
 Object.defineProperty(Element.prototype, "selectedIndex", {
@@ -2585,7 +2723,7 @@ Object.defineProperty(Element.prototype, "selectedIndex", {
         if (i >= 0 && i < opts.length) { opts[i].selected = true; return; }
         for (var k = 0; k < opts.length; k++) opts[k]._sel = false;
         this._noChoice = true;
-        __domMutations++;
+        __markMut(this);
     }
 });
 Object.defineProperty(Element.prototype, "selectedOptions", {
@@ -3580,6 +3718,9 @@ var Document = class Document extends DOMNode {
     createElement(tag) {
         __createElement_count++;
         var name = String(tag).toLowerCase(), def = customElements._defs[name];
+        if ((name === "audio" || name === "video") && typeof globalThis.__zippLoadShim === "function") {
+            globalThis.__zippLoadShim("webaudio");
+        }
         var el = def ? __ceMake(def) : new (__htmlInterfaces[name] || __HTMLElementClass)(name);
         el.ownerDocument = this;
         return el;
@@ -3621,8 +3762,15 @@ var Document = class Document extends DOMNode {
     }
     createRange() { return new Range(); }
     getElementById(id) {
-        function w(n) { if (n.nodeType === 1 && n.id === id) return n; for (var i = 0; i < n.childNodes.length; i++) { var f = w(n.childNodes[i]); if (f) return f; } return null; }
-        return w(this);
+        id = String(id);
+        if (this === doc) {
+            var cached = __idCache[id];
+            if (cached && cached !== __idDup && cached._domId === id && this.contains(cached)) return cached;
+        }
+        function w(n) { if (n.nodeType === 1 && n._domId === id) return n; for (var i = 0; i < n._childNodes.length; i++) { var f = w(n._childNodes[i]); if (f) return f; } return null; }
+        var found = w(this);
+        if (found && this === doc && __idCache[id] !== __idDup) __idCache[id] = found;
+        return found;
     }
     getElementsByName(name) {
         name = String(name);
@@ -3701,7 +3849,18 @@ function __inBody(n) {
 }
 function __markMut(n) {
     __domMutations++;
-    if (__zippSeeded && n && __inBody(n)) __bodyMutations++;
+    if (!n) return;
+    var gen = __domMutations;
+    var body = typeof doc !== "undefined" && doc ? doc.body : null;
+    var cur = n;
+    while (cur) {
+        cur._mutGen = gen;
+        if (cur === body) {
+            if (__zippSeeded) __bodyMutations++;
+            break;
+        }
+        cur = cur._parentNode || cur.host || null;
+    }
 }
 // Document properties (core methods live on Document.prototype so detached
 // documents from DOMImplementation.createHTMLDocument() and prototype-patching
@@ -4004,6 +4163,10 @@ Element.prototype.webkitRequestFullscreen = Element.prototype.requestFullscreen;
 // a re-render and the layout after it the element's new node has no boxes
 // yet, and it keeps the ones it had -- while it is in the page: one taken
 // out has none, as in Chrome.
+Element.prototype.offsetTop = 0;
+Element.prototype.offsetLeft = 0;
+Element.prototype.clientTop = 0;
+Element.prototype.clientLeft = 0;
 var __lastBoxes = new WeakMap();
 var __lastRects = new WeakMap();
 function __zippBox(el) {
@@ -4075,11 +4238,19 @@ var ResizeObserver = class ResizeObserver {
         if (__resizeObservers.indexOf(this) < 0) __resizeObservers.push(this);
         if (!__resizeTimer) __resizeTimer = __zippSetTimer(__zippDeliverResizeObservations, 100, [], true);
     }
-    unobserve(el) { this._targets = this._targets.filter(function (t) { return t.el !== el; }); }
+    unobserve(el) {
+        this._targets = this._targets.filter(function (t) { return t.el !== el; });
+        if (!this._targets.length) {
+            var i = __resizeObservers.indexOf(this);
+            if (i >= 0) __resizeObservers.splice(i, 1);
+            if (!__resizeObservers.length && __resizeTimer) { clearTimeout(__resizeTimer); __resizeTimer = 0; }
+        }
+    }
     disconnect() {
         this._targets = [];
         var i = __resizeObservers.indexOf(this);
         if (i >= 0) __resizeObservers.splice(i, 1);
+        if (!__resizeObservers.length && __resizeTimer) { clearTimeout(__resizeTimer); __resizeTimer = 0; }
     }
 };
 
@@ -4384,8 +4555,11 @@ function __zippSetTimer(fn, ms, args, repeat) {
     return id;
 }
 function __zippClearTimer(id) {
-    delete __timers[id];
-    __timerCancelled[id] = true;
+    if (Object.prototype.hasOwnProperty.call(__timers, id)) {
+        delete __timers[id];
+        return;
+    }
+    if (__timerQueue.length > 0) __timerCancelled[id] = true;
 }
 // Move the timers that are due into `__timerQueue`, earliest first.
 function __zippDueTimers() {
@@ -4739,39 +4913,46 @@ if (!Array.prototype.keys) Array.prototype.keys = function() { var i = 0, self =
 function __Storage(kind) {
     this._data = {};
     this._kind = kind === true ? "local" : (typeof kind === "string" ? kind : "");
-    if (this._kind) {
-        try {
-            var saved = JSON.parse(__zippHostCall("site_read", this._kind, "") || "{}");
-            if (saved && typeof saved === "object") this._data = saved;
-        } catch (e) {}
-    }
+    this._loaded = !this._kind;
 }
+__Storage.prototype._ensure = function() {
+    if (this._loaded) return;
+    this._loaded = true;
+    try {
+        var saved = JSON.parse(__zippHostCall("site_read", this._kind, "") || "{}");
+        if (saved && typeof saved === "object") this._data = saved;
+    } catch (e) {}
+};
 __Storage.prototype._save = function() {
     if (this._kind) { try { __zippHostCall("site_write", this._kind, "", JSON.stringify(this._data)); } catch (e) {} }
 };
 __Storage.prototype.getItem = function(k) {
+    this._ensure();
     k = String(k);
     return Object.prototype.hasOwnProperty.call(this._data, k) ? this._data[k] : null;
 };
 __Storage.prototype.setItem = function(k, v) {
+    this._ensure();
     k = String(k); v = String(v);
     if (this._data[k] === v && Object.prototype.hasOwnProperty.call(this._data, k)) return;
     this._data[k] = v;
     this._save();
 };
 __Storage.prototype.removeItem = function(k) {
+    this._ensure();
     k = String(k);
     if (!Object.prototype.hasOwnProperty.call(this._data, k)) return;
     delete this._data[k];
     this._save();
 };
-__Storage.prototype.clear = function() { this._data = {}; this._save(); };
+__Storage.prototype.clear = function() { this._loaded = true; this._data = {}; this._save(); };
 __Storage.prototype.key = function(i) {
+    this._ensure();
     var keys = Object.keys(this._data);
     return i >= 0 && i < keys.length ? keys[i] : null;
 };
 Object.defineProperty(__Storage.prototype, "length", {
-    get: function() { return Object.keys(this._data).length; }
+    get: function() { this._ensure(); return Object.keys(this._data).length; }
 });
 
 var sessionStorage = new __Storage("session");
@@ -5814,7 +5995,24 @@ function __zippViewportResized(w, h) {
 }
 var __zippDesktopUA = navigator.userAgent;
 var __zippDesktopPlatform = navigator.platform;
+var __zippCustomUA = null;
+var __zippCustomPlatform = null;
+var __zippCustomVendor = null;
 var __zippMobileUA = "Mozilla/5.0 (Linux; Android 16; Pixel 9a) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 Zipp/1.0";
+function __zippSetUserAgent(ua, platform, vendor) {
+    if (!ua) return;
+    __zippCustomUA = String(ua);
+    navigator.userAgent = __zippCustomUA;
+    navigator.appVersion = __zippCustomUA.indexOf("Mozilla/") === 0 ? __zippCustomUA.slice(8) : __zippCustomUA;
+    if (typeof platform === "string" && platform) {
+        __zippCustomPlatform = platform;
+        navigator.platform = platform;
+    }
+    if (typeof vendor === "string") {
+        __zippCustomVendor = vendor;
+        navigator.vendor = vendor;
+    }
+}
 function __zippSetMobileMode(on) {
     navigator.maxTouchPoints = on ? 5 : 0;
     if (window.screen && window.screen.orientation) {
@@ -5822,14 +6020,22 @@ function __zippSetMobileMode(on) {
     }
     if (on) {
         if (!("ontouchstart" in window)) window.ontouchstart = null;
-        navigator.userAgent = __zippMobileUA;
-        navigator.platform = "Linux armv8l";
+        if (!__zippCustomUA) {
+            navigator.userAgent = __zippMobileUA;
+            navigator.platform = "Linux armv8l";
+        }
     } else {
         try { delete window.ontouchstart; } catch (e) {}
-        navigator.userAgent = __zippDesktopUA === __zippMobileUA
-            ? "Mozilla/5.0 (Windows NT " + "10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Zipp/1.0"
-            : __zippDesktopUA;
-        navigator.platform = __zippDesktopPlatform === "Linux armv8l" ? "Win32" : __zippDesktopPlatform;
+        if (__zippCustomUA) {
+            navigator.userAgent = __zippCustomUA;
+            if (__zippCustomPlatform) navigator.platform = __zippCustomPlatform;
+            if (__zippCustomVendor !== null) navigator.vendor = __zippCustomVendor;
+        } else {
+            navigator.userAgent = __zippDesktopUA === __zippMobileUA
+                ? "Mozilla/5.0 (Windows NT " + "10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Zipp/1.0"
+                : __zippDesktopUA;
+            navigator.platform = __zippDesktopPlatform === "Linux armv8l" ? "Win32" : __zippDesktopPlatform;
+        }
     }
 }
 var outerWidth = window.outerWidth;
@@ -5899,9 +6105,12 @@ function __styleText(style) {
     return t;
 }
 function __elementStyleAttr(node) {
-    var obj = node && node.style ? __styleText(node.style) : "";
-    if (obj) return obj;
-    return node && node.attributes && node.attributes.style ? String(node.attributes.style) : "";
+    if (!node) return "";
+    if (node._style) {
+        var obj = __styleText(node._style);
+        if (obj) return obj;
+    }
+    return node._attributes && node._attributes.style ? String(node._attributes.style) : "";
 }
 
 var __svgTagCase = {
@@ -6094,10 +6303,11 @@ function __serializeNode(node, scopeId) {
     // A field's value as script or the user left it, not the markup's: it is
     // what the rendered field shows. Before, a textarea filled by script (a
     // code editor's) rendered empty, and lost what was typed into it.
-    var fieldValue=(tag==="input"||tag==="textarea")&&node._value!==undefined&&!/^file$/i.test(node.attributes.type||"");
-    for(var k in node.attributes){if(k==="id"||k==="class"||k==="style") continue; if(k==="value"&&fieldValue&&tag==="input") continue; r+=" "+k+"=\""+__ea(node.attributes[k])+"\"";}
+    var attrs = node._attributes;
+    var fieldValue=(tag==="input"||tag==="textarea")&&node._value!==undefined&&!/^file$/i.test((attrs&&attrs.type)||"");
+    if(attrs){for(var k in attrs){if(k==="id"||k==="class"||k==="style") continue; if(k==="value"&&fieldValue&&tag==="input") continue; r+=" "+k+"=\""+__ea(attrs[k])+"\"";}}
     if(fieldValue&&tag==="input") r+=" value=\""+__ea(node._value)+"\"";
-    if(tag==="input"&&node.checked&&!Object.prototype.hasOwnProperty.call(node.attributes,"checked")) r+=" checked=\"checked\"";
+    if(tag==="input"&&node._checked&&!(attrs&&Object.prototype.hasOwnProperty.call(attrs,"checked"))) r+=" checked=\"checked\"";
     // One style attribute: the author's text, then the object's declarations,
     // which come later so a value JS changed wins.
     var st=__elementStyleAttr(node);
@@ -6276,16 +6486,19 @@ function __drawnWhole(node, tag) {
 // The attributes as __serializeNode writes them, as [name, value] pairs.
 function __attrPairs(node, tag) {
     var out = [];
-    if (node.id) out.push(["id", String(node.id)]);
-    if (node.className) out.push(["class", String(node.className)]);
-    var fieldValue = (tag==="input"||tag==="textarea") && node._value!==undefined && !/^file$/i.test(node.attributes.type||"");
-    for (var k in node.attributes) {
-        if (k==="id"||k==="class"||k==="style") continue;
-        if (k==="value"&&fieldValue&&tag==="input") continue;
-        out.push([k, String(node.attributes[k])]);
+    if (node._domId) out.push(["id", String(node._domId)]);
+    if (node._className) out.push(["class", String(node._className)]);
+    var attrs = node._attributes;
+    var fieldValue = (tag==="input"||tag==="textarea") && node._value!==undefined && !/^file$/i.test((attrs&&attrs.type)||"");
+    if (attrs) {
+        for (var k in attrs) {
+            if (k==="id"||k==="class"||k==="style") continue;
+            if (k==="value"&&fieldValue&&tag==="input") continue;
+            out.push([k, String(attrs[k])]);
+        }
     }
     if (fieldValue && tag==="input") out.push(["value", String(node._value)]);
-    if (tag==="input" && node.checked && !Object.prototype.hasOwnProperty.call(node.attributes, "checked")) out.push(["checked", "checked"]);
+    if (tag==="input" && node._checked && !(attrs && Object.prototype.hasOwnProperty.call(attrs, "checked"))) out.push(["checked", "checked"]);
     var st=__elementStyleAttr(node);
     if (st!==""&&st!==";") out.push(["style", st]);
     __keepNode(node);
@@ -6322,6 +6535,7 @@ function __kidsSig(node) {
 // Remember an element, and what is in it, as drawn now.
 function __remember(node, scopeId) {
     var tag = __tagOf(node);
+    node._drawnGen = __domMutations;
     if (__drawnWhole(node, tag)) { node._rf = __serializeNode(node, scopeId); return; }
     node._ra = __attrSig(__attrPairs(node, tag));
     node._rk = __kidsSig(node);
@@ -6347,6 +6561,7 @@ function __redrawKids(node, ops, scopeId) {
     for (var i = 0; i < kids.length; i++) h += __serializeNode(kids[i], childScope);
     ops.push(["k", node._id, h]);
     node._rk = __kidsSig(node);
+    node._drawnGen = __domMutations;
     for (var j = 0; j < kids.length; j++) {
         if (kids[j].nodeType === 1) __remember(kids[j], childScope);
     }
@@ -6355,8 +6570,21 @@ function __redrawKids(node, ops, scopeId) {
 // Bring a drawn element up to date with patches; false when it is drawn
 // whole and changed, for its parent to draw its children again.
 function __patchNode(node, ops, scopeId) {
+    // O(1) subtree skip when no mutation has touched this node or any descendant
+    // since it was last drawn (and no adopted CSSStyleSheet mutated since).
+    if (
+        node._drawnGen !== undefined
+        && (!node._mutGen || node._mutGen <= node._drawnGen)
+        && !(node._shadowRoot && node._shadowRoot.adoptedStyleSheets.length && __cssSheetMutGen > node._drawnGen)
+    ) {
+        return true;
+    }
     var tag = __tagOf(node);
-    if (__drawnWhole(node, tag)) return node._rf === __serializeNode(node, scopeId);
+    if (__drawnWhole(node, tag)) {
+        var nextWhole = __serializeNode(node, scopeId);
+        if (node._rf === nextWhole) { node._drawnGen = __domMutations; return true; }
+        return false;
+    }
     var pairs = __attrPairs(node, tag), a = __attrSig(pairs);
     if (a !== node._ra) { ops.push(["a", node._id, pairs]); node._ra = a; }
     if (__kidsSig(node) !== node._rk) { __redrawKids(node, ops, scopeId); return true; }
@@ -6366,6 +6594,7 @@ function __patchNode(node, ops, scopeId) {
         var c = kids[i];
         if (c.nodeType === 1 && !__patchNode(c, ops, childScope)) { __redrawKids(node, ops, scopeId); return true; }
     }
+    node._drawnGen = __domMutations;
     return true;
 }
 
@@ -6407,10 +6636,19 @@ function __getEventMap() {
             targetId = String(__shadowRootsById[nid].host._id);
         }
         var types = map[targetId] || [];
-        for (var t in __eventHandlers[nid]) {
-            if (types.indexOf(t) < 0) types.push(t);
+        var byType = __eventHandlers[nid];
+        for (var t in byType) {
+            if (byType[t] && byType[t].length > 0 && types.indexOf(t) < 0) types.push(t);
         }
         if (types.length > 0) map[targetId] = types;
     }
+    var docTypes = [];
+    var docByType = __eventHandlers[doc._id];
+    if (docByType) {
+        for (var dt in docByType) {
+            if (docByType[dt] && docByType[dt].length > 0) docTypes.push(dt);
+        }
+    }
+    map.doc = docTypes;
     return JSON.stringify(map);
 }

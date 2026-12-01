@@ -3,9 +3,11 @@
 // each frame and whenever a call needs an answer (`measureText`,
 // `getImageData`, `toDataURL`). The drawing state is kept here too, so its
 // properties read back as set, and on the host, which draws with it.
-var CanvasRenderingContext2D, CanvasGradient, CanvasPattern, Path2D, ImageData;
 (function () {
   "use strict";
+  if (globalThis.__zippCanvas2DInstalled) return;
+  globalThis.__zippCanvas2DInstalled = true;
+  var CanvasRenderingContext2D, CanvasGradient, CanvasPattern, Path2D, ImageData;
   var nextContext = 1, nextObject = 1;
 
   ImageData = function ImageData(a, b, c) {
@@ -88,7 +90,7 @@ var CanvasRenderingContext2D, CanvasGradient, CanvasPattern, Path2D, ImageData;
     this._ctx = nextContext++;
     this._attrs = attributes || {};
     this._cmds = [];
-    this._parts = [];
+    this._stage = null;
     this._partLen = 0;
     this._dirty = true;
     this._s = fresh();
@@ -102,7 +104,22 @@ var CanvasRenderingContext2D, CanvasGradient, CanvasPattern, Path2D, ImageData;
 
   P._cmd = function (c) { this._cmds.push(c); };
   P._draw = function (c) { this._dirty = true; this._cmds.push(c); };
-  P._bytes = function (u8) { var at = this._partLen; this._parts.push(u8); this._partLen += u8.length; return at; };
+  P._bytes = function (u8) {
+    var at = this._partLen;
+    var n = u8 ? u8.length : 0;
+    if (n === 0) return at;
+    var need = at + n;
+    if (!this._stage || this._stage.length < need) {
+      var cap = this._stage ? this._stage.length : 16384;
+      while (cap < need) cap *= 2;
+      var next = new Uint8Array(cap);
+      if (at > 0 && this._stage) next.set(this._stage.subarray(0, at), 0);
+      this._stage = next;
+    }
+    this._stage.set(u8, at);
+    this._partLen = need;
+    return at;
+  };
   P._room = function (len) {
     if (__zippHostBytes.length < len) __zippHostBytes = new Uint8Array(Math.max(len, __zippHostBytes.length * 2));
   };
@@ -111,12 +128,10 @@ var CanvasRenderingContext2D, CanvasGradient, CanvasPattern, Path2D, ImageData;
     var len = this._partLen;
     if (len > 0) {
       this._room(len);
-      var at = 0;
-      for (var i = 0; i < this._parts.length; i++) { __zippHostBytes.set(this._parts[i], at); at += this._parts[i].length; }
+      __zippHostBytes.set(this._stage.subarray(0, len), 0);
     }
     var cmds = JSON.stringify(this._cmds);
     this._cmds = [];
-    this._parts = [];
     this._partLen = 0;
     var raw = __zippHostCall("c2d", String(this._ctx), cmds, String(len));
     return raw === "" ? null : JSON.parse(raw);
@@ -289,7 +304,7 @@ var CanvasRenderingContext2D, CanvasGradient, CanvasPattern, Path2D, ImageData;
   P.strokeText = function (text, x, y, max) { this._draw(["strokeText", String(text), +x, +y, max === undefined ? null : +max]); };
   P.measureText = function (text) {
     var s = String(text);
-    var key = this._s.font + "\0" + s;
+    var key = this._s.font + "\0" + this._s.textAlign + "\0" + this._s.textBaseline + "\0" + s;
     var hit = measureCache[key];
     if (hit !== undefined) return hit;
     var m = this._ask(["measureText", s]) || { width: 0 };
@@ -361,33 +376,18 @@ var CanvasRenderingContext2D, CanvasGradient, CanvasPattern, Path2D, ImageData;
   };
   P.drawFocusIfNeeded = function () {};
   P.scrollPathIntoView = function () {};
+  P._isCanvas2D = true;
+  P._toDataURL = function () { return this._ask(["toDataURL"]) || "data:,"; };
 
-  // The canvas element's own methods that need its picture.
-  Element.prototype.toDataURL = function () {
-    var ctx = this._zippCanvasContext;
-    if (!(ctx instanceof CanvasRenderingContext2D)) return "data:,";
-    return ctx._ask(["toDataURL"]) || "data:,";
+  var exported = {
+    CanvasRenderingContext2D: CanvasRenderingContext2D,
+    CanvasGradient: CanvasGradient,
+    CanvasPattern: CanvasPattern,
+    Path2D: Path2D,
+    ImageData: ImageData,
   };
-  Element.prototype.toBlob = function (callback, type) {
-    var mime = type ? String(type) : "image/png";
-    var url = this.toDataURL();
-    var comma = url.indexOf(",");
-    var bytes = new Uint8Array(0);
-    if (comma >= 0 && url.slice(0, comma).indexOf(";base64") >= 0) {
-      try {
-        var bin = atob(url.slice(comma + 1));
-        bytes = new Uint8Array(bin.length);
-        for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-      } catch (e) {}
-    }
-    var blob = new Blob([bytes], { type: mime });
-    blob._url = url;
-    setTimeout(function () { callback(blob); }, 0);
-  };
-
-  window.CanvasRenderingContext2D = CanvasRenderingContext2D;
-  window.CanvasGradient = CanvasGradient;
-  window.CanvasPattern = CanvasPattern;
-  window.Path2D = Path2D;
-  window.ImageData = ImageData;
+  for (var k in exported) {
+    globalThis[k] = exported[k];
+    if (typeof window !== "undefined" && window !== globalThis) window[k] = exported[k];
+  }
 })();

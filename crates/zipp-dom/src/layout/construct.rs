@@ -96,14 +96,15 @@ pub(crate) fn collect_layout_children(
     layout_children: &mut Vec<usize>,
     anonymous_block_id: &mut Option<usize>,
 ) {
-    // Reset construction flags
-    // TODO: make incremental and only remove this if the element is no longer an inline root
+    // Reset construction flags; hold onto any existing inline TextLayout so
+    // `all_inline` can reuse its allocated Parley buffers without reallocating.
+    // If this element is no longer an inline root, the taken Box drops on return.
     doc.nodes[container_node_id]
         .flags
         .reset_construction_flags();
-    if let Some(element_data) = doc.nodes[container_node_id].element_data_mut() {
-        element_data.take_inline_layout();
-    }
+    let existing_inline_layout = doc.nodes[container_node_id]
+        .element_data_mut()
+        .and_then(|el| el.take_inline_layout());
 
     flush_pseudo_elements(doc, container_node_id);
 
@@ -147,16 +148,16 @@ pub(crate) fn collect_layout_children(
             // Inject document SVG presentation CSS rules (e.g. `.softn-mark-ground { fill: var(--ink-3); }`)
             // with `var(--...)` and `currentColor` resolved against this `<svg>`'s Stylo computed styles.
             let svg_css = doc.combined_svg_css();
-            if !svg_css.is_empty() && (outer_html.contains("class=\"") || outer_html.contains("id=\"")) {
+            if !svg_css.is_empty() {
                 let resolved_css = if let Some(styles) = doc.get_node(container_node_id).and_then(|n| n.primary_styles()) {
-                    let mut css = crate::node::resolve_css_vars_in_attr(&svg_css, &styles, 0);
-                    if css.contains("currentColor") {
+                    let mut css = crate::node::resolve_css_vars_in_attr(svg_css, &styles, 0);
+                    if css.contains("currentColor") || css.contains("currentcolor") {
                         let color = crate::node::color_to_svg_rgb(&styles.clone_color());
-                        css = css.replace("currentColor", &color);
+                        css = css.replace("currentColor", &color).replace("currentcolor", &color);
                     }
                     css
                 } else {
-                    svg_css
+                    svg_css.to_string()
                 };
                 if let Some(gt) = outer_html.find('>') {
                     let mut injected = String::with_capacity(outer_html.len() + resolved_css.len() + 15);
@@ -196,7 +197,7 @@ pub(crate) fn collect_layout_children(
             if debug_svg {
                 eprintln!("[SVG] Parsing: {}", &outer_html[..outer_html.floor_char_boundary(200)]);
             }
-            match crate::util::parse_svg(outer_html.as_bytes()) {
+            match crate::util::parse_svg_cached(outer_html.as_bytes()) {
                 Ok(svg) => {
                     if debug_svg {
                         eprintln!("[SVG] OK: {}x{}", svg.size().width(), svg.size().height());
@@ -206,7 +207,7 @@ pub(crate) fn collect_layout_children(
                         .unwrap()
                         .element_data_mut()
                         .unwrap();
-                    el.special_data = SpecialElementData::Image(Box::new(svg.into()));
+                    el.special_data = SpecialElementData::Image(Box::new(crate::node::ImageData::Svg(svg)));
                     el.svg_hash = svg_hash;
                 }
                 Err(err) => {
@@ -363,10 +364,7 @@ pub(crate) fn collect_layout_children(
 
             // TODO: fix display:contents
             if all_inline {
-                let existing_layout = doc.nodes[container_node_id]
-                    .element_data_mut()
-                    .and_then(|el| el.inline_layout_data.take());
-                let layout = existing_layout.unwrap_or_else(|| Box::new(TextLayout::new()));
+                let layout = existing_inline_layout.unwrap_or_else(|| Box::new(TextLayout::new()));
 
                 // Queue node for inline layout construction. Deferring construction of inline layouts to a
                 // dedicated phase allows us to multithread the expensive text shaping step.

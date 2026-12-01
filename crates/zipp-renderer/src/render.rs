@@ -166,12 +166,20 @@ impl<'dom> DocumentPainter<'dom> {
         let mut ancestor_set = HashSet::new();
         for &tid in targets {
             target_set.insert(tid);
-            let mut cur = self.dom.as_ref().get_node(tid).and_then(|n| n.parent);
+            let mut cur = self
+                .dom
+                .as_ref()
+                .get_node(tid)
+                .and_then(|n| n.layout_parent.get().or(n.parent));
             while let Some(pid) = cur {
                 if !ancestor_set.insert(pid) {
                     break;
                 }
-                cur = self.dom.as_ref().get_node(pid).and_then(|n| n.parent);
+                cur = self
+                    .dom
+                    .as_ref()
+                    .get_node(pid)
+                    .and_then(|n| n.layout_parent.get().or(n.parent));
             }
         }
         self.skip_targets = Some((target_set, ancestor_set));
@@ -375,10 +383,39 @@ impl<'dom> DocumentPainter<'dom> {
         // like `translate(-50%, -50%)` or `translateY(...)` can move an element
         // whose layout position is off-screen right back into the viewport).
         if ancestor_transform == Affine::IDENTITY && !zipp_dom::has_2d_transform(styles.get_box()) {
+            let scaled_x = (box_position.x - self.initial_x) * self.scale;
             let scaled_y = (box_position.y - self.initial_y) * self.scale;
+            let scaled_content_width = content_size.width.max(size.width) as f64 * self.scale;
             let scaled_content_height = content_size.height.max(size.height) as f64 * self.scale;
-            if scaled_y > self.height as f64 || scaled_y + scaled_content_height < 0.0 {
-                return;
+            // Account for outset box-shadows and outlines so elements right outside the
+            // viewport/clip edge don't have their shadows clipped out prematurely.
+            let has_outset_paint = !styles.get_effects().box_shadow.0.is_empty()
+                || styles.get_outline().outline_width.0.to_f32_px() > 0.0;
+            if !has_outset_paint {
+                if scaled_y > self.height as f64
+                    || scaled_y + scaled_content_height < 0.0
+                    || scaled_x > self.width as f64
+                    || scaled_x + scaled_content_width < 0.0
+                {
+                    return;
+                }
+                // `scene.clip_bounds()` is in device coordinates (including `initial_x`/`initial_y`),
+                // so compare against `box_position * scale` (not `scaled_x`/`scaled_y`) so `<iframe>`
+                // and safe-area-inset sub-documents are never mis-culled.
+                if node.stacking_context.is_none()
+                    && !ancestor_passthrough
+                    && let Some((cx0, cy0, cx1, cy1)) = scene.clip_bounds()
+                {
+                    let dev_x = box_position.x * self.scale;
+                    let dev_y = box_position.y * self.scale;
+                    if dev_y > cy1
+                        || dev_y + scaled_content_height < cy0
+                        || dev_x > cx1
+                        || dev_x + scaled_content_width < cx0
+                    {
+                        return;
+                    }
+                }
             }
         }
 
@@ -390,25 +427,33 @@ impl<'dom> DocumentPainter<'dom> {
 
         if ancestor_passthrough {
             let mut cx = self.element_cx(node, layout, box_position, ancestor_transform);
-            let clip = if is_text_input || is_sub_doc {
-                &cx.frame.content_box_path()
+            if should_clip {
+                let clip = if is_text_input || is_sub_doc {
+                    cx.frame.content_box_path()
+                } else {
+                    cx.frame.padding_box_path()
+                };
+                self.layer_manager.maybe_with_layer(
+                    scene,
+                    true,
+                    1.0,
+                    cx.transform,
+                    &clip,
+                    |scene| {
+                        cx.pos = Point {
+                            x: cx.pos.x - node.scroll_offset.x,
+                            y: cx.pos.y - node.scroll_offset.y,
+                        };
+                        cx.draw_children(scene);
+                    },
+                );
             } else {
-                &cx.frame.padding_box_path()
-            };
-            self.layer_manager.maybe_with_layer(
-                scene,
-                should_clip,
-                1.0,
-                cx.transform,
-                clip,
-                |scene| {
-                    cx.pos = Point {
-                        x: cx.pos.x - node.scroll_offset.x,
-                        y: cx.pos.y - node.scroll_offset.y,
-                    };
-                    cx.draw_children(scene);
-                },
-            );
+                cx.pos = Point {
+                    x: cx.pos.x - node.scroll_offset.x,
+                    y: cx.pos.y - node.scroll_offset.y,
+                };
+                cx.draw_children(scene);
+            }
             return;
         }
 
@@ -683,7 +728,7 @@ impl<'dom> DocumentPainter<'dom> {
             element,
             transform,
             #[cfg(feature = "svg")]
-            svg: element.svg_data(),
+            svg: element.svg_arc(),
             text_input: element.text_input_data(),
             list_item: element.list_item_data.as_deref(),
             devtools: self.dom.devtools(),
@@ -710,8 +755,8 @@ fn to_peniko_image(image: &RasterImageData, quality: peniko::ImageQuality) -> pe
             alpha_type: peniko::ImageAlphaType::Alpha,
         },
         sampler: ImageSampler {
-            x_extend: peniko::Extend::Repeat,
-            y_extend: peniko::Extend::Repeat,
+            x_extend: peniko::Extend::Pad,
+            y_extend: peniko::Extend::Pad,
             quality,
             alpha: 1.0,
         },
@@ -732,7 +777,7 @@ struct ElementCx<'a> {
     /// own absolute-position translate removed. See `element_cx`.
     child_transform: Affine,
     #[cfg(feature = "svg")]
-    svg: Option<&'a usvg::Tree>,
+    svg: Option<&'a std::sync::Arc<usvg::Tree>>,
     text_input: Option<&'a TextInputData>,
     list_item: Option<&'a ListItemLayout>,
     devtools: &'a DevtoolSettings,
@@ -1000,7 +1045,7 @@ impl ElementCx<'_> {
             .pre_translate(Vec2 { x, y })
             .pre_scale_non_uniform(x_scale, y_scale);
 
-        anyrender_svg::render_svg_tree(scene, svg, transform);
+        scene.draw_cached_svg(svg, transform);
     }
 
     fn draw_image(&self, scene: &mut (impl PaintScene + BlurLayer)) {

@@ -380,21 +380,34 @@ fn run(url: &str, module: bool, inbox: Receiver<ToWorker>, outbox: Sender<FromWo
 /// The worker's whole program: its scope, then its script -- a classic one
 /// as fetched, a module with its graph linked.
 fn program(url: &str, module: bool) -> Result<String, String> {
-    let scope = crate::platform_shim(include_str!("worker_shim.js")).replace("__WORKER_URL__", &crate::js_quoted(url));
-    // WebGPU, as a worker has it in a browser: `navigator.gpu`, with its own
-    // device on its own GPU thread (webgpu.rs keeps one per calling thread).
-    // The zipp.org playground's engine computes in its worker, and without it
-    // fell back to JavaScript on the CPU: its Game of Life drew 2 frames a
-    // second where Chrome, on the GPU, draws 27.
-    #[cfg(any(windows, target_os = "linux"))]
-    let gpu = include_str!("webgpu_shim.js");
-    #[cfg(not(any(windows, target_os = "linux")))]
-    let gpu = "";
-    let prelude = format!(
-        "{}\n{}\n{scope}\n{gpu}\n",
-        include_str!("console_shim.js"),
-        include_str!("clone.js")
-    );
+    static WORKER_BASE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let base = WORKER_BASE.get_or_init(|| {
+        let scope_tpl = crate::platform_shim(include_str!("worker_shim.js"));
+        #[cfg(any(windows, target_os = "linux"))]
+        let lazy_gpu = r#"
+(function(){
+  var loaded=false, extra=["GPUBufferUsage","GPUTextureUsage","GPUShaderStage","GPUMapMode","GPUColorWrite"];
+  function loadGpu(){
+    if(loaded) return;
+    loaded=true;
+    try{delete navigator.gpu;}catch(e){}
+    for(var i=0;i<extra.length;i++){try{delete globalThis[extra[i]];}catch(e){}}
+    var src=__zippHostCall("shim","webgpu");
+    if(src)(0,eval)(src);
+  }
+  try{Object.defineProperty(navigator,"gpu",{configurable:true,enumerable:true,get:function(){loadGpu();return navigator.gpu;},set:function(v){Object.defineProperty(this,"gpu",{value:v,writable:true,configurable:true,enumerable:true});}});}catch(e){}
+  for(var i=0;i<extra.length;i++){(function(k){try{Object.defineProperty(globalThis,k,{configurable:true,enumerable:true,get:function(){loadGpu();return globalThis[k];},set:function(v){Object.defineProperty(this,k,{value:v,writable:true,configurable:true,enumerable:true});}});}catch(e){}})(extra[i]);}
+})();"#;
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let lazy_gpu = "";
+        let raw = format!(
+            "{}\n{}\n{scope_tpl}\n{lazy_gpu}\n",
+            include_str!("console_shim.js"),
+            include_str!("clone.js"),
+        );
+        crate::strip_js_shim(&raw)
+    });
+    let prelude = base.replace("__WORKER_URL__", &crate::js_quoted(url));
     if !module {
         let source = crate::fetch(url).map_err(|e| format!("worker script {url} failed to load: {e}"))?;
         crate::devtools::record_script(crate::devtools::ScriptKind::Worker, url, source.clone(), None);

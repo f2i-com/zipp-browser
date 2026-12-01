@@ -46,6 +46,164 @@ pub fn paint_scene(
     generator.paint_scene(scene);
 }
 
+/// Damage classification for partial-frame `<canvas>` repaints.
+#[derive(Clone, Copy, Debug)]
+pub enum CanvasDamage {
+    /// Fall back to a full repaint (transforms, opacity, filters, or oversized area).
+    Full,
+    /// All dirty canvases are scrolled outside the viewport; cached framebuffer is current.
+    Offscreen,
+    /// Dirty canvases have transparent pixels; clear & repaint only the bounded rect.
+    Rect(f64, f64, f64, f64),
+    /// Dirty canvases are opaque; preserve pixels and repaint from the first dirty node onward.
+    OpaqueRect(f64, f64, f64, f64),
+}
+
+/// Compute the minimal device-pixel damage region for a set of updated `<canvas>` nodes.
+pub fn compute_canvas_damage(
+    dom: &BaseDocument,
+    dirty_nodes: &[usize],
+    scale: f64,
+    width: u32,
+    height: u32,
+    x_offset: u32,
+    y_offset: u32,
+) -> CanvasDamage {
+    use style::Zero;
+    if dirty_nodes.is_empty() {
+        return CanvasDamage::Offscreen;
+    }
+    let fw = width as f64;
+    let fh = height as f64;
+    let scroll = dom.viewport_scroll();
+    let mut x0 = f64::INFINITY;
+    let mut y0 = f64::INFINITY;
+    let mut x1 = f64::NEG_INFINITY;
+    let mut y1 = f64::NEG_INFINITY;
+    // Only allow `OpaqueRect` (preserve-background skip-until repaint) for a single
+    // dirty canvas so elements between two canvases are never double-blended.
+    let mut allow_opaque = dirty_nodes.len() == 1;
+
+    for &node_id in dirty_nodes {
+        let Some(node) = dom.get_node(node_id) else {
+            return CanvasDamage::Full;
+        };
+        // Walk the layout parent chain (handles AnonymousBlock / reparented elements).
+        let mut cur = Some(node_id);
+        while let Some(cid) = cur {
+            let Some(n) = dom.get_node(cid) else {
+                break;
+            };
+            if n.layout_parent.get() != n.parent {
+                allow_opaque = false;
+            }
+            if let Some(st) = n.primary_styles() {
+                let eff = st.get_effects();
+                if zipp_dom::has_2d_transform(st.get_box())
+                    || eff.opacity < 1.0
+                    || !eff.filter.0.is_empty()
+                {
+                    return CanvasDamage::Full;
+                }
+                if allow_opaque {
+                    let pos = st.get_position();
+                    if !matches!(pos.z_index, style::values::computed::ZIndex::Auto) {
+                        allow_opaque = false;
+                    }
+                    let border = st.get_border();
+                    let has_radius = !border.border_top_left_radius.0.width.0.is_zero()
+                        || !border.border_top_right_radius.0.width.0.is_zero()
+                        || !border.border_bottom_left_radius.0.width.0.is_zero()
+                        || !border.border_bottom_right_radius.0.width.0.is_zero();
+                    if has_radius {
+                        allow_opaque = false;
+                    }
+                    if cid == node_id {
+                        let outline = st.get_outline();
+                        if !eff.box_shadow.0.is_empty()
+                            || outline.outline_width.0.to_f32_px() > 0.0
+                            || !matches!(
+                                pos.object_fit,
+                                style::computed_values::object_fit::T::Fill
+                            )
+                        {
+                            allow_opaque = false;
+                        }
+                    }
+                }
+            }
+            cur = n.layout_parent.get().or(n.parent);
+        }
+        if allow_opaque {
+            let l = &node.final_layout;
+            if l.border.left > 0.0
+                || l.border.right > 0.0
+                || l.border.top > 0.0
+                || l.border.bottom > 0.0
+                || l.padding.left > 0.0
+                || l.padding.right > 0.0
+                || l.padding.top > 0.0
+                || l.padding.bottom > 0.0
+            {
+                allow_opaque = false;
+            }
+        }
+        if allow_opaque {
+            let is_opaque = node
+                .element_data()
+                .and_then(|e| e.raster_image_data())
+                .map(|img| {
+                    if img.is_opaque {
+                        return true;
+                    }
+                    let bytes: &[u8] = img.data.as_ref();
+                    !bytes.is_empty() && bytes.chunks_exact(4).all(|px| px[3] == 255)
+                })
+                .unwrap_or(false);
+            if !is_opaque {
+                allow_opaque = false;
+            }
+        }
+        let at = node.absolute_position(0.0, 0.0);
+        let lx = (at.x + node.scroll_offset.x as f32) as f64 - scroll.x + x_offset as f64;
+        let ly = (at.y + node.scroll_offset.y as f32) as f64 - scroll.y + y_offset as f64;
+        let lw = node.final_layout.size.width as f64;
+        let lh = node.final_layout.size.height as f64;
+        if lw <= 0.0 || lh <= 0.0 {
+            continue;
+        }
+        if allow_opaque {
+            // Clamp strictly inside the exact integer content box (no ±2px inflation!)
+            // so every preserved pixel in `OpaqueRect` is 100% overwritten by the canvas.
+            x0 = x0.min((lx * scale).ceil());
+            y0 = y0.min((ly * scale).ceil());
+            x1 = x1.max(((lx + lw) * scale).floor());
+            y1 = y1.max(((ly + lh) * scale).floor());
+        } else {
+            x0 = x0.min(lx * scale - 2.0);
+            y0 = y0.min(ly * scale - 2.0);
+            x1 = x1.max((lx + lw) * scale + 2.0);
+            y1 = y1.max((ly + lh) * scale + 2.0);
+        }
+    }
+
+    if !x0.is_finite() || !y0.is_finite() {
+        return CanvasDamage::Offscreen;
+    }
+    let cx0 = x0.clamp(0.0, fw);
+    let cy0 = y0.clamp(0.0, fh);
+    let cx1 = x1.clamp(0.0, fw);
+    let cy1 = y1.clamp(0.0, fh);
+    if cx1 <= cx0 || cy1 <= cy0 {
+        return CanvasDamage::Offscreen;
+    }
+    if allow_opaque {
+        CanvasDamage::OpaqueRect(cx0, cy0, cx1, cy1)
+    } else {
+        CanvasDamage::Rect(cx0, cy0, cx1, cy1)
+    }
+}
+
 /// Partial-scene repaint starting from `target_nodes` (such as updated opaque `<canvas>`
 /// elements): skips all painting prior to the first target node while preserving ancestor
 /// clips/scroll offsets, then paints the target nodes and any subsequent overlays normally.

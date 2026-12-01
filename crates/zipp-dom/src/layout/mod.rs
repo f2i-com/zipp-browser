@@ -53,35 +53,47 @@ impl BaseDocument {
         inputs: taffy::tree::LayoutInput,
         block_ctx: Option<&mut BlockContext<'_>>,
     ) -> taffy::tree::LayoutOutput {
-        // Whether this node's layout parent is a block container. Taffy's block
-        // layout stretch-fits every child to the container's width, which is
-        // right for a block box and wrong for a replaced element (below).
-        let in_block_container = self.nodes[node_id.into()]
-            .layout_parent
-            .get()
-            .and_then(|parent| self.nodes.get(parent))
-            .is_some_and(|parent| parent.style.display == Display::Block);
+        // Compute `in_block_container` lazily only for replaced elements (iframe/img/video/canvas/svg)
+        // and `font_styles` lazily only for `<textarea>` / `<input>` instead of every DOM node.
+        let id: usize = node_id.into();
+        let needs_in_block_container = match &self.nodes[id].data {
+            NodeData::Element(el) | NodeData::AnonymousBlock(el) => matches!(
+                el.name.local.as_ref(),
+                "iframe" | "img" | "video" | "canvas" | "svg"
+            ),
+            _ => false,
+        };
+        let in_block_container = needs_in_block_container
+            && self.nodes[id]
+                .layout_parent
+                .get()
+                .and_then(|parent| self.nodes.get(parent))
+                .is_some_and(|parent| parent.style.display == Display::Block);
 
-        let node = &mut self.nodes[node_id.into()];
+        let node = &mut self.nodes[id];
 
-        let font_styles = node.primary_styles().map(|style| {
-            use style::values::computed::font::LineHeight;
+        let needs_font_styles = match &node.data {
+            NodeData::Element(el) | NodeData::AnonymousBlock(el) => {
+                matches!(el.name.local.as_ref(), "textarea" | "input")
+            }
+            _ => false,
+        };
+        let font_styles = if needs_font_styles {
+            node.primary_styles().map(|style| {
+                use style::values::computed::font::LineHeight;
 
-            let font_size = style.clone_font_size().used_size().px();
-            let line_height = match style.clone_line_height() {
-                // Approximation. `normal` is really the font's ascent + descent
-                // + line gap (which is what the Parley path uses, via
-                // `LineHeight::MetricsRelative` in stylo_to_parley), but no font
-                // has been resolved at this point in layout. This value only
-                // feeds boxes with no inline text of their own, where the error
-                // is not observable; text line boxes go through Parley.
-                LineHeight::Normal => font_size * 1.2,
-                LineHeight::Number(num) => font_size * num.0,
-                LineHeight::Length(value) => value.0.px(),
-            };
+                let font_size = style.clone_font_size().used_size().px();
+                let line_height = match style.clone_line_height() {
+                    LineHeight::Normal => font_size * 1.2,
+                    LineHeight::Number(num) => font_size * num.0,
+                    LineHeight::Length(value) => value.0.px(),
+                };
 
-            (font_size, line_height)
-        });
+                (font_size, line_height)
+            })
+        } else {
+            None
+        };
         let font_size = font_styles.map(|s| s.0);
         let resolved_line_height = font_styles.map(|s| s.1);
 

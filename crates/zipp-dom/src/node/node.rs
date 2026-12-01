@@ -144,6 +144,8 @@ pub struct Node {
     pub id: usize,
     /// Our parent's ID
     pub parent: Option<usize>,
+    /// Self-healing O(1) hint for this node's index in `parent.children`.
+    pub(crate) child_idx_hint: AtomicUsize,
     // What are our children?
     pub children: Vec<usize>,
     /// Our parent in the layout hierachy: a separate list that includes anonymous collections of inline elements
@@ -276,6 +278,7 @@ impl Node {
 
             id,
             parent: None,
+            child_idx_hint: AtomicUsize::new(0),
             children: vec![],
             layout_parent: AtomicOptionUsize::new(None),
             layout_children: RefCell::new(None),
@@ -798,17 +801,22 @@ impl Node {
         self.children.iter().position(|id| *id == child_id)
     }
 
-    // Get the index of the current node in the parents child list
+    // Get the index of the current node in the parent's child list (O(1) via self-healing hint).
+    #[inline]
     pub fn child_index(&self) -> Option<usize> {
-        self.tree()[self.parent?]
-            .children
-            .iter()
-            .position(|id| *id == self.id)
+        let children = &self.tree()[self.parent?].children;
+        let hint = self.child_idx_hint.load(Ordering::Relaxed);
+        if children.get(hint) == Some(&self.id) {
+            return Some(hint);
+        }
+        let idx = children.iter().position(|id| *id == self.id)?;
+        self.child_idx_hint.store(idx, Ordering::Relaxed);
+        Some(idx)
     }
 
     // Get the nth node in the parents child list
     pub fn forward(&self, n: usize) -> Option<&Node> {
-        let child_idx = self.child_index().unwrap_or(0);
+        let child_idx = self.child_index()?;
         self.tree()[self.parent?]
             .children
             .get(child_idx + n)
@@ -816,7 +824,7 @@ impl Node {
     }
 
     pub fn backward(&self, n: usize) -> Option<&Node> {
-        let child_idx = self.child_index().unwrap_or(0);
+        let child_idx = self.child_index()?;
         if child_idx < n {
             return None;
         }
@@ -1121,9 +1129,11 @@ impl Node {
         use style::computed_values::visibility::T as Visibility;
 
         let mut self_pointer_events_none = false;
-        // Don't hit on visibility:hidden elements; track pointer-events:none so
-        // descendants with pointer-events:auto remain hittable while this node
-        // itself lets hits pass through to underlying elements.
+        let mut x = x - self.final_layout.location.x + self.scroll_offset.x as f32;
+        let mut y = y - self.final_layout.location.y + self.scroll_offset.y as f32;
+        let size = self.final_layout.size;
+
+        // Single primary_styles() borrow for visibility, pointer-events, and 2D transform.
         if let Some(style) = self.primary_styles() {
             if matches!(
                 style.clone_visibility(),
@@ -1132,22 +1142,8 @@ impl Node {
                 return None;
             }
             self_pointer_events_none = style.clone_pointer_events() == PointerEvents::None;
-        }
 
-        let mut x = x - self.final_layout.location.x + self.scroll_offset.x as f32;
-        let mut y = y - self.final_layout.location.y + self.scroll_offset.y as f32;
-
-        let size = self.final_layout.size;
-
-        // Undo this element's CSS transform before testing against its box.
-        //
-        // Hit-testing walked purely in layout coordinates while the transform
-        // was applied only at paint time, so a transformed element was clickable
-        // at the position it WOULD have occupied untransformed — a translated
-        // button responded to clicks on empty space and ignored clicks on
-        // itself. Inverting the matrix here also fixes every descendant for
-        // free, since they are tested in the coordinates this produces.
-        if let Some(style) = self.primary_styles() {
+            // Undo this element's CSS transform before testing against its box.
             let reference_box = euclid::Rect::new(
                 euclid::Point2D::new(CSSPixelLength::new(0.0), CSSPixelLength::new(0.0)),
                 euclid::Size2D::new(
@@ -1159,8 +1155,6 @@ impl Node {
             if let Some(transform) =
                 crate::stylo_to_kurbo::resolve_2d_transform(style.get_box(), reference_box, 1.0)
             {
-                // A singular matrix (`scale(0)`) collapses the element to
-                // nothing, so there is no point to map back.
                 let c = transform.as_coeffs();
                 if (c[0] * c[3] - c[1] * c[2]).abs() > 1.0e-9 {
                     let p = transform.inverse() * kurbo::Point::new(x as f64, y as f64);

@@ -239,8 +239,16 @@ pub struct JsEventBridge {
     tabbar_shown: u64,
     /// Active `<video>` players preserved across JS DOM re-renders, keyed by `flid`.
     video_players: HashMap<u32, (String, Arc<dyn zipp_dom::traits_src::media::MediaPlayer>)>,
+    /// Cached `(flid, blitz_node_id)` list of `<video>` elements in the current DOM,
+    /// or `None` when the tree needs scanning after initial load / rerender.
+    video_nodes: Option<Vec<(u32, usize)>>,
     /// Last time video statuses were pushed to JS (`__zippVideoSync`).
     video_synced: Instant,
+    /// Event types registered on `document` / `window` (`"doc"` key in `__getEventMap()`),
+    /// or `None` if unknown (conservatively dispatches to document).
+    doc_event_types: Option<HashSet<String>>,
+    /// True when the DOM may have added/removed/updated `<iframe>` elements and needs `sync_iframes`.
+    iframes_dirty: bool,
     /// True when this bridge drives an embedded `<iframe>` sub-document (no chrome).
     is_subdocument: bool,
     /// Nesting depth of this document (0 = top-level page, 1+ = iframe).
@@ -269,7 +277,7 @@ impl JsEventBridge {
         js_state: Option<ScriptState>,
         page_url: &str,
     ) -> Self {
-        let handler_map = parse_event_map(&flid_map, event_map_json);
+        let (handler_map, doc_event_types) = parse_event_map_with_doc(&flid_map, event_map_json);
         // Build reverse map: blitz_node_id -> JS flid
         let reverse_flid: HashMap<usize, u32> = flid_map
             .iter()
@@ -300,7 +308,10 @@ impl JsEventBridge {
             console_copied_until: None,
             tabbar_shown: crate::tabs::generation(),
             video_players: HashMap::new(),
+            video_nodes: None,
             video_synced: Instant::now(),
+            doc_event_types,
+            iframes_dirty: true,
             is_subdocument: false,
             iframe_depth: 0,
             head_version_seen: -1.0,
@@ -384,9 +395,12 @@ impl JsEventBridge {
         };
         self.listener_version = version;
         let flid_map = build_flid_map(doc);
-        self.handler_map = parse_event_map(&flid_map, &event_map_json);
+        let (handler_map, doc_event_types) = parse_event_map_with_doc(&flid_map, &event_map_json);
+        self.handler_map = handler_map;
+        self.doc_event_types = doc_event_types;
         self.reverse_flid = flid_map.iter().map(|(&flid, &node)| (node, flid)).collect();
         self.flid_to_dom = Arc::new(flid_map);
+        self.video_nodes = None;
         update_layout_flids(&self.flid_to_dom);
     }
 
@@ -399,8 +413,9 @@ impl JsEventBridge {
             return;
         };
         // ZIPP_WHOLE_RENDERS: every change drawn as a whole body again, as
-        // before patches, to compare.
-        let whole = std::env::var_os("ZIPP_WHOLE_RENDERS").is_some();
+        // before patches, to compare (cached once to avoid per-mutation env lookups).
+        static WHOLE_RENDERS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let whole = *WHOLE_RENDERS.get_or_init(|| std::env::var_os("ZIPP_WHOLE_RENDERS").is_some());
         let Ok(JsValue::String(out)) = state.call_global(if whole { "__getRenderedHTML" } else { "__zippRenderPatch" }, &[]) else {
             return;
         };
@@ -469,8 +484,9 @@ impl JsEventBridge {
         if !self.is_subdocument {
             devtools::set_rendered_html(&out);
         }
-        if let Ok(path) = std::env::var("ZIPP_DUMP_RERENDER") {
-            let _ = std::fs::write(&path, &rebuilt);
+        static DUMP_RERENDER: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        if let Some(path) = DUMP_RERENDER.get_or_init(|| std::env::var("ZIPP_DUMP_RERENDER").ok()) {
+            let _ = std::fs::write(path, &rebuilt);
         }
         self.pending_rerender = Some(rebuilt);
         // Changes from before it are in it.
@@ -556,8 +572,10 @@ impl JsEventBridge {
                 .collect();
             self.scrollers = Some(found);
         }
-        let scrollers = self.scrollers.clone().unwrap_or_default();
-        self.tell_scroll_metrics(doc, &scrollers);
+        if let Some(scrollers) = self.scrollers.take() {
+            self.tell_scroll_metrics(doc, &scrollers);
+            self.scrollers = Some(scrollers);
+        }
     }
 
     /// Tell the script how these nodes are scrolled, where that has changed.
@@ -916,7 +934,20 @@ impl JsEventBridge {
     /// Snapshot any live `<video>` players attached to the DOM (e.g. started
     /// by native controls click or autoplay) so JS DOM re-renders don't drop them.
     fn capture_video_players(&mut self, doc: &BaseDocument) {
-        for (&flid, &node_id) in self.flid_to_dom.iter() {
+        let video_nodes = self.video_nodes.get_or_insert_with(|| {
+            let mut found = Vec::new();
+            for (&flid, &node_id) in self.flid_to_dom.iter() {
+                let is_video = doc.get_node(node_id).is_some_and(|n| {
+                    n.element_data()
+                        .is_some_and(|el| el.name.local.as_ref().eq_ignore_ascii_case("video"))
+                });
+                if is_video || doc.media_player(node_id).is_some() {
+                    found.push((flid, node_id));
+                }
+            }
+            found
+        });
+        for &(flid, node_id) in video_nodes.iter() {
             if let Some(player) = doc.media_player(node_id) {
                 let key = Self::sources_key(doc, node_id);
                 self.video_players.insert(flid, (key, player));
@@ -1433,7 +1464,6 @@ impl EventHandler for JsEventBridge {
                     crate::blog!("[EVENT] passing on what was typed failed: {e}");
                 }
             }
-            let details = event_details(&event.data);
             let mut ran_listener = false;
 
             let target_entry = chain
@@ -1450,58 +1480,83 @@ impl EventHandler for JsEventBridge {
             } else {
                 &chain[..chain.len().min(1)]
             };
-            for &node_id in dispatch_chain {
-                if let Some(types) = self.handler_map.get(&node_id)
-                    && types.iter().any(|t| t == event_name) {
-                        let flid = self.reverse_flid.get(&node_id).copied();
+            let any_node_handler = dispatch_chain.iter().any(|node_id| {
+                self.handler_map
+                    .get(node_id)
+                    .is_some_and(|types| types.iter().any(|t| t == event_name))
+            });
+            let doc_listens = self.live_dom
+                && bubbles
+                && !event_in_chrome
+                && self
+                    .doc_event_types
+                    .as_ref()
+                    .is_none_or(|types| types.contains(event_name));
 
-                        if std::env::var_os("ZIPP_DEBUG_EVENTS").is_some() {
-                            crate::blog!(
-                                "[EVDBG] {event_name}: handler node={node_id} flid={flid:?} target_flid={target_flid} chain={:?}",
-                                &chain[..chain.len().min(6)]
-                            );
-                        }
-                        if let (Some(flid), Some(state)) = (flid, &mut self.js_state) {
-                            let dispatched = state.call_global(
-                                "__zippDispatchEvent",
-                                &[
-                                    JsValue::Number(f64::from(flid)),
-                                    JsValue::Number(f64::from(target_flid)),
-                                    JsValue::String(event_name.to_string()),
-                                    JsValue::String(details.clone()),
-                                ],
-                            );
-                            ran_listener = true;
-                            match &dispatched {
-                                Err(e) => {
-                                    crate::blog!("[EVENT] handler for \"{event_name}\" failed: {e}")
-                                }
-                                Ok(JsValue::Number(n)) => {
-                                    let asked = *n as u32;
-                                    if asked & 1 != 0 {
-                                        event_state.prevent_default();
-                                    }
-                                    if asked & 2 != 0 {
-                                        event_state.stop_propagation();
-                                    }
-                                }
-                                Ok(_) => {}
+            if any_node_handler || doc_listens {
+                static DEBUG_EVENTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let debug_events = *DEBUG_EVENTS.get_or_init(|| std::env::var_os("ZIPP_DEBUG_EVENTS").is_some());
+                let details = event_details(&event.data);
+                if any_node_handler {
+                    for &node_id in dispatch_chain {
+                        if let Some(types) = self.handler_map.get(&node_id)
+                            && types.iter().any(|t| t == event_name)
+                        {
+                            let flid = self.reverse_flid.get(&node_id).copied();
+
+                            if debug_events {
+                                crate::blog!(
+                                    "[EVDBG] {event_name}: handler node={node_id} flid={flid:?} target_flid={target_flid} chain={:?}",
+                                    &chain[..chain.len().min(6)]
+                                );
                             }
-                            state.run_microtasks();
-                            print_console(state);
-                        } else {
-                            crate::blog!(
-                                "[EVENT] Would call JS handler for \"{event_name}\" on node {node_id} (no live state)"
-                            );
+                            if let (Some(flid), Some(state)) = (flid, &mut self.js_state) {
+                                let dispatched = state.call_global(
+                                    "__zippDispatchEvent",
+                                    &[
+                                        JsValue::Number(f64::from(flid)),
+                                        JsValue::Number(f64::from(target_flid)),
+                                        JsValue::String(event_name.to_string()),
+                                        JsValue::String(details.clone()),
+                                    ],
+                                );
+                                ran_listener = true;
+                                match &dispatched {
+                                    Err(e) => {
+                                        crate::blog!("[EVENT] handler for \"{event_name}\" failed: {e}")
+                                    }
+                                    Ok(JsValue::Number(n)) => {
+                                        let asked = *n as u32;
+                                        if asked & 1 != 0 {
+                                            event_state.prevent_default();
+                                        }
+                                        if asked & 2 != 0 {
+                                            event_state.stop_propagation();
+                                        }
+                                    }
+                                    Ok(_) => {}
+                                }
+                                state.run_microtasks();
+                                print_console(state);
+                            } else {
+                                crate::blog!(
+                                    "[EVENT] Would call JS handler for \"{event_name}\" on node {node_id} (no live state)"
+                                );
+                            }
+                        }
+                        if event_state.propagation_is_stopped() {
+                            break;
                         }
                     }
-                if event_state.propagation_is_stopped() {
-                    break;
                 }
-            }
 
-            if self.live_dom && bubbles && !event_state.propagation_is_stopped() && !event_in_chrome
-                && let Some(state) = self.js_state.as_mut() {
+                if self.live_dom
+                    && bubbles
+                    && !event_state.propagation_is_stopped()
+                    && !event_in_chrome
+                    && (doc_listens || ran_listener)
+                    && let Some(state) = self.js_state.as_mut()
+                {
                     let result = state.call_global(
                         "__zippDispatchToDocument",
                         &[
@@ -1512,7 +1567,7 @@ impl EventHandler for JsEventBridge {
                     );
                     match result {
                         Ok(JsValue::Number(n)) if n as u32 & 1 != 0 => {
-                            if std::env::var_os("ZIPP_DEBUG_EVENTS").is_some() {
+                            if debug_events {
                                 crate::blog!("[EVDBG-DOC] {event_name}: target_flid={target_flid} ret={n}");
                             }
                             if n as u32 & 2 != 0 {
@@ -1526,6 +1581,7 @@ impl EventHandler for JsEventBridge {
                         Err(e) => crate::blog!("[EVENT] document handler for \"{event_name}\" failed: {e}"),
                     }
                 }
+            }
             if ran_listener && event_name == "click" {
                 self.settle_after_click();
             } else if ran_listener && self.dom_changed() {
@@ -1720,7 +1776,10 @@ impl EventHandler for JsEventBridge {
         self.sync_scrolls(doc);
         self.sync_head_extras(doc);
         self.sync_location_url(doc);
-        crate::sync_iframes(doc, &self.page_url, self.iframe_depth);
+        if self.iframes_dirty {
+            self.iframes_dirty = false;
+            crate::sync_iframes(doc, &self.page_url, self.iframe_depth);
+        }
         let video_due = self.sync_videos(doc, now);
         let fetch_due = crate::async_fetch::has_pending(self.fetch_scope)
             .then(|| now + std::time::Duration::from_millis(30));
@@ -1749,7 +1808,11 @@ impl EventHandler for JsEventBridge {
     }
 
     fn take_pending_patches(&mut self) -> Vec<zipp_dom::DomPatch> {
-        std::mem::take(&mut self.pending_patches)
+        let patches = std::mem::take(&mut self.pending_patches);
+        if !patches.is_empty() {
+            self.iframes_dirty = true;
+        }
+        patches
     }
 
     /// The attributes the page currently has on `<html>`.
@@ -1807,7 +1870,9 @@ impl EventHandler for JsEventBridge {
             })
             .unwrap_or_else(|| "{}".to_string());
 
-        self.handler_map = parse_event_map(&flid_map, &event_map_json);
+        let (handler_map, doc_event_types) = parse_event_map_with_doc(&flid_map, &event_map_json);
+        self.handler_map = handler_map;
+        self.doc_event_types = doc_event_types;
         self.reverse_flid = flid_map
             .iter()
             .map(|(&flid, &blitz_id)| (blitz_id, flid))
@@ -1818,11 +1883,13 @@ impl EventHandler for JsEventBridge {
             doc.set_focus_to(node);
         }
         self.flid_to_dom = Arc::new(flid_map);
+        self.video_nodes = None;
         update_layout_flids(&self.flid_to_dom);
         self.restore_video_players(doc);
         self.apply_pending_video_ops(doc);
         self.sync_head_extras(doc);
         self.sync_location_url(doc);
+        self.iframes_dirty = false;
         crate::sync_iframes(doc, &self.page_url, self.iframe_depth);
     }
 }
@@ -2057,14 +2124,16 @@ impl Drop for LayoutScope {
     }
 }
 
-/// Look up a script node `nid` in `doc` in O(1) via `LAYOUT_FLIDS`, falling
-/// back to a selector query only if the map is absent or missed.
+/// Look up a script node `nid` in `doc` in O(1) via `LAYOUT_FLIDS`.
+/// `LAYOUT_FLIDS` is authoritative whenever a `LayoutScope` is active (rebuilt on
+/// every `document_rerendered` / `refresh_listeners`), so a miss means the node is
+/// not mounted in `doc` — avoid an O(N) full-DOM selector scan on detached nodes.
 fn lookup_layout_node(doc: &BaseDocument, nid: u32) -> Option<usize> {
-    let cached = LAYOUT_FLIDS.with(|f| f.borrow().as_ref().and_then(|m| m.get(&nid).copied()));
-    if cached.is_some() {
-        return cached;
+    let lookup = LAYOUT_FLIDS.with(|f| f.borrow().as_ref().map(|m| m.get(&nid).copied()));
+    match lookup {
+        Some(found) => found,
+        None => doc.query_selector(&format!("[data-flid=\"{nid}\"]")).ok().flatten(),
     }
-    doc.query_selector(&format!("[data-flid=\"{nid}\"]")).ok().flatten()
 }
 
 /// The border box of the script's node `nid` in the viewport, as JSON
@@ -2404,15 +2473,20 @@ fn chain_element_id_with_prefix(doc: &dyn Document, chain: &[usize], prefix: &st
     })
 }
 
-fn parse_event_map(
+fn parse_event_map_with_doc(
     flid_map: &HashMap<u32, usize>,
     json: &str,
-) -> HashMap<usize, Vec<String>> {
+) -> (HashMap<usize, Vec<String>>, Option<HashSet<String>>) {
     let mut result: HashMap<usize, Vec<String>> = HashMap::new();
+    let mut doc_types: Option<HashSet<String>> = None;
     let Ok(parsed) = serde_json::from_str::<HashMap<String, Vec<String>>>(json) else {
-        return result;
+        return (result, None);
     };
     for (key, types) in parsed {
+        if key == "doc" {
+            doc_types = Some(types.into_iter().collect());
+            continue;
+        }
         if types.is_empty() {
             continue;
         }
@@ -2423,7 +2497,15 @@ fn parse_event_map(
             result.entry(bid).or_default().extend(types);
         }
     }
-    result
+    (result, doc_types)
+}
+
+#[cfg(test)]
+fn parse_event_map(
+    flid_map: &HashMap<u32, usize>,
+    json: &str,
+) -> HashMap<usize, Vec<String>> {
+    parse_event_map_with_doc(flid_map, json).0
 }
 
 // ---------------------------------------------------------------------------

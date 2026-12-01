@@ -134,6 +134,7 @@ impl DocumentMutator<'_> {
     }
 
     pub fn create_text_node(&mut self, text: &str) -> usize {
+        self.doc.text_content_dirty = true;
         self.doc.create_text_node(text)
     }
 
@@ -185,6 +186,7 @@ impl DocumentMutator<'_> {
                 parent.insert_damage(ALL_DAMAGE);
             }
 
+            self.doc.text_content_dirty = true;
             self.maybe_record_node(parent_id);
         }
     }
@@ -196,6 +198,7 @@ impl DocumentMutator<'_> {
         match node.text_data_mut() {
             Some(data) => {
                 data.content += text;
+                self.doc.text_content_dirty = true;
                 Ok(())
             }
             None => Err(AppendTextErr::NotTextNode),
@@ -269,6 +272,7 @@ impl DocumentMutator<'_> {
                     &mut self.doc.layout_ctx,
                     value,
                 );
+                self.doc.text_content_dirty = true;
             }
             return;
         }
@@ -304,6 +308,16 @@ impl DocumentMutator<'_> {
     }
 
     pub fn clear_attribute(&mut self, node_id: usize, name: QualName) {
+        let has_attr = self
+            .doc
+            .nodes
+            .get(node_id)
+            .and_then(|n| n.element_data())
+            .is_some_and(|el| el.attr(name.local.clone()).is_some());
+        if !has_attr {
+            return;
+        }
+
         self.doc.snapshot_node(node_id);
 
         let node = &mut self.doc.nodes[node_id];
@@ -322,8 +336,7 @@ impl DocumentMutator<'_> {
         };
 
         let removed_attr = element.attrs.remove(&name);
-        let had_attr = removed_attr.is_some();
-        if !had_attr {
+        if removed_attr.is_none() {
             return;
         }
 
@@ -464,6 +477,17 @@ impl DocumentMutator<'_> {
         self.add_children_to_parent(parent_id, child_ids, &|parent, child_ids| {
             parent.children.extend_from_slice(child_ids);
         });
+        let base_idx = self.doc.nodes[parent_id]
+            .children
+            .len()
+            .saturating_sub(child_ids.len());
+        for (offset, &cid) in child_ids.iter().enumerate() {
+            if let Some(child) = self.doc.nodes.get(cid) {
+                child
+                    .child_idx_hint
+                    .store(base_idx + offset, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
     }
 
     pub fn insert_nodes_before(&mut self, anchor_node_id: usize, new_node_ids: &[usize]) {
@@ -616,6 +640,7 @@ impl<'doc> DocumentMutator<'doc> {
     }
 
     pub fn set_inner_html(&mut self, node_id: usize, html: &str) {
+        self.doc.text_content_dirty = true;
         self.remove_and_drop_all_children(node_id);
         self.doc
             .html_parser_provider
@@ -650,6 +675,10 @@ impl<'doc> DocumentMutator<'doc> {
                 doc.nodes_to_id.insert(id_attr.to_string(), node_id);
             }
 
+            if matches!(node.data, NodeData::Text(_)) {
+                doc.text_content_dirty = true;
+                return;
+            }
             let NodeData::Element(ref mut element) = node.data else {
                 return;
             };

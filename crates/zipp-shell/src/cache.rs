@@ -16,10 +16,13 @@
 //! - Bounded disk (128 MiB) and memory (32 MiB) budgets with LRU eviction,
 //!   plus [`clear`] for instant full cache purges.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::mpsc::{self, Sender, SyncSender};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use reqwest::header::HeaderMap;
@@ -82,21 +85,33 @@ pub struct CacheStats {
 
 struct MemState {
     entries: HashMap<String, (u64, CachedEntry)>,
+    /// Monotonic tick -> cache key index for O(log N) LRU eviction instead of O(N) scan.
+    lru_order: BTreeMap<u64, String>,
     total_bytes: usize,
     tick: u64,
 }
 
 impl MemState {
     fn new() -> Self {
-        Self { entries: HashMap::new(), total_bytes: 0, tick: 0 }
+        Self {
+            entries: HashMap::new(),
+            lru_order: BTreeMap::new(),
+            total_bytes: 0,
+            tick: 0,
+        }
     }
 
     fn get(&mut self, key: &str) -> Option<CachedEntry> {
-        self.tick = self.tick.wrapping_add(1);
-        let tick = self.tick;
-        let slot = self.entries.get_mut(key)?;
-        slot.0 = tick;
-        Some(slot.1.clone())
+        let (old_tick, entry) = {
+            let slot = self.entries.get_mut(key)?;
+            self.tick = self.tick.wrapping_add(1);
+            let old = slot.0;
+            slot.0 = self.tick;
+            (old, slot.1.clone())
+        };
+        self.lru_order.remove(&old_tick);
+        self.lru_order.insert(self.tick, key.to_string());
+        Some(entry)
     }
 
     fn insert(&mut self, key: String, entry: CachedEntry) {
@@ -106,32 +121,29 @@ impl MemState {
             self.remove(&key);
             return;
         }
-        if let Some((_, old)) = self.entries.remove(&key) {
+        if let Some((old_tick, old)) = self.entries.remove(&key) {
+            self.lru_order.remove(&old_tick);
             self.total_bytes = self.total_bytes.saturating_sub(old.body.len());
         }
         while (self.total_bytes + size > MAX_MEM_BYTES || self.entries.len() >= MAX_MEM_ENTRIES)
             && !self.entries.is_empty()
         {
-            let oldest = self
-                .entries
-                .iter()
-                .min_by_key(|(_, (t, _))| *t)
-                .map(|(k, _)| k.clone());
-            if let Some(k) = oldest
-                && let Some((_, old)) = self.entries.remove(&k)
-            {
-                self.total_bytes = self.total_bytes.saturating_sub(old.body.len());
-            } else {
+            let Some((_, oldest_key)) = self.lru_order.pop_first() else {
                 break;
+            };
+            if let Some((_, old)) = self.entries.remove(&oldest_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.body.len());
             }
         }
         self.tick = self.tick.wrapping_add(1);
         self.total_bytes += size;
+        self.lru_order.insert(self.tick, key.clone());
         self.entries.insert(key, (self.tick, entry));
     }
 
     fn remove(&mut self, key: &str) {
-        if let Some((_, old)) = self.entries.remove(key) {
+        if let Some((old_tick, old)) = self.entries.remove(key) {
+            self.lru_order.remove(&old_tick);
             self.total_bytes = self.total_bytes.saturating_sub(old.body.len());
         }
     }
@@ -140,22 +152,49 @@ impl MemState {
         let count = self.entries.len();
         let bytes = self.total_bytes as u64;
         self.entries.clear();
+        self.lru_order.clear();
         self.total_bytes = 0;
         (count, bytes)
     }
+}
+
+enum DiskOp {
+    Write { key: String, entry: CachedEntry, max_disk_bytes: u64 },
+    Remove(String),
+    Trim(u64),
+    Flush(SyncSender<()>),
 }
 
 /// Persistent HTTP disk + memory cache.
 pub struct HttpCache {
     dir: Option<PathBuf>,
     mem: Mutex<MemState>,
+    /// In-memory index of existing `<key>.zcache` files so cold-load cache misses
+    /// skip filesystem syscalls completely.
+    disk_keys: Arc<RwLock<HashSet<String>>>,
+    writer_tx: Mutex<Option<Sender<DiskOp>>>,
+    writer_handle: Mutex<Option<JoinHandle<()>>>,
     disabled: AtomicBool,
-    mobile_ua: AtomicBool,
+    ua_tag: AtomicU64,
     max_disk_bytes: AtomicU64,
     writes_since_trim: AtomicU64,
     hits: AtomicU64,
     revalidated: AtomicU64,
     misses: AtomicU64,
+}
+
+impl Drop for HttpCache {
+    fn drop(&mut self) {
+        // Drop sender first so the background disk writer drains all queued writes and exits.
+        if let Ok(mut tx) = self.writer_tx.lock() {
+            tx.take();
+        }
+        if let Ok(mut h) = self.writer_handle.lock()
+            && let Some(handle) = h.take()
+        {
+            let _ = handle.join();
+        }
+    }
 }
 
 static GLOBAL_CACHE: OnceLock<HttpCache> = OnceLock::new();
@@ -197,6 +236,13 @@ pub fn is_disabled() -> bool {
 /// responses never collide across view modes.
 pub fn set_mobile_ua(mobile: bool) {
     global().set_mobile_ua(mobile);
+}
+
+/// Set the active browser User-Agent string for `Vary: User-Agent` cache bucketing.
+/// Default desktop UA maps to tag `0` (preserving `"doc"`/`"sub"` keys); custom or
+/// preset UAs (Firefox, Safari, Mobile, etc.) get isolated per-UA buckets.
+pub fn set_user_agent(ua: &str) {
+    global().set_user_agent(ua);
 }
 
 /// Configure the disk cache size ceiling in bytes (minimum 8 MiB) and trim if needed.
@@ -572,7 +618,7 @@ fn evaluate_policy(
     None
 }
 
-fn encode_disk_entry(entry: &CachedEntry) -> Vec<u8> {
+fn encode_disk_header(entry: &CachedEntry) -> String {
     let mut header = String::with_capacity(256 + entry.url.len());
     header.push_str("ZCACHE1\n");
     header.push_str("url=");
@@ -598,20 +644,11 @@ fn encode_disk_entry(entry: &CachedEntry) -> Vec<u8> {
     header.push_str(&format!("stored_at={}\n", entry.stored_at));
     header.push_str(&format!("expires_at={}\n", entry.expires_at));
     header.push_str(&format!("must_revalidate={}\n\n", u8::from(entry.must_revalidate)));
-    let mut out = Vec::with_capacity(header.len() + entry.body.len());
-    out.extend_from_slice(header.as_bytes());
-    out.extend_from_slice(&entry.body);
-    out
+    header
 }
 
-fn decode_disk_entry(raw: &[u8]) -> Option<CachedEntry> {
+fn decode_disk_entry(mut raw: Vec<u8>) -> Option<CachedEntry> {
     let split = raw.windows(2).position(|w| w == b"\n\n")?;
-    let head = std::str::from_utf8(&raw[..split]).ok()?;
-    let body = raw[split + 2..].to_vec();
-    let mut lines = head.lines();
-    if lines.next()? != "ZCACHE1" {
-        return None;
-    }
     let mut url = String::new();
     let mut bucket = String::new();
     let mut status = 200u16;
@@ -622,21 +659,30 @@ fn decode_disk_entry(raw: &[u8]) -> Option<CachedEntry> {
     let mut expires_at = 0u64;
     let mut must_revalidate = false;
 
-    for line in lines {
-        let Some((k, v)) = line.split_once('=') else { continue };
-        match k {
-            "url" => url = v.to_string(),
-            "bucket" => bucket = v.to_string(),
-            "status" => status = v.parse().ok()?,
-            "content_type" => content_type = v.to_string(),
-            "etag" => etag = Some(v.to_string()),
-            "last_modified" => last_modified = Some(v.to_string()),
-            "stored_at" => stored_at = v.parse().unwrap_or(0),
-            "expires_at" => expires_at = v.parse().unwrap_or(0),
-            "must_revalidate" => must_revalidate = v == "1",
-            _ => {}
+    {
+        let head = std::str::from_utf8(&raw[..split]).ok()?;
+        let mut lines = head.lines();
+        if lines.next()? != "ZCACHE1" {
+            return None;
+        }
+        for line in lines {
+            let Some((k, v)) = line.split_once('=') else { continue };
+            match k {
+                "url" => url = v.to_string(),
+                "bucket" => bucket = v.to_string(),
+                "status" => status = v.parse().ok()?,
+                "content_type" => content_type = v.to_string(),
+                "etag" => etag = Some(v.to_string()),
+                "last_modified" => last_modified = Some(v.to_string()),
+                "stored_at" => stored_at = v.parse().unwrap_or(0),
+                "expires_at" => expires_at = v.parse().unwrap_or(0),
+                "must_revalidate" => must_revalidate = v == "1",
+                _ => {}
+            }
         }
     }
+    // Strip the small header prefix in-place instead of allocating a second copy of the body.
+    raw.drain(..split + 2);
     if url.is_empty() {
         return None;
     }
@@ -650,26 +696,122 @@ fn decode_disk_entry(raw: &[u8]) -> Option<CachedEntry> {
         stored_at,
         expires_at,
         must_revalidate,
-        body: Arc::new(body),
+        body: Arc::new(raw),
     })
+}
+
+fn write_entry_to_disk(dir: &Path, key: &str, entry: &CachedEntry) -> bool {
+    let path = dir.join(format!("{key}.zcache"));
+    let seq = WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!("{key}.{}.{seq}.tmp", std::process::id()));
+    let header = encode_disk_header(entry);
+    let wrote_ok = std::fs::File::create(&tmp).and_then(|file| {
+        let mut w = std::io::BufWriter::new(file);
+        w.write_all(header.as_bytes())?;
+        w.write_all(&entry.body)?;
+        w.flush()
+    });
+    if wrote_ok.is_ok() {
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&path);
+            if std::fs::rename(&tmp, &path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+                return false;
+            }
+        }
+        true
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+        false
+    }
 }
 
 impl HttpCache {
     /// Construct a cache backed by `dir` (or memory-only if `None`).
     pub fn with_dir(dir: Option<PathBuf>) -> Self {
-        if let Some(ref d) = dir {
+        let mut initial_keys = HashSet::new();
+        let (writer_tx, writer_handle, disk_keys) = if let Some(ref d) = dir {
             let _ = std::fs::create_dir_all(d);
-        }
+            if let Ok(read) = std::fs::read_dir(d) {
+                for entry in read.flatten() {
+                    let path = entry.path();
+                    if path.extension().and_then(|e| e.to_str()) == Some("zcache")
+                        && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                    {
+                        initial_keys.insert(stem.to_string());
+                    }
+                }
+            }
+            let disk_keys = Arc::new(RwLock::new(initial_keys));
+            let (tx, rx) = mpsc::channel::<DiskOp>();
+            let dir_owned = d.clone();
+            let keys_bg = Arc::clone(&disk_keys);
+            let handle = std::thread::Builder::new()
+                .name("zipp-cache-writer".into())
+                .spawn(move || {
+                    let mut writes: u64 = 0;
+                    while let Ok(op) = rx.recv() {
+                        match op {
+                            DiskOp::Write { key, entry, max_disk_bytes } => {
+                                if write_entry_to_disk(&dir_owned, &key, &entry) {
+                                    if let Ok(mut k) = keys_bg.write() {
+                                        k.insert(key);
+                                    }
+                                    writes = writes.wrapping_add(1);
+                                    if writes.is_multiple_of(TRIM_EVERY_WRITES) {
+                                        trim_disk_dir(&dir_owned, max_disk_bytes, Some(&keys_bg));
+                                    }
+                                }
+                            }
+                            DiskOp::Remove(key) => {
+                                let _ = std::fs::remove_file(dir_owned.join(format!("{key}.zcache")));
+                                if let Ok(mut k) = keys_bg.write() {
+                                    k.remove(&key);
+                                }
+                            }
+                            DiskOp::Trim(limit) => {
+                                trim_disk_dir(&dir_owned, limit, Some(&keys_bg));
+                            }
+                            DiskOp::Flush(ack) => {
+                                let _ = ack.send(());
+                            }
+                        }
+                    }
+                })
+                .ok();
+            (Some(tx), handle, disk_keys)
+        } else {
+            (None, None, Arc::new(RwLock::new(initial_keys)))
+        };
+
         Self {
             dir,
             mem: Mutex::new(MemState::new()),
+            disk_keys,
+            writer_tx: Mutex::new(writer_tx),
+            writer_handle: Mutex::new(writer_handle),
             disabled: AtomicBool::new(false),
-            mobile_ua: AtomicBool::new(false),
+            ua_tag: AtomicU64::new(0),
             max_disk_bytes: AtomicU64::new(DEFAULT_MAX_DISK_BYTES),
             writes_since_trim: AtomicU64::new(0),
             hits: AtomicU64::new(0),
             revalidated: AtomicU64::new(0),
             misses: AtomicU64::new(0),
+        }
+    }
+
+    pub fn ua_tag(&self) -> u64 {
+        self.ua_tag.load(Ordering::Relaxed)
+    }
+
+    fn flush_disk_writer(&self) {
+        if let Ok(guard) = self.writer_tx.lock()
+            && let Some(ref tx) = *guard
+        {
+            let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+            if tx.send(DiskOp::Flush(ack_tx)).is_ok() {
+                let _ = ack_rx.recv();
+            }
         }
     }
 
@@ -682,22 +824,39 @@ impl HttpCache {
     }
 
     pub fn set_mobile_ua(&self, mobile: bool) {
-        self.mobile_ua.store(mobile, Ordering::Relaxed);
+        self.ua_tag.store(if mobile { 1 } else { 0 }, Ordering::Relaxed);
+    }
+
+    pub fn set_user_agent(&self, ua: &str) {
+        let tag = if ua.is_empty() || ua == crate::net::DEFAULT_USER_AGENT {
+            0
+        } else {
+            let mut h: u64 = 0xcbf29ce484222325;
+            for b in ua.bytes() {
+                h = (h ^ b as u64).wrapping_mul(0x100000001b3);
+            }
+            if h <= 1 { h.wrapping_add(2) } else { h }
+        };
+        self.ua_tag.store(tag, Ordering::Relaxed);
     }
 
     fn effective_bucket<'a>(&self, bucket: &'a str) -> std::borrow::Cow<'a, str> {
-        if self.mobile_ua.load(Ordering::Relaxed) {
-            std::borrow::Cow::Owned(format!("{bucket}-m"))
-        } else {
-            std::borrow::Cow::Borrowed(bucket)
+        match self.ua_tag.load(Ordering::Relaxed) {
+            0 => std::borrow::Cow::Borrowed(bucket),
+            1 => std::borrow::Cow::Owned(format!("{bucket}-m")),
+            tag => std::borrow::Cow::Owned(format!("{bucket}-u{tag:016x}")),
         }
     }
 
     pub fn set_max_disk_bytes(&self, bytes: u64) {
         let clamped = bytes.max(8 * 1024 * 1024);
         self.max_disk_bytes.store(clamped, Ordering::Relaxed);
-        if let Some(dir) = &self.dir {
-            trim_disk_dir(dir, clamped);
+        if let Ok(guard) = self.writer_tx.lock()
+            && let Some(ref tx) = *guard
+        {
+            let _ = tx.send(DiskOp::Trim(clamped));
+        } else if let Some(dir) = &self.dir {
+            trim_disk_dir(dir, clamped, Some(&self.disk_keys));
         }
     }
 
@@ -752,6 +911,18 @@ impl HttpCache {
 
     /// Store a GET response if permitted by HTTP caching headers.
     pub fn store(&self, bucket: &str, url: &str, status: u16, headers: &HeaderMap, body: Vec<u8>) {
+        self.store_arc(bucket, url, status, headers, Arc::new(body));
+    }
+
+    /// Zero-copy variant of [`Self::store`] accepting an already-shared `Arc<Vec<u8>>`.
+    pub fn store_arc(
+        &self,
+        bucket: &str,
+        url: &str,
+        status: u16,
+        headers: &HeaderMap,
+        body: Arc<Vec<u8>>,
+    ) {
         if self.is_disabled() || !(url.starts_with("http://") || url.starts_with("https://")) {
             return;
         }
@@ -785,13 +956,13 @@ impl HttpCache {
             stored_at: now,
             expires_at: policy.expires_at,
             must_revalidate: policy.must_revalidate,
-            body: Arc::new(body),
+            body,
         };
         self.mem.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), entry.clone());
         if policy.disk_persist {
             self.write_disk(&key, &entry);
-        } else if let Some(path) = self.disk_path(&key) {
-            let _ = std::fs::remove_file(path);
+        } else {
+            self.remove_disk_key(&key);
         }
     }
 
@@ -847,30 +1018,54 @@ impl HttpCache {
         };
         if policy.disk_persist {
             self.write_disk(&key, &updated);
-        } else if let Some(path) = self.disk_path(&key) {
-            let _ = std::fs::remove_file(path);
+        } else {
+            self.remove_disk_key(&key);
         }
         self.mem.lock().unwrap_or_else(|e| e.into_inner()).insert(key, updated.clone());
         updated
     }
 
-    /// Remove cached entries for `url` across desktop and mobile `"doc"`/`"sub"` buckets.
+    /// Remove cached entries for `url` across default, mobile, and active User-Agent buckets.
     pub fn invalidate_url(&self, url: &str) {
         for bucket in ["doc", "sub", "doc-m", "sub-m"] {
             self.remove_key(&cache_key(bucket, url));
+        }
+        let doc_eff = self.effective_bucket("doc");
+        let sub_eff = self.effective_bucket("sub");
+        self.remove_key(&cache_key(&doc_eff, url));
+        self.remove_key(&cache_key(&sub_eff, url));
+    }
+
+    fn remove_disk_key(&self, key: &str) {
+        let had_disk = self
+            .disk_keys
+            .write()
+            .map(|mut k| k.remove(key))
+            .unwrap_or(false);
+        if !had_disk && self.dir.is_none() {
+            return;
+        }
+        if let Ok(guard) = self.writer_tx.lock()
+            && let Some(ref tx) = *guard
+        {
+            let _ = tx.send(DiskOp::Remove(key.to_string()));
+        } else if let Some(path) = self.disk_path(key) {
+            let _ = std::fs::remove_file(path);
         }
     }
 
     fn remove_key(&self, key: &str) {
         self.mem.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
-        if let Some(path) = self.disk_path(key) {
-            let _ = std::fs::remove_file(path);
-        }
+        self.remove_disk_key(key);
     }
 
     /// Purge all cached entries from memory and disk. Returns `(entries_removed, bytes_freed)`.
     pub fn clear(&self) -> (usize, u64) {
+        self.flush_disk_writer();
         let (mem_count, mem_bytes) = self.mem.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if let Ok(mut k) = self.disk_keys.write() {
+            k.clear();
+        }
         let mut disk_count = 0usize;
         let mut disk_bytes = 0u64;
         if let Some(dir) = &self.dir
@@ -896,6 +1091,7 @@ impl HttpCache {
 
     /// Current occupancy and hit/miss statistics.
     pub fn stats(&self) -> CacheStats {
+        self.flush_disk_writer();
         let (mem_entries, mem_bytes) = {
             let mem = self.mem.lock().unwrap_or_else(|e| e.into_inner());
             (mem.entries.len(), mem.total_bytes)
@@ -927,9 +1123,15 @@ impl HttpCache {
     }
 
     fn read_disk(&self, key: &str, bucket: &str, url: &str) -> Option<CachedEntry> {
+        // O(1) in-memory key check avoids NTFS/ext4 ENOENT syscalls on every cold miss.
+        if let Ok(keys) = self.disk_keys.read()
+            && !keys.contains(key)
+        {
+            return None;
+        }
         let path = self.disk_path(key)?;
         let raw = std::fs::read(&path).ok()?;
-        let entry = decode_disk_entry(&raw)?;
+        let entry = decode_disk_entry(raw)?;
         if entry.url == url && entry.bucket == bucket {
             Some(entry)
         } else {
@@ -938,34 +1140,35 @@ impl HttpCache {
     }
 
     fn write_disk(&self, key: &str, entry: &CachedEntry) {
-        let Some(dir) = &self.dir else { return };
-        let _ = std::fs::create_dir_all(dir);
-        let path = dir.join(format!("{key}.zcache"));
-        let seq = WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = dir.join(format!("{key}.{}.{seq}.tmp", std::process::id()));
-        let bytes = encode_disk_entry(entry);
-        if std::fs::write(&tmp, &bytes).is_ok() {
-            if std::fs::rename(&tmp, &path).is_err() {
-                let _ = std::fs::remove_file(&path);
-                if std::fs::rename(&tmp, &path).is_err() {
-                    let _ = std::fs::remove_file(&tmp);
-                }
-            }
-        } else {
-            let _ = std::fs::remove_file(&tmp);
+        if self.dir.is_none() {
+            return;
         }
-        let n = self.writes_since_trim.fetch_add(1, Ordering::Relaxed) + 1;
-        if n.is_multiple_of(TRIM_EVERY_WRITES) {
-            let dir_owned = dir.clone();
-            let limit = self.max_disk_bytes();
-            let _ = std::thread::Builder::new()
-                .name("zipp-cache-trim".into())
-                .spawn(move || trim_disk_dir(&dir_owned, limit));
+        if let Ok(guard) = self.writer_tx.lock()
+            && let Some(ref tx) = *guard
+        {
+            let _ = tx.send(DiskOp::Write {
+                key: key.to_string(),
+                entry: entry.clone(),
+                max_disk_bytes: self.max_disk_bytes(),
+            });
+            return;
+        }
+        // Fallback if background thread couldn't spawn.
+        if let Some(ref dir) = self.dir
+            && write_entry_to_disk(dir, key, entry)
+        {
+            if let Ok(mut k) = self.disk_keys.write() {
+                k.insert(key.to_string());
+            }
+            let n = self.writes_since_trim.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_multiple_of(TRIM_EVERY_WRITES) {
+                trim_disk_dir(dir, self.max_disk_bytes(), Some(&self.disk_keys));
+            }
         }
     }
 }
 
-fn trim_disk_dir(dir: &Path, max_bytes: u64) {
+fn trim_disk_dir(dir: &Path, max_bytes: u64, disk_keys: Option<&RwLock<HashSet<String>>>) {
     let Ok(read) = std::fs::read_dir(dir) else { return };
     let mut files: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
     let mut total = 0u64;
@@ -991,6 +1194,12 @@ fn trim_disk_dir(dir: &Path, max_bytes: u64) {
         }
         if std::fs::remove_file(&path).is_ok() {
             total = total.saturating_sub(len);
+            if let Some(keys) = disk_keys
+                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                && let Ok(mut k) = keys.write()
+            {
+                k.remove(stem);
+            }
         }
     }
 }
@@ -1156,6 +1365,20 @@ mod tests {
         match cache.lookup("sub", js_url) {
             Lookup::Fresh(e) => assert_eq!(e.body.as_slice(), b"desktop_js"),
             other => panic!("expected desktop copy still intact, got {other:?}"),
+        }
+
+        // Switching to a custom User-Agent (e.g. Firefox) gets its own isolated bucket.
+        cache.set_user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:136.0) Gecko/20100101 Firefox/136.0");
+        assert!(matches!(cache.lookup("sub", js_url), Lookup::Miss));
+        cache.store("sub", js_url, 200, &h_ua, b"firefox_js".to_vec());
+        match cache.lookup("sub", js_url) {
+            Lookup::Fresh(e) => assert_eq!(e.body.as_slice(), b"firefox_js"),
+            other => panic!("expected Firefox UA copy, got {other:?}"),
+        }
+        cache.set_user_agent(crate::net::DEFAULT_USER_AGENT);
+        match cache.lookup("sub", js_url) {
+            Lookup::Fresh(e) => assert_eq!(e.body.as_slice(), b"desktop_js"),
+            other => panic!("expected default desktop copy still intact, got {other:?}"),
         }
 
         // Google Fonts style `Vary: Sec-Fetch-Dest, Sec-Fetch-Mode, Sec-Fetch-Site` caches in memory.

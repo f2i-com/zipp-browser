@@ -31,7 +31,34 @@ impl Drop for ActiveFetchGuard {
 use http_cache_reqwest::{CACacheManager, Cache, CacheMode, HttpCache, HttpCacheOptions};
 
 /// Default User-Agent string. Mimics a modern Chrome browser for maximum site compatibility.
-const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Zipp/1.0";
+pub const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Zipp/1.0";
+
+/// Global runtime User-Agent read by [`Provider::new`] on every request so
+/// changing User-Agent in browser settings takes effect immediately without
+/// dropping warm HTTP/2 connections.
+static ACTIVE_USER_AGENT: std::sync::LazyLock<std::sync::RwLock<String>> =
+    std::sync::LazyLock::new(|| std::sync::RwLock::new(DEFAULT_USER_AGENT.to_owned()));
+
+/// Update the active global User-Agent used by [`Provider::new`].
+pub fn set_user_agent(ua: String) {
+    let trimmed = ua.trim();
+    let value = if trimmed.is_empty() {
+        DEFAULT_USER_AGENT.to_owned()
+    } else {
+        trimmed.to_owned()
+    };
+    if let Ok(mut guard) = ACTIVE_USER_AGENT.write() {
+        *guard = value;
+    }
+}
+
+/// Snapshot of the currently active global User-Agent.
+pub fn active_user_agent() -> String {
+    ACTIVE_USER_AGENT
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| DEFAULT_USER_AGENT.to_owned())
+}
 
 #[cfg(feature = "cache")]
 type Client = reqwest_middleware::ClientWithMiddleware;
@@ -71,10 +98,44 @@ where
     tokio::spawn(fut);
 }
 
+/// Process-wide shared async HTTP client so warm TCP/TLS/HTTP2 connections are
+/// reused across navigations, tabs, iframes, and subresource fetches.
+static SHARED_CLIENT: std::sync::LazyLock<Client> = std::sync::LazyLock::new(|| {
+    let builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::limited(10))
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(60))
+        .tcp_nodelay(true)
+        .tcp_keepalive(Some(Duration::from_secs(60)))
+        .http2_adaptive_window(true)
+        .http2_keep_alive_interval(Some(Duration::from_secs(30)))
+        .http2_keep_alive_while_idle(true)
+        .pool_max_idle_per_host(16)
+        .pool_idle_timeout(Duration::from_secs(90))
+        // Certificates are checked unless explicitly opted in via `=1` or `=true`.
+        .danger_accept_invalid_certs(accept_invalid_certs());
+    // The browser's one jar, which pages and their scripts share.
+    #[cfg(feature = "cookies")]
+    let builder = builder.cookie_provider(crate::cookies::jar());
+    let client = builder.build().unwrap();
+
+    #[cfg(feature = "cache")]
+    let client = reqwest_middleware::ClientBuilder::new(client)
+        .with(Cache(HttpCache {
+            mode: CacheMode::Default,
+            manager: CACacheManager::new(get_cache_path(), true),
+            options: HttpCacheOptions::default(),
+        }))
+        .build();
+
+    client
+});
+
 pub struct Provider {
     client: Client,
     waker: Arc<dyn NetWaker>,
-    user_agent: String,
+    /// `None` tracks [`active_user_agent()`] dynamically; `Some(ua)` pins a fixed UA.
+    user_agent_override: Option<String>,
     active: Arc<AtomicUsize>,
 }
 struct SharedVec(Arc<Vec<u8>>);
@@ -87,49 +148,36 @@ impl AsRef<[u8]> for SharedVec {
 }
 
 impl Provider {
-    /// Create a new network provider with the default User-Agent.
+    /// Create a new network provider sharing the global HTTP/2 connection pool
+    /// and dynamically tracking [`active_user_agent()`].
     pub fn new(waker: Option<Arc<dyn NetWaker>>) -> Self {
-        Self::with_user_agent(waker, DEFAULT_USER_AGENT.to_owned())
-    }
-
-    /// Create a new network provider with a custom User-Agent string.
-    pub fn with_user_agent(waker: Option<Arc<dyn NetWaker>>, user_agent: String) -> Self {
-        let builder = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::limited(10))
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(60))
-            .tcp_nodelay(true)
-            .pool_max_idle_per_host(16)
-            .pool_idle_timeout(Duration::from_secs(90))
-            // Certificates are checked unless explicitly opted in via `=1` or `=true`.
-            .danger_accept_invalid_certs(accept_invalid_certs());
-        // The browser's one jar, which pages and their scripts share.
-        #[cfg(feature = "cookies")]
-        let builder = builder.cookie_provider(crate::cookies::jar());
-        let client = builder.build().unwrap();
-
-        #[cfg(feature = "cache")]
-        let client = reqwest_middleware::ClientBuilder::new(client)
-            .with(Cache(HttpCache {
-                mode: CacheMode::Default,
-                manager: CACacheManager::new(get_cache_path(), true),
-                options: HttpCacheOptions::default(),
-            }))
-            .build();
-
         let waker = waker.unwrap_or(Arc::new(NoOpNetWaker));
         Self {
-            client,
+            client: SHARED_CLIENT.clone(),
             waker,
-            user_agent,
+            user_agent_override: None,
             active: Arc::new(AtomicUsize::new(0)),
         }
     }
 
-    /// Returns the current User-Agent string.
+    /// Create a new network provider with a pinned custom User-Agent string
+    /// (still reusing the shared HTTP/2 connection pool).
+    pub fn with_user_agent(waker: Option<Arc<dyn NetWaker>>, user_agent: String) -> Self {
+        let waker = waker.unwrap_or(Arc::new(NoOpNetWaker));
+        Self {
+            client: SHARED_CLIENT.clone(),
+            waker,
+            user_agent_override: Some(user_agent),
+            active: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Returns the effective User-Agent string for requests made by this provider.
     #[inline]
-    pub fn user_agent(&self) -> &str {
-        &self.user_agent
+    pub fn user_agent(&self) -> String {
+        self.user_agent_override
+            .clone()
+            .unwrap_or_else(active_user_agent)
     }
     #[inline]
     pub fn shared(waker: Option<Arc<dyn NetWaker>>) -> Arc<dyn NetProvider> {
@@ -168,102 +216,77 @@ pub fn set_blob_resolver(resolver: BlobResolver) {
 // One-shot per-navigation speculative preload map (HTML preload scanner)
 // ---------------------------------------------------------------------------
 
-type PreloadSlot = Arc<(std::sync::Mutex<Option<Option<(String, Bytes)>>>, std::sync::Condvar)>;
+type PreloadResult = Option<Option<(String, Bytes)>>;
+type PreloadSlot = tokio::sync::watch::Receiver<PreloadResult>;
 const MAX_PRELOAD_SLOTS: usize = 32;
 
-static PRELOAD_MAP: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, PreloadSlot>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+static PRELOAD_MAP: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<(u64, String), PreloadSlot>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 /// RAII handle for an in-flight speculative preload; marks it failed on drop if not finished.
 pub struct PreloadHandle {
-    slot: PreloadSlot,
-    done: bool,
+    tx: Option<tokio::sync::watch::Sender<PreloadResult>>,
 }
 
 impl PreloadHandle {
     /// Complete this speculative preload with its final URL and response bytes.
     pub fn finish(mut self, final_url: String, bytes: Vec<u8>) {
-        self.done = true;
-        let (lock, cvar) = &*self.slot;
-        *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(Some((final_url, Bytes::from(bytes))));
-        cvar.notify_all();
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(Some((final_url, Bytes::from(bytes)))));
+        }
     }
 }
 
 impl Drop for PreloadHandle {
     fn drop(&mut self) {
-        if !self.done {
-            let (lock, cvar) = &*self.slot;
-            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.is_none() {
-                *guard = Some(None);
-                cvar.notify_all();
-            }
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(None));
         }
     }
 }
 
 /// Clear any unconsumed speculative preload entries from the previous navigation.
 pub fn begin_page_preload() {
-    let old = std::mem::take(&mut *PRELOAD_MAP.lock().unwrap_or_else(|e| e.into_inner()));
-    for (_, slot) in old {
-        let (lock, cvar) = &*slot;
-        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.is_none() {
-            *guard = Some(None);
-            cvar.notify_all();
-        }
-    }
+    PRELOAD_MAP
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
 }
 
-/// Register a speculative preload for `url`. Returns `None` if already registered or full.
+/// Register a speculative preload for `url` scoped to the active User-Agent bucket.
+/// Returns `None` if already registered or full.
 pub fn register_preload(url: &str) -> Option<PreloadHandle> {
+    let ua_tag = crate::cache::global().ua_tag();
+    let key = (ua_tag, url.to_string());
     let mut map = PRELOAD_MAP.lock().unwrap_or_else(|e| e.into_inner());
-    if map.len() >= MAX_PRELOAD_SLOTS || map.contains_key(url) {
+    if map.len() >= MAX_PRELOAD_SLOTS || map.contains_key(&key) {
         return None;
     }
-    let slot: PreloadSlot = Arc::new((std::sync::Mutex::new(None), std::sync::Condvar::new()));
-    map.insert(url.to_string(), Arc::clone(&slot));
-    Some(PreloadHandle { slot, done: false })
+    let (tx, rx) = tokio::sync::watch::channel(None);
+    map.insert(key, rx);
+    Some(PreloadHandle { tx: Some(tx) })
 }
 
 async fn take_preloaded(url: &str) -> Option<(String, Bytes)> {
-    let slot = PRELOAD_MAP
+    let ua_tag = crate::cache::global().ua_tag();
+    let mut rx = PRELOAD_MAP
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .remove(url)?;
+        .get(&(ua_tag, url.to_string()))
+        .cloned()?;
     // Fast path: already completed before the document requested it.
-    {
-        let (lock, _) = &*slot;
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ref ready) = *guard {
-            return ready.clone();
-        }
+    if let Some(ref ready) = *rx.borrow() {
+        return ready.clone();
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        tokio::task::spawn_blocking(move || {
-            let (lock, cvar) = &*slot;
-            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let deadline = std::time::Instant::now() + Duration::from_secs(15);
-            while guard.is_none() {
-                let rem = deadline.checked_duration_since(std::time::Instant::now())?;
-                let (next, res) = cvar.wait_timeout(guard, rem).unwrap_or_else(|e| e.into_inner());
-                guard = next;
-                if res.timed_out() {
-                    return None;
-                }
-            }
-            guard.as_ref().and_then(|opt| opt.clone())
-        })
-        .await
-        .ok()
-        .flatten()
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        None
-    }
+    let res = tokio::time::timeout(
+        Duration::from_secs(15),
+        rx.wait_for(|v| v.is_some()),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    res.as_ref().and_then(|opt| opt.clone())
 }
 
 impl Provider {
@@ -346,15 +369,19 @@ impl Provider {
                     )
                     .into());
                 }
-                let meta = std::fs::metadata(&path)?;
-                if meta.len() > MAX_RESOURCE_BYTES as u64 {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("file exceeds size limit: {}", request.url),
-                    )
-                    .into());
-                }
-                let file_content = std::fs::read(path)?;
+                let url_for_err = request.url.to_string();
+                let file_content = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
+                    let meta = std::fs::metadata(&path)?;
+                    if meta.len() > MAX_RESOURCE_BYTES as u64 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("file exceeds size limit: {url_for_err}"),
+                        ));
+                    }
+                    std::fs::read(&path)
+                })
+                .await
+                .map_err(|e| std::io::Error::other(e.to_string()))??;
                 (request.url.to_string(), Bytes::from(file_content))
             }
             _ => {
@@ -421,7 +448,8 @@ impl Provider {
                     .into());
                 }
                 let final_url = response.url().to_string();
-                let resp_headers = response.headers().clone();
+                let will_cache = is_get && !has_auth && final_url == url_str && !cache.is_disabled();
+                let resp_headers = will_cache.then(|| response.headers().clone());
                 let cap = response
                     .content_length()
                     .map(|len| (len as usize).min(8 * 1024 * 1024))
@@ -437,12 +465,13 @@ impl Provider {
                     }
                     buf.extend_from_slice(&chunk);
                 }
-                let bytes = Bytes::from(buf);
-                if is_get && !has_auth && final_url == url_str {
-                    cache.store("sub", &url_str, status, &resp_headers, bytes.to_vec());
+                let shared = Arc::new(buf);
+                if let Some(ref headers) = resp_headers {
+                    cache.store_arc("sub", &url_str, status, headers, Arc::clone(&shared));
                 } else if !is_get {
                     cache.invalidate_url(&url_str);
                 }
+                let bytes = Bytes::from_owner(SharedVec(shared));
                 (final_url, bytes)
             }
         })
@@ -458,7 +487,7 @@ impl Provider {
         let url = request.url.to_string();
 
         let client = self.client.clone();
-        let ua = self.user_agent.clone();
+        let ua = self.user_agent();
         spawn(async move {
             let result = Self::fetch_inner(client, request, ua).await;
 
@@ -480,7 +509,7 @@ impl Provider {
         let url = request.url.to_string();
 
         let client = self.client.clone();
-        let result = Self::fetch_inner(client, request, self.user_agent.clone()).await;
+        let result = Self::fetch_inner(client, request, self.user_agent()).await;
 
         #[cfg(feature = "tracing")]
         if let Err(e) = &result {
@@ -498,7 +527,7 @@ impl Provider {
 impl NetProvider for Provider {
     fn fetch(&self, doc_id: usize, mut request: Request, handler: Box<dyn NetHandler>) {
         let client = self.client.clone();
-        let ua = self.user_agent.clone();
+        let ua = self.user_agent();
 
         #[cfg(feature = "tracing")]
         tracing::info!(url = request.url.as_str(), "Fetching");

@@ -331,6 +331,15 @@ pub struct BaseDocument {
     pub(crate) has_canvas: bool,
     /// Whether there are sub-documents that are animating (triggers continuous re-render).
     pub(crate) subdoc_is_animating: bool,
+    /// `<canvas>` node IDs whose pixel buffer updated since the last paint
+    /// (enables desktop partial-damage canvas repaints without re-rasterizing chrome/DOM).
+    pub(crate) dirty_canvas_nodes: Vec<usize>,
+    /// Whether any live node in the latest style flush declared `container-type: size|inline-size`.
+    pub(crate) has_container_query_nodes: bool,
+    /// Whether the previous layout had any container-query nodes (so removing the last one still updates).
+    pub(crate) had_container_query_nodes: bool,
+    /// Node IDs currently holding non-empty `stacking_context` hoisted children.
+    pub(crate) hoisted_stacking_roots: Vec<usize>,
 
     // ----- Lookup maps -----
 
@@ -340,6 +349,8 @@ pub struct BaseDocument {
     pub(crate) nodes_to_stylesheet: BTreeMap<usize, DocumentStyleSheet>,
     /// Extracted SVG presentation CSS rules (`fill`, `stroke`, etc.) per stylesheet node.
     pub(crate) svg_css_by_node: BTreeMap<usize, String>,
+    /// Cached concatenation of `svg_css_by_node` (rebuilt only when stylesheets change).
+    pub(crate) cached_svg_css: String,
     /// User-agent stylesheets, keyed by the raw CSS string.
     pub(crate) ua_stylesheets: HashMap<String, DocumentStyleSheet>,
     /// Map from form control node IDs to their associated form node IDs.
@@ -377,6 +388,9 @@ pub struct BaseDocument {
     /// re-checked on-demand so unused subsets (e.g. Cyrillic/Greek/Vietnamese on
     /// Latin-only pages) are never downloaded unless matching characters appear.
     pub(crate) deferred_font_faces: Vec<crate::net::DeferredFontFace>,
+    /// Set when text nodes or stylesheets change so `check_deferred_fonts()` avoids
+    /// walking the entire DOM slab on unchanged hover/scroll/animation resolves.
+    pub(crate) text_content_dirty: bool,
 
     // ----- Service providers -----
 
@@ -432,29 +446,29 @@ impl BaseDocument {
 
         let id = ID_GENERATOR.fetch_add(1, Ordering::SeqCst);
 
-        let font_ctx = config
-            .font_ctx
-            .map(|mut font_ctx| {
-                font_ctx.source_cache.make_shared();
-                font_ctx
-            })
-            .unwrap_or_else(|| {
-                use parley::fontique::{Collection, CollectionOptions, SourceCache};
-                let mut font_ctx = FontContext {
-                    source_cache: SourceCache::new_shared(),
-                    collection: Collection::new(CollectionOptions {
-                        shared: false,
-                        system_fonts: true,
-                    }),
-                };
-                font_ctx
-                    .collection
-                    .register_fonts(Blob::new(Arc::new(crate::BULLET_FONT) as _), None);
-                // A document built without a caller-supplied font context still
-                // needs a guaranteed `serif`/`sans-serif`/`monospace`.
-                crate::register_embedded_fonts(&mut font_ctx.collection);
-                font_ctx
-            });
+        #[allow(unused_mut)]
+        let mut font_ctx = config.font_ctx.unwrap_or_else(|| {
+            use parley::fontique::{Collection, CollectionOptions, SourceCache};
+            let mut font_ctx = FontContext {
+                source_cache: SourceCache::new_shared(),
+                collection: Collection::new(CollectionOptions {
+                    shared: false,
+                    system_fonts: true,
+                }),
+            };
+            font_ctx
+                .collection
+                .register_fonts(Blob::new(Arc::new(crate::BULLET_FONT) as _), None);
+            // A document built without a caller-supplied font context still
+            // needs a guaranteed `serif`/`sans-serif`/`monospace`.
+            crate::register_embedded_fonts(&mut font_ctx.collection);
+            font_ctx
+        });
+        #[cfg(feature = "parallel-construct")]
+        {
+            font_ctx.source_cache.make_shared();
+            font_ctx.collection.make_shared();
+        }
         let font_ctx = Arc::new(Mutex::new(font_ctx));
 
         // Make sure we turn on stylo features *before* creating the Stylist
@@ -526,6 +540,7 @@ impl BaseDocument {
             ua_stylesheets: HashMap::new(),
             nodes_to_stylesheet: BTreeMap::new(),
             svg_css_by_node: BTreeMap::new(),
+            cached_svg_css: String::new(),
             font_ctx,
             #[cfg(feature = "parallel-construct")]
             thread_font_contexts: ThreadLocal::new(),
@@ -540,6 +555,10 @@ impl BaseDocument {
             mousedown_node_id: None,
             has_active_animations: false,
             subdoc_is_animating: false,
+            dirty_canvas_nodes: Vec::new(),
+            has_container_query_nodes: false,
+            had_container_query_nodes: false,
+            hoisted_stacking_roots: Vec::new(),
             has_canvas: false,
             sub_document_nodes: HashSet::new(),
             changed_nodes: HashSet::new(),
@@ -550,6 +569,7 @@ impl BaseDocument {
             requested_fonts: config.preloaded_fonts.clone(),
             registered_fonts: config.preloaded_fonts,
             deferred_font_faces: Vec::new(),
+            text_content_dirty: true,
             controls_to_form: HashMap::new(),
             net_provider,
             navigation_provider,
@@ -703,6 +723,14 @@ impl BaseDocument {
     pub fn label_bound_input_element(&self, label_node_id: usize) -> Option<&Node> {
         let label_element = self.nodes[label_node_id].element_data()?;
         if let Some(target_element_dom_id) = label_element.attr(local_name!("for")) {
+            if let Some(&id) = self.nodes_to_id.get(target_element_dom_id)
+                && let Some(node) = self.get_node(id)
+                && node
+                    .element_data()
+                    .is_some_and(|el| el.name.local == local_name!("input"))
+            {
+                return Some(node);
+            }
             TreeTraverser::new(self)
                 .filter_map(|id| {
                     let node = self.get_node(id)?;
@@ -869,6 +897,9 @@ impl BaseDocument {
 
     /// Create a new node in the slab and return its ID.
     pub fn create_node(&mut self, node_data: NodeData) -> usize {
+        if matches!(node_data, NodeData::Text(_)) {
+            self.text_content_dirty = true;
+        }
         let slab_ptr = self.nodes.as_mut() as *mut Slab<Node>;
         let guard = self.guard.clone();
 
@@ -913,7 +944,13 @@ impl BaseDocument {
             self.sub_document_nodes.remove(&node_id);
             self.changed_nodes.remove(&node_id);
             self.controls_to_form.remove(&node_id);
-            self.controls_to_form.retain(|_, form_id| *form_id != node_id);
+            if !self.controls_to_form.is_empty()
+                && node
+                    .element_data()
+                    .is_some_and(|el| el.name.local == local_name!("form"))
+            {
+                self.controls_to_form.retain(|_, form_id| *form_id != node_id);
+            }
             if self.text_selection.anchor.node_or_parent == Some(node_id)
                 || self.text_selection.focus.node_or_parent == Some(node_id)
             {
@@ -930,7 +967,9 @@ impl BaseDocument {
                 self.stylist
                     .force_stylesheet_origins_dirty(Origin::Author.into());
             }
-            self.svg_css_by_node.remove(&node_id);
+            if self.svg_css_by_node.contains_key(&node_id) {
+                self.set_svg_css_for_node(node_id, String::new());
+            }
             if !self.animations.sets.read().is_empty() {
                 self.animations.sets.write().retain(|k, _| k.node.id() != node_id);
             }
@@ -1110,6 +1149,8 @@ impl BaseDocument {
     pub fn process_style_element(&mut self, target_id: usize) {
         let css = self.nodes[target_id].text_content();
         let css = html_escape::decode_html_entities(&css);
+        let svg_css = crate::util::extract_svg_css_rules(&css);
+        self.set_svg_css_for_node(target_id, svg_css);
         let sheet = self.make_stylesheet(&css, Origin::Author);
         self.add_stylesheet_for_node(sheet, target_id);
     }
@@ -1167,6 +1208,10 @@ impl BaseDocument {
             self.svg_css_by_node.insert(node_id, svg_css.clone()).as_deref() != Some(svg_css.as_str())
         };
         if changed {
+            self.cached_svg_css.clear();
+            for css in self.svg_css_by_node.values() {
+                self.cached_svg_css.push_str(css);
+            }
             // Re-construct existing inline `<svg>` nodes so they pick up the updated CSS rules.
             let svg_ids: Vec<usize> = self
                 .nodes
@@ -1184,15 +1229,9 @@ impl BaseDocument {
     }
 
     #[cfg(feature = "svg")]
-    pub(crate) fn combined_svg_css(&self) -> String {
-        if self.svg_css_by_node.is_empty() {
-            return String::new();
-        }
-        let mut combined = String::new();
-        for css in self.svg_css_by_node.values() {
-            combined.push_str(css);
-        }
-        combined
+    #[inline]
+    pub(crate) fn combined_svg_css(&self) -> &str {
+        &self.cached_svg_css
     }
 
     /// Register a stylesheet and associate it with a node, maintaining document order.
@@ -1205,8 +1244,8 @@ impl BaseDocument {
 
         // Fetch @font-face fonts whose unicode-range intersects the document's text
         // (deduplicated per (url, family); unmatched subsets are deferred on-demand).
-        let codepoints = crate::net::DocCodepoints::from_nodes(&self.nodes);
-        crate::net::fetch_font_face(
+        // Only scan DOM codepoints if this stylesheet actually contains `@font-face` rules.
+        if crate::net::fetch_font_face_for_nodes(
             self.tx.clone(),
             self.id,
             Some(node_id),
@@ -1215,9 +1254,11 @@ impl BaseDocument {
             &self.shell_provider,
             &self.guard.read(),
             Some(&mut self.requested_fonts),
-            Some(&codepoints),
+            &self.nodes,
             Some(&mut self.deferred_font_faces),
-        );
+        ) {
+            self.text_content_dirty = false;
+        }
 
         // Store data on element (guard in case the node was removed or reused for a non-element)
         let Some(element) = self.nodes.get_mut(node_id).and_then(|n| n.element_data_mut()) else {
@@ -1249,6 +1290,18 @@ impl BaseDocument {
         self.registered_fonts.clone()
     }
 
+    /// Record a `<canvas>` node whose pixels changed since the last paint.
+    pub fn mark_canvas_dirty(&mut self, node_id: usize) {
+        if !self.dirty_canvas_nodes.contains(&node_id) {
+            self.dirty_canvas_nodes.push(node_id);
+        }
+    }
+
+    /// Drain `<canvas>` node IDs dirtied since the last paint.
+    pub fn take_dirty_canvas_nodes(&mut self) -> Vec<usize> {
+        std::mem::take(&mut self.dirty_canvas_nodes)
+    }
+
     /// Clone the document's config for navigation (reuses fonts, net provider, etc.).
     pub fn clone_config_for_navigation(&self, new_url: String) -> DocumentConfig {
         let font_ctx = self.font_ctx.lock().unwrap().clone();
@@ -1272,9 +1325,10 @@ impl BaseDocument {
     /// Check deferred `@font-face` rules against current document text and fetch
     /// any subset whose `unicode-range` now intersects characters in the DOM.
     pub(crate) fn check_deferred_fonts(&mut self) {
-        if self.deferred_font_faces.is_empty() {
+        if self.deferred_font_faces.is_empty() || !self.text_content_dirty {
             return;
         }
+        self.text_content_dirty = false;
         let codepoints = crate::net::DocCodepoints::from_nodes(&self.nodes);
         let deferred = std::mem::take(&mut self.deferred_font_faces);
         let mut remaining = Vec::new();
@@ -1298,8 +1352,9 @@ impl BaseDocument {
         self.deferred_font_faces = remaining;
     }
 
-    /// Register a batch of newly loaded web fonts into `font_ctx` in a single lock,
-    /// single Rayon broadcast, and single inline-context invalidation.
+    /// Register a batch of newly loaded web fonts into the shared `font_ctx` once
+    /// (every Rayon worker thread shares the underlying `fontique::Collection` and
+    /// syncs automatically on next query) and invalidate inline contexts once.
     fn register_font_batch(&mut self, fonts: Vec<(Blob<u8>, Option<String>)>) {
         if fonts.is_empty() {
             return;
@@ -1313,25 +1368,6 @@ impl BaseDocument {
             global_font_ctx
                 .collection
                 .register_fonts(font.clone(), Some(info));
-        }
-
-        #[cfg(feature = "parallel-construct")]
-        {
-            rayon::broadcast(|_ctx| {
-                let mut font_ctx = self
-                    .thread_font_contexts
-                    .get_or(|| RefCell::new(Box::new(global_font_ctx.clone())))
-                    .borrow_mut();
-                for (font, family) in &fonts {
-                    let info = parley::fontique::FontInfoOverride {
-                        family_name: family.as_deref(),
-                        ..Default::default()
-                    };
-                    font_ctx
-                        .collection
-                        .register_fonts(font.clone(), Some(info));
-                }
-            });
         }
         drop(global_font_ctx);
 
@@ -1485,8 +1521,7 @@ impl BaseDocument {
                 self.add_stylesheet_for_node(css, node_id);
             }
             Resource::StylesheetUpdated(sheet) => {
-                let codepoints = crate::net::DocCodepoints::from_nodes(&self.nodes);
-                crate::net::fetch_font_face(
+                if crate::net::fetch_font_face_for_nodes(
                     self.tx.clone(),
                     self.id,
                     res.node_id,
@@ -1495,14 +1530,21 @@ impl BaseDocument {
                     &self.shell_provider,
                     &self.guard.read(),
                     Some(&mut self.requested_fonts),
-                    Some(&codepoints),
+                    &self.nodes,
                     Some(&mut self.deferred_font_faces),
-                );
+                ) {
+                    self.text_content_dirty = false;
+                }
                 self.stylist
                     .force_stylesheet_origins_dirty(Origin::Author.into());
             }
-            Resource::Image(_kind, width, height, image_data) => {
-                let image = ImageData::Raster(RasterImageData::new(width, height, image_data));
+            Resource::Image(_kind, width, height, image_data, is_opaque) => {
+                let image = ImageData::Raster(RasterImageData::new_with_opaque(
+                    width,
+                    height,
+                    image_data,
+                    is_opaque,
+                ));
 
                 let Some(url) = res.resolved_url.as_ref() else {
                     return;
@@ -1921,9 +1963,10 @@ impl BaseDocument {
         if !increment.is_finite() {
             return;
         }
-        let next = (*self.viewport.zoom_mut() + increment).clamp(0.1, 10.0);
-        *self.viewport.zoom_mut() = next;
-        self.set_viewport(self.viewport.clone());
+        let mut vp = self.viewport.clone();
+        let next = (*vp.zoom_mut() + increment).clamp(0.1, 10.0);
+        *vp.zoom_mut() = next;
+        self.set_viewport(vp);
     }
 
     /// Set the zoom level to an absolute value.
@@ -1931,8 +1974,9 @@ impl BaseDocument {
         if !zoom.is_finite() {
             return;
         }
-        *self.viewport.zoom_mut() = zoom.clamp(0.1, 10.0);
-        self.set_viewport(self.viewport.clone());
+        let mut vp = self.viewport.clone();
+        *vp.zoom_mut() = zoom.clamp(0.1, 10.0);
+        self.set_viewport(vp);
     }
 
     /// Get a clone of the current viewport.
@@ -2196,7 +2240,7 @@ impl BaseDocument {
                     client_height: layout.size.height as i32,
                 }),
             ));
-            self.shell_provider.request_redraw();
+            self.shell_provider.request_paint();
         }
     }
 
@@ -2294,6 +2338,7 @@ impl BaseDocument {
         }
 
         let has_changed = node.scroll_offset != initial;
+        let parent = node.parent;
 
         if has_changed {
             let layout = node.final_layout;
@@ -2307,10 +2352,13 @@ impl BaseDocument {
             };
 
             dispatch_event(DomEvent::new(node_id, DomEventData::Scroll(event)));
+            if !is_root_scroller && !self.hoisted_stacking_roots.is_empty() {
+                self.place_hoisted_boxes();
+            }
         }
 
         if bubble_x != 0.0 || bubble_y != 0.0 {
-            if let Some(parent) = node.parent {
+            if let Some(parent) = parent {
                 return self.scroll_node_by_has_changed(parent, bubble_x, bubble_y, dispatch_event)
                     | has_changed;
             } else {
@@ -2578,7 +2626,7 @@ impl BaseDocument {
 
         if let Some((node, offset)) = self.find_text_position(x, y) {
             self.update_selection_focus(node, offset);
-            self.shell_provider.request_redraw();
+            self.shell_provider.request_paint();
             true
         } else {
             false
@@ -2797,7 +2845,7 @@ mod redirect_image_tests {
             node_id: None,
             requested_url: Some("https://lance.name/lance.webp".into()),
             resolved_url: Some("https://www.lance.name/lance.webp".into()),
-            result: Ok(Resource::Image(ImageType::Image, 2, 2, rgba)),
+            result: Ok(Resource::Image(ImageType::Image, 2, 2, rgba, true)),
         });
 
         assert!(!doc.pending_images.contains_key("https://lance.name/lance.webp"));

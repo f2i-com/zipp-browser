@@ -7,7 +7,7 @@
 use crate::event::{ShellEvent, ShellProxy};
 
 use anyrender::WindowRenderer;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::Receiver;
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
@@ -41,6 +41,8 @@ pub struct ZippApp<Rend: WindowRenderer> {
     needs_tasks: bool,
     /// Earliest scheduled task deadline returned by `doc.run_tasks()`.
     next_task_due: Option<std::time::Instant>,
+    /// Deduplicates queued `ShellEvent::Poll` wakeups per window within a batch.
+    poll_pending: HashSet<WindowId>,
 }
 
 impl<Rend: WindowRenderer + CachedFramePresenter> ZippApp<Rend> 
@@ -56,6 +58,7 @@ where
             document_builder: None,
             needs_tasks: true,
             next_task_due: None,
+            poll_pending: HashSet::new(),
         }
     }
 
@@ -80,6 +83,7 @@ where
     ) {
         match event {
             ShellEvent::Poll { window_id } => {
+                self.poll_pending.remove(&window_id);
                 if let Some(window) = self.windows.get_mut(&window_id) {
                     window.poll();
                 };
@@ -249,6 +253,7 @@ where
                 | WindowEvent::PointerMoved { .. }
                 | WindowEvent::PointerEntered { .. }
                 | WindowEvent::PointerLeft { .. }
+                | WindowEvent::MouseWheel { .. }
                 | WindowEvent::ActivationTokenDone { .. }
                 | WindowEvent::Destroyed
         );
@@ -261,7 +266,7 @@ where
         if !is_passive {
             self.needs_tasks = true;
         }
-        if !skip_poll {
+        if !skip_poll && self.poll_pending.insert(window_id) {
             self.proxy.send_event(ShellEvent::Poll { window_id });
         }
     }
@@ -289,6 +294,13 @@ where
         let now = std::time::Instant::now();
         let mut next: Option<std::time::Instant> = None;
 
+        // Flush any coalesced pointer moves / wheel scrolls before running tasks or painting.
+        for view in self.windows.values_mut() {
+            if view.flush_pending_input() {
+                self.needs_tasks = true;
+            }
+        }
+
         let run_tasks_now = self.needs_tasks || self.next_task_due.is_some_and(|due| now >= due);
         if run_tasks_now {
             self.needs_tasks = false;
@@ -313,7 +325,7 @@ where
                         view.next_frame_needs_resolve = false;
                         view.request_redraw();
                     } else {
-                        view.request_paint_only();
+                        view.request_animation_tick();
                     }
                 } else {
                     next = Some(next.map_or(anim_due, |n| n.min(anim_due)));

@@ -189,6 +189,13 @@ pub(crate) fn handle_pointermove<F: FnMut(DomEvent)>(
         return has_changed;
     }
 
+    // No mouse buttons held: EventDriver::handle_pointer_move already performed
+    // hit-testing and updated hover state, and none of the selection/input drag
+    // branches below run without a pressed button. Skip duplicate full-tree hit().
+    if buttons == MouseEventButtons::None {
+        return changed;
+    }
+
     let Some(hit) = doc.hit(x, y) else {
         return changed;
     };
@@ -336,7 +343,7 @@ pub(crate) fn handle_pointerdown(
             // Handle text selection for non-input elements
             if let Some((inline_root_id, byte_offset)) = doc.find_text_position(x, y) {
                 doc.set_text_selection(inline_root_id, byte_offset, inline_root_id, byte_offset);
-                doc.shell_provider.request_redraw();
+                doc.shell_provider.request_paint();
             } else {
                 doc.clear_text_selection();
             }
@@ -429,7 +436,7 @@ pub(crate) fn handle_pointerup<F: FnMut(DomEvent)>(
     if let DragMode::Panning(state) = &drag_mode {
         if let Some(fling) = state.generate_fling(time_ms) {
             doc.scroll_animation = ScrollAnimationState::Fling(fling);
-            doc.shell_provider.request_redraw();
+            doc.shell_provider.request_paint();
         }
     }
 
@@ -667,6 +674,7 @@ fn handle_click_inner(
                         .and_then(|&label| doc.nodes[label].children.first().copied());
                     if let Some(text) = label_text.and_then(|id| doc.nodes[id].text_data_mut()) {
                         text.content = text_content;
+                        doc.text_content_dirty = true;
                     }
                     // The page hears what was chosen: an input event carrying
                     // the files as JSON `[[path, relativePath], ...]`, which
@@ -807,7 +815,7 @@ pub(crate) fn handle_wheel<F: FnMut(DomEvent)>(
         &mut dispatch_event,
     );
     if has_changed {
-        doc.shell_provider.request_redraw();
+        doc.shell_provider.request_paint();
     }
 }
 

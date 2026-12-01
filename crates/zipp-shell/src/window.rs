@@ -13,7 +13,7 @@ use crate::convert_events::{
 use crate::event::{ShellProxy, create_waker};
 use anyrender::WindowRenderer;
 use zipp_dom::Document;
-use zipp_renderer::paint_scene;
+use zipp_renderer::{CanvasDamage, compute_canvas_damage, paint_scene, paint_scene_from_nodes};
 use zipp_renderer::tinyskia::CachedFramePresenter;
 use zipp_dom::traits_src::events::{
     PointerEvent, PointerId, WheelDelta, WheelEvent, MouseEventButton,
@@ -99,6 +99,12 @@ pub struct View<Rend: WindowRenderer> {
     /// Whether the scheduled `next_animation_frame` requires a full Stylo/Taffy
     /// resolve (e.g. active CSS animations) rather than a paint-only frame.
     pub next_frame_needs_resolve: bool,
+    /// Last painted viewport scroll offset (for verifying canvas-only partial repaints).
+    last_viewport_scroll: (f64, f64),
+    /// Latest coalesced pointer move waiting to be flushed (collapses high-Hz mouse bursts).
+    pending_pointer_move: Option<PointerEvent>,
+    /// Coalesced wheel scroll delta waiting to be flushed before paint/interaction.
+    pending_wheel: Option<WheelEvent>,
 
     #[cfg(feature = "accessibility")]
     /// Accessibility adapter for `accesskit`.
@@ -204,6 +210,9 @@ where
             needs_paint,
             next_animation_frame: None,
             next_frame_needs_resolve: false,
+            last_viewport_scroll: (f64::NAN, f64::NAN),
+            pending_pointer_move: None,
+            pending_wheel: None,
             pointer_pos: Default::default(),
             is_visible: winit_window.is_visible().unwrap_or(true),
             #[cfg(feature = "accessibility")]
@@ -366,11 +375,45 @@ where
         }
     }
 
+    /// Wake the window for a paced animation tick WITHOUT setting `needs_paint`,
+    /// so pure `<canvas>` frames qualify for desktop partial-damage repaints and
+    /// no-op ticks hit zero-copy `present_cached()`.
+    #[inline]
+    pub fn request_animation_tick(&self) {
+        if self.renderer.is_active() {
+            self.window.request_redraw();
+            #[cfg(target_os = "ios")]
+            self.ios_request_redraw.set(true);
+        }
+    }
+
+    /// Flush any coalesced high-frequency pointer moves or wheel deltas into the document.
+    /// Returns `true` if any queued input was delivered.
+    pub fn flush_pending_input(&mut self) -> bool {
+        let mut flushed = false;
+        if let Some(ev) = self.pending_pointer_move.take() {
+            self.doc.handle_ui_event(UiEvent::PointerMove(ev));
+            flushed = true;
+        }
+        if let Some(ev) = self.pending_wheel.take() {
+            self.doc.handle_ui_event(UiEvent::Wheel(ev));
+            self.request_paint_only();
+            flushed = true;
+        }
+        flushed
+    }
+
     pub fn redraw(&mut self) {
+        self.flush_pending_input();
         #[cfg(target_os = "ios")]
         self.ios_request_redraw.set(false);
         let animation_time = self.current_animation_time();
         let is_visible = self.is_visible;
+
+        // Capture any external paint requests (wheel scroll, `<video>` frames, resize)
+        // BEFORE `animation_frame()` runs so we can tell a pure `<canvas>` animation tick
+        // apart from scroll/video repaints.
+        let external_paint_req = self.needs_paint.swap(false, Ordering::AcqRel);
 
         // A page drawing frame by frame (a WebGL canvas) gets its next frame
         // when one is due, about every 16ms, whatever else asked for this
@@ -378,16 +421,15 @@ where
         // asks for a full redraw itself.
         const FRAME: std::time::Duration = std::time::Duration::from_millis(16);
         let now = Instant::now();
-        let mut ran_anim_frame = false;
         let animating = match self.next_animation_frame {
             Some(due) if now < due => true,
             _ => {
                 let wants_more = self.doc.animation_frame();
-                ran_anim_frame = wants_more;
                 self.next_animation_frame = wants_more.then(|| now + FRAME);
                 wants_more
             }
         };
+        let anim_paint_req = self.needs_paint.swap(false, Ordering::AcqRel);
 
         let mut inner = self.doc.inner_mut();
         // Restyle and lay out only when something asked for it, or when CSS
@@ -400,25 +442,78 @@ where
         } else {
             stepped_scroll = inner.step_scroll_animation();
         }
-        let need_paint = self.needs_paint.swap(false, Ordering::AcqRel)
+        let dirty_canvases = inner.take_dirty_canvas_nodes();
+        let need_paint = external_paint_req
+            || anim_paint_req
             || need_resolve
-            || ran_anim_frame
-            || stepped_scroll;
+            || stepped_scroll
+            || !dirty_canvases.is_empty();
 
         let (width, height) = inner.viewport().window_size;
         let scale = inner.viewport().scale_f64();
+        let scroll = inner.viewport_scroll();
+        let scroll_pair = (scroll.x, scroll.y);
         let needs_style_anim = inner.needs_style_resolve();
         let is_animating = inner.is_animating();
         let is_blocked = inner.has_pending_critical_resources();
         let insets = self.safe_area_insets.to_logical(scale);
 
         if !is_blocked && is_visible {
+            let pure_canvas_update = !external_paint_req
+                && !anim_paint_req
+                && !need_resolve
+                && !stepped_scroll
+                && !dirty_canvases.is_empty()
+                && scroll_pair == self.last_viewport_scroll;
             if !need_paint && self.renderer.present_cached() {
                 // Fast cached framebuffer blit for OS expose / window-move repaints.
+            } else if pure_canvas_update {
+                let presented = match compute_canvas_damage(
+                    &inner,
+                    &dirty_canvases,
+                    scale,
+                    width,
+                    height,
+                    insets.left,
+                    insets.top,
+                ) {
+                    CanvasDamage::Offscreen => self.renderer.present_cached(),
+                    CanvasDamage::OpaqueRect(x0, y0, x1, y1) => self.renderer.render_damage(
+                        (x0, y0, x1, y1),
+                        true,
+                        |scene| {
+                            paint_scene_from_nodes(
+                                scene,
+                                &inner,
+                                scale,
+                                width,
+                                height,
+                                insets.left,
+                                insets.top,
+                                &dirty_canvases,
+                            )
+                        },
+                    ),
+                    CanvasDamage::Rect(x0, y0, x1, y1) => self.renderer.render_damage(
+                        (x0, y0, x1, y1),
+                        false,
+                        |scene| {
+                            paint_scene(scene, &inner, scale, width, height, insets.left, insets.top)
+                        },
+                    ),
+                    CanvasDamage::Full => false,
+                };
+                if !presented {
+                    self.renderer.render(|scene| {
+                        paint_scene(scene, &inner, scale, width, height, insets.left, insets.top)
+                    });
+                }
+                self.last_viewport_scroll = scroll_pair;
             } else {
                 self.renderer.render(|scene| {
                     paint_scene(scene, &inner, scale, width, height, insets.left, insets.top)
                 });
+                self.last_viewport_scroll = scroll_pair;
             }
         }
 
@@ -646,12 +741,18 @@ where
                             match key_code {
                                 KeyCode::Equal => {
                                     self.doc.inner_mut().viewport_mut().zoom_by(0.1);
-                                },
+                                    self.request_redraw();
+                                    return;
+                                }
                                 KeyCode::Minus => {
                                     self.doc.inner_mut().viewport_mut().zoom_by(-0.1);
-                                },
+                                    self.request_redraw();
+                                    return;
+                                }
                                 KeyCode::Digit0 => {
                                     self.doc.inner_mut().viewport_mut().set_zoom(1.0);
+                                    self.request_redraw();
+                                    return;
                                 }
                                 _ => {}
                             };
@@ -679,6 +780,9 @@ where
 
                 }
 
+                // Flush pending pointer/wheel input so keyboard events see current state.
+                self.flush_pending_input();
+
                 // Unmodified keypresses
                 let key_event_data = winit_key_event_to_dom(&event, self.keyboard_modifiers.state());
                 let event = if event.state.is_pressed() {
@@ -693,7 +797,7 @@ where
             WindowEvent::PointerLeft { /*device_id*/.. } => {}
             WindowEvent::PointerMoved { position, source, primary, .. } => {
                 self.pointer_pos = position;
-                let event = UiEvent::PointerMove(PointerEvent {
+                let event = PointerEvent {
                     id: pointer_source_to_dom(&source),
                     is_primary: primary,
                     coords: self.pointer_coords(position),
@@ -701,10 +805,13 @@ where
                     buttons: self.buttons,
                     mods: winit_modifiers_to_kbt_modifiers(self.keyboard_modifiers.state()),
                     details: pointer_source_to_dom_details(&source)
-                });
-                self.doc.handle_ui_event(event);
+                };
+                // Coalesce rapid OS pointer packets (125-1000Hz) and flush once per
+                // event-loop turn (`about_to_wait`) or before clicks/keys/redraws.
+                self.pending_pointer_move = Some(event);
             }
             WindowEvent::PointerButton { button, state, primary, position, .. } => {
+                self.flush_pending_input();
                 // The mouse's own back/forward buttons.
                 if crate::browser_keys() && state == ElementState::Pressed {
                     let command = match &button {
@@ -801,17 +908,52 @@ where
                     winit::event::MouseScrollDelta::PixelDelta(pos) => WheelDelta::Pixels(pos.x, pos.y),
                 };
 
-                let event = WheelEvent {
-                    delta: wheel_delta,
-                    coords: self.pointer_coords(self.pointer_pos),
-                    buttons: self.buttons,
-                    mods: winit_modifiers_to_kbt_modifiers(self.keyboard_modifiers.state()),
+                let coords = self.pointer_coords(self.pointer_pos);
+                let mods = winit_modifiers_to_kbt_modifiers(self.keyboard_modifiers.state());
+                let buttons = self.buttons;
+                // Coalesce consecutive scroll events of the same delta unit/modifiers
+                // before flushing so rapid trackpad/wheel bursts repaint once per frame.
+                let merged = match (&mut self.pending_wheel, &wheel_delta) {
+                    (
+                        Some(prev),
+                        &WheelDelta::Lines(dx, dy),
+                    ) if prev.mods == mods && prev.buttons == buttons => {
+                        if let WheelDelta::Lines(px, py) = &mut prev.delta {
+                            *px += dx;
+                            *py += dy;
+                            prev.coords = coords;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    (
+                        Some(prev),
+                        &WheelDelta::Pixels(dx, dy),
+                    ) if prev.mods == mods && prev.buttons == buttons => {
+                        if let WheelDelta::Pixels(px, py) = &mut prev.delta {
+                            *px += dx;
+                            *py += dy;
+                            prev.coords = coords;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
                 };
-
-                self.doc.handle_ui_event(UiEvent::Wheel(event));
-                // Scrolling only shifts scroll offsets without changing CSS/layout
-                // (any JS wheel listener that mutates DOM calls request_redraw itself).
-                self.request_paint_only();
+                if !merged {
+                    if let Some(prev) = self.pending_wheel.take() {
+                        self.doc.handle_ui_event(UiEvent::Wheel(prev));
+                        self.request_paint_only();
+                    }
+                    self.pending_wheel = Some(WheelEvent {
+                        delta: wheel_delta,
+                        coords,
+                        buttons,
+                        mods,
+                    });
+                }
             }
             WindowEvent::Focused(_) => {}
             WindowEvent::TouchpadPressure { .. } => {}

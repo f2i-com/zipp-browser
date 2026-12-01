@@ -25,7 +25,7 @@ use style::{
 use tracing::warn;
 
 impl ElementCx<'_> {
-    pub(super) fn draw_background(&self, scene: &mut impl PaintScene) {
+    pub(super) fn draw_background(&self, scene: &mut (impl PaintScene + crate::tinyskia::BlurLayer)) {
         use GenericImage::*;
         use StyloBackgroundClip::*;
 
@@ -158,7 +158,7 @@ impl ElementCx<'_> {
     }
 
     #[cfg(feature = "svg")]
-    fn draw_svg_bg_image(&self, scene: &mut impl PaintScene, idx: usize) {
+    fn draw_svg_bg_image(&self, scene: &mut (impl PaintScene + crate::tinyskia::BlurLayer), idx: usize) {
         let bg_image = self.element.background_images.get(idx);
 
         let Some(Some(bg_image)) = bg_image.as_ref() else {
@@ -192,13 +192,14 @@ impl ElementCx<'_> {
             frame_h - bg_size.height as f32,
         );
 
-        let transform = kurbo::Affine::translate((
-            (self.pos.x + bg_pos.x) * self.scale,
-            (self.pos.y + bg_pos.y) * self.scale,
-        ))
-        .pre_scale_non_uniform(x_ratio, y_ratio);
+        let transform = self.transform
+            * kurbo::Affine::translate((
+                self.frame.padding_box.x0 + bg_pos.x * self.scale,
+                self.frame.padding_box.y0 + bg_pos.y * self.scale,
+            ))
+            * kurbo::Affine::scale_non_uniform(x_ratio, y_ratio);
 
-        anyrender_svg::render_svg_tree(scene, svg, transform);
+        scene.draw_cached_svg(svg, transform);
     }
 
     fn draw_raster_bg_image(&self, scene: &mut impl PaintScene, idx: usize) {

@@ -83,7 +83,7 @@ pub(crate) fn handle_keypress<F: FnMut(DomEvent)>(
             if let Some(delta) = delta {
                 // `scroll_viewport_by` takes a wheel delta: positive moves up.
                 if doc.scroll_viewport_by_has_changed(0.0, -delta) {
-                    doc.shell_provider.request_redraw();
+                    doc.shell_provider.request_paint();
                 }
                 return;
             }
@@ -126,6 +126,7 @@ pub(crate) fn handle_keypress<F: FnMut(DomEvent)>(
                 match generated_event {
                     GeneratedEvent::Input => {
                         let value = input_data.editor.raw_text().to_string();
+                        doc.text_content_dirty = true;
                         dispatch_event(DomEvent::new(
                             node_id,
                             DomEventData::Input(InputEvent { value }),
@@ -133,7 +134,7 @@ pub(crate) fn handle_keypress<F: FnMut(DomEvent)>(
                         doc.shell_provider.request_redraw();
                     }
                     GeneratedEvent::Select => {
-                        doc.shell_provider.request_redraw();
+                        doc.shell_provider.request_paint();
                     }
                     GeneratedEvent::Submit => {
                         // TODO: Generate submit event that can be handled by script

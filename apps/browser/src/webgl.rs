@@ -215,7 +215,7 @@ struct Context {
     samplers: HashMap<u32, glow::Sampler>,
     queries: HashMap<u32, glow::Query>,
     feedbacks: HashMap<u32, glow::TransformFeedback>,
-    uniforms: HashMap<(u32, String), Option<glow::UniformLocation>>,
+    uniforms: HashMap<u32, HashMap<String, Option<glow::UniformLocation>>>,
     flip_y: bool,
     premultiply: bool,
     /// State the page set that resizing and reading back the canvas have to
@@ -226,6 +226,7 @@ struct Context {
 struct PageState {
     draw_fb: Option<glow::Framebuffer>,
     read_fb: Option<glow::Framebuffer>,
+    canvas_read_buffer: u32,
     renderbuffer: Option<glow::Renderbuffer>,
     pack_buffer: Option<glow::Buffer>,
     unpack_buffer: Option<glow::Buffer>,
@@ -245,6 +246,7 @@ impl PageState {
         PageState {
             draw_fb: Some(canvas),
             read_fb: Some(canvas),
+            canvas_read_buffer: glow::COLOR_ATTACHMENT0,
             renderbuffer: None,
             pack_buffer: None,
             unpack_buffer: None,
@@ -577,22 +579,31 @@ impl Context {
     }
 
     /// Page bytes for a `width`x`height` upload, flipped if UNPACK_FLIP_Y
-    /// is set (padded out to whole rows first).
-    fn unpack_bytes(&self, data: &[u8], width: i32, height: i32, format: u32, ty: u32) -> Result<Vec<u8>, String> {
-        let mut data = data.to_vec();
-        if self.flip_y && height > 1 {
-            let stride = self.row_stride(width, format, ty, false);
-            let rows = height as usize;
-            let total = stride
-                .checked_mul(rows)
-                .filter(|&n| n <= MAX_READ_BYTES)
-                .ok_or_else(|| "InvalidOperationError: texture unpack size exceeds limit".to_string())?;
-            if data.len() < total {
-                data.resize(total, 0);
-            }
-            flip_rows(&mut data, stride, rows);
+    /// is set (padded out to whole rows first). Borrows zero-copy when no flip is needed.
+    fn unpack_bytes<'a>(
+        &self,
+        data: &'a [u8],
+        width: i32,
+        height: i32,
+        format: u32,
+        ty: u32,
+    ) -> Result<std::borrow::Cow<'a, [u8]>, String> {
+        if !self.flip_y || height <= 1 {
+            return Ok(std::borrow::Cow::Borrowed(data));
         }
-        Ok(data)
+        let stride = self.row_stride(width, format, ty, false);
+        let rows = height as usize;
+        let total = stride
+            .checked_mul(rows)
+            .filter(|&n| n <= MAX_READ_BYTES)
+            .ok_or_else(|| "InvalidOperationError: texture unpack size exceeds limit".to_string())?;
+        let mut out = Vec::with_capacity(data.len().max(total));
+        out.extend_from_slice(data);
+        if out.len() < total {
+            out.resize(total, 0);
+        }
+        flip_rows(&mut out, stride, rows);
+        Ok(std::borrow::Cow::Owned(out))
     }
 
     unsafe fn resize(&mut self, width: i32, height: i32) {
@@ -697,14 +708,25 @@ impl Context {
 
     /// Blit the multisampled canvas into `resolve`, leaving the page's draw
     /// binding and scissor as they were.
+    ///
+    /// Note: OpenGL 3.3–4.6 (§18.3.1) and OpenGL ES 3.0 (§4.3.2) forbid
+    /// flipping coordinates during a multisampled `glBlitFramebuffer` resolve
+    /// (`GL_INVALID_OPERATION` on Mesa/Intel/AMD/GLES), so we always resolve
+    /// upright here and flip rows on the CPU after readback.
     unsafe fn resolve_canvas(&self, resolve: glow::Framebuffer) {
         let gl = &self.gl;
         unsafe {
             gl.disable(glow::SCISSOR_TEST);
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.fbo));
+            if self.state.canvas_read_buffer != glow::COLOR_ATTACHMENT0 {
+                gl.read_buffer(glow::COLOR_ATTACHMENT0);
+            }
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(resolve));
             let (w, h) = (self.width, self.height);
             gl.blit_framebuffer(0, 0, w, h, 0, 0, w, h, glow::COLOR_BUFFER_BIT, glow::NEAREST);
+            if self.state.canvas_read_buffer != glow::COLOR_ATTACHMENT0 {
+                gl.read_buffer(self.state.canvas_read_buffer);
+            }
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, self.state.draw_fb);
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, self.state.read_fb);
             if self.state.scissor_test {
@@ -714,13 +736,12 @@ impl Context {
     }
 
     fn uniform_location(&mut self, program: u32, name: &str) -> Option<glow::UniformLocation> {
-        let key = (program, name.to_string());
-        if let Some(found) = self.uniforms.get(&key) {
+        if let Some(found) = self.uniforms.get(&program).and_then(|m| m.get(name)) {
             return *found;
         }
         let p = *self.programs.get(&program)?;
         let found = unsafe { self.gl.get_uniform_location(p, name) };
-        self.uniforms.insert(key, found);
+        self.uniforms.entry(program).or_default().insert(name.to_string(), found);
         found
     }
 
@@ -875,17 +896,23 @@ impl Context {
                     out = Json::String(log).to_string();
                 }
                 "createProgram" => { let p = self.gl.create_program()?; self.programs.insert(u(1), p); }
-                "deleteProgram" => { if let Some(p) = self.programs.remove(&u(1)) { self.gl.delete_program(p); } }
+                "deleteProgram" => {
+                    let program = u(1);
+                    self.uniforms.remove(&program);
+                    if let Some(p) = self.programs.remove(&program) {
+                        self.gl.delete_program(p);
+                    }
+                }
                 "attachShader" | "detachShader" => {
                     if let (Some(&p), Some(&s)) = (self.programs.get(&u(1)), self.shaders.get(&u(2))) {
                         if op == "attachShader" { self.gl.attach_shader(p, s) } else { self.gl.detach_shader(p, s) }
                     }
                 }
                 "linkProgram" => {
-                    if let Some(&p) = self.programs.get(&u(1)) {
+                    let program = u(1);
+                    if let Some(&p) = self.programs.get(&program) {
                         self.gl.link_program(p);
-                        let program = u(1);
-                        self.uniforms.retain(|(prog, _), _| *prog != program);
+                        self.uniforms.remove(&program);
                     }
                 }
                 "validateProgram" => {}
@@ -1009,38 +1036,80 @@ impl Context {
                 "vertexAttribDivisor" => self.gl.vertex_attrib_divisor(u(1), u(2)),
                 "uniform" => {
                     // The values are bytes beside the batch, of the kind's type.
-                    let (program, name, kind, transpose) = (u(1), text(2), text(3), flag(6));
+                    let program = u(1);
+                    let name = cmd.get(2).and_then(Json::as_str).unwrap_or("");
+                    let kind = cmd.get(3).and_then(Json::as_str).unwrap_or("");
+                    let transpose = flag(6);
                     let raw = bytes(u(4) as usize, u(5) as usize)?;
-                    if let Some(loc) = self.uniform_location(program, &name) {
-                        let words = || raw.chunks_exact(4).map(|w| [w[0], w[1], w[2], w[3]]);
-                        let (int, uint) = (kind.ends_with('i'), kind.ends_with('u'));
-                        let fs: Vec<f32> = if int || uint { Vec::new() } else { words().map(f32::from_le_bytes).collect() };
-                        let is: Vec<i32> = if int { words().map(i32::from_le_bytes).collect() } else { Vec::new() };
-                        let us: Vec<u32> = if uint { words().map(u32::from_le_bytes).collect() } else { Vec::new() };
+                    if let Some(loc) = self.uniform_location(program, name) {
+                        let count = raw.len() / 4;
                         let (gl, loc) = (&self.gl, Some(&loc));
-                        match kind.as_str() {
-                            "1f" => gl.uniform_1_f32_slice(loc, &fs),
-                            "2f" => gl.uniform_2_f32_slice(loc, &fs),
-                            "3f" => gl.uniform_3_f32_slice(loc, &fs),
-                            "4f" => gl.uniform_4_f32_slice(loc, &fs),
-                            "1i" => gl.uniform_1_i32_slice(loc, &is),
-                            "2i" => gl.uniform_2_i32_slice(loc, &is),
-                            "3i" => gl.uniform_3_i32_slice(loc, &is),
-                            "4i" => gl.uniform_4_i32_slice(loc, &is),
-                            "1u" => gl.uniform_1_u32_slice(loc, &us),
-                            "2u" => gl.uniform_2_u32_slice(loc, &us),
-                            "3u" => gl.uniform_3_u32_slice(loc, &us),
-                            "4u" => gl.uniform_4_u32_slice(loc, &us),
-                            "m2" => gl.uniform_matrix_2_f32_slice(loc, transpose, &fs),
-                            "m3" => gl.uniform_matrix_3_f32_slice(loc, transpose, &fs),
-                            "m4" => gl.uniform_matrix_4_f32_slice(loc, transpose, &fs),
-                            "m23" => gl.uniform_matrix_2x3_f32_slice(loc, transpose, &fs),
-                            "m24" => gl.uniform_matrix_2x4_f32_slice(loc, transpose, &fs),
-                            "m32" => gl.uniform_matrix_3x2_f32_slice(loc, transpose, &fs),
-                            "m34" => gl.uniform_matrix_3x4_f32_slice(loc, transpose, &fs),
-                            "m42" => gl.uniform_matrix_4x2_f32_slice(loc, transpose, &fs),
-                            "m43" => gl.uniform_matrix_4x3_f32_slice(loc, transpose, &fs),
-                            _ => {}
+                        if kind.ends_with('i') {
+                            let mut stack = [0i32; 16];
+                            let mut heap = Vec::new();
+                            let slice: &[i32] = if count <= stack.len() {
+                                for (dst, w) in stack.iter_mut().zip(raw.chunks_exact(4)) {
+                                    *dst = i32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+                                }
+                                &stack[..count]
+                            } else {
+                                heap.extend(raw.chunks_exact(4).map(|w| i32::from_le_bytes([w[0], w[1], w[2], w[3]])));
+                                &heap
+                            };
+                            match kind {
+                                "1i" => gl.uniform_1_i32_slice(loc, slice),
+                                "2i" => gl.uniform_2_i32_slice(loc, slice),
+                                "3i" => gl.uniform_3_i32_slice(loc, slice),
+                                "4i" => gl.uniform_4_i32_slice(loc, slice),
+                                _ => {}
+                            }
+                        } else if kind.ends_with('u') {
+                            let mut stack = [0u32; 16];
+                            let mut heap = Vec::new();
+                            let slice: &[u32] = if count <= stack.len() {
+                                for (dst, w) in stack.iter_mut().zip(raw.chunks_exact(4)) {
+                                    *dst = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+                                }
+                                &stack[..count]
+                            } else {
+                                heap.extend(raw.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])));
+                                &heap
+                            };
+                            match kind {
+                                "1u" => gl.uniform_1_u32_slice(loc, slice),
+                                "2u" => gl.uniform_2_u32_slice(loc, slice),
+                                "3u" => gl.uniform_3_u32_slice(loc, slice),
+                                "4u" => gl.uniform_4_u32_slice(loc, slice),
+                                _ => {}
+                            }
+                        } else {
+                            let mut stack = [0.0f32; 16];
+                            let mut heap = Vec::new();
+                            let slice: &[f32] = if count <= stack.len() {
+                                for (dst, w) in stack.iter_mut().zip(raw.chunks_exact(4)) {
+                                    *dst = f32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+                                }
+                                &stack[..count]
+                            } else {
+                                heap.extend(raw.chunks_exact(4).map(|w| f32::from_le_bytes([w[0], w[1], w[2], w[3]])));
+                                &heap
+                            };
+                            match kind {
+                                "1f" => gl.uniform_1_f32_slice(loc, slice),
+                                "2f" => gl.uniform_2_f32_slice(loc, slice),
+                                "3f" => gl.uniform_3_f32_slice(loc, slice),
+                                "4f" => gl.uniform_4_f32_slice(loc, slice),
+                                "m2" => gl.uniform_matrix_2_f32_slice(loc, transpose, slice),
+                                "m3" => gl.uniform_matrix_3_f32_slice(loc, transpose, slice),
+                                "m4" => gl.uniform_matrix_4_f32_slice(loc, transpose, slice),
+                                "m23" => gl.uniform_matrix_2x3_f32_slice(loc, transpose, slice),
+                                "m24" => gl.uniform_matrix_2x4_f32_slice(loc, transpose, slice),
+                                "m32" => gl.uniform_matrix_3x2_f32_slice(loc, transpose, slice),
+                                "m34" => gl.uniform_matrix_3x4_f32_slice(loc, transpose, slice),
+                                "m42" => gl.uniform_matrix_4x2_f32_slice(loc, transpose, slice),
+                                "m43" => gl.uniform_matrix_4x3_f32_slice(loc, transpose, slice),
+                                _ => {}
+                            }
                         }
                     }
                 }
@@ -1237,7 +1306,13 @@ impl Context {
                     let buffers: Vec<u32> = nums(1).iter().map(|&b| canvas_buffer(b as u32)).collect();
                     self.gl.draw_buffers(&buffers);
                 }
-                "readBuffer" => self.gl.read_buffer(canvas_buffer(u(1))),
+                "readBuffer" => {
+                    let buf = canvas_buffer(u(1));
+                    if self.state.read_fb == Some(self.fbo) {
+                        self.state.canvas_read_buffer = buf;
+                    }
+                    self.gl.read_buffer(buf);
+                }
                 "blitFramebuffer" => {
                     let resolved = self.begin_resolved_read();
                     self.gl.blit_framebuffer(int(1), int(2), int(3), int(4), int(5), int(6), int(7), int(8), u(9), u(10));
@@ -1406,14 +1481,29 @@ impl Context {
                         let pixels = glow::PixelPackData::BufferOffset(u(7));
                         self.gl.read_pixels(x, y, w, h, format, ty, pixels);
                     } else {
-                        let len = self
+                        let len = match self
                             .image_bytes(w, h, 1, format, ty, true)
                             .filter(|&len| len <= MAX_READ_BYTES)
-                            .ok_or_else(|| format!("InvalidOperationError: readPixels: format {format:#x}, type {ty:#x}, {w}x{h}"))?;
+                        {
+                            Some(len) => len,
+                            None => {
+                                self.end_resolved_read(resolved);
+                                return Err(format!("InvalidOperationError: readPixels: format {format:#x}, type {ty:#x}, {w}x{h}"));
+                            }
+                        };
                         let mut buf = vec![0u8; len];
                         self.gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
                         self.gl.read_pixels(x, y, w, h, format, ty, glow::PixelPackData::Slice(Some(&mut buf)));
                         self.gl.bind_buffer(glow::PIXEL_PACK_BUFFER, self.state.pack_buffer);
+                        if self.opaque
+                            && self.state.read_fb == Some(self.fbo)
+                            && format == glow::RGBA
+                            && ty == glow::UNSIGNED_BYTE
+                        {
+                            for px in buf.chunks_exact_mut(4) {
+                                px[3] = 255;
+                            }
+                        }
                         out = len.to_string();
                         reply.bytes = Some(buf);
                     }
@@ -1439,16 +1529,29 @@ impl Context {
                     let mut rgba = vec![0u8; byte_len];
                     let gl = &self.gl;
                     gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(source));
+                    if source == self.fbo && self.state.canvas_read_buffer != glow::COLOR_ATTACHMENT0 {
+                        gl.read_buffer(glow::COLOR_ATTACHMENT0);
+                    }
                     gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
                     gl.pixel_store_i32(glow::PACK_ALIGNMENT, 1);
                     gl.pixel_store_i32(glow::PACK_ROW_LENGTH, 0);
                     gl.pixel_store_i32(glow::PACK_SKIP_ROWS, 0);
                     gl.pixel_store_i32(glow::PACK_SKIP_PIXELS, 0);
                     gl.read_pixels(0, 0, self.width, self.height, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut rgba)));
+                    if source == self.fbo && self.state.canvas_read_buffer != glow::COLOR_ATTACHMENT0 {
+                        gl.read_buffer(self.state.canvas_read_buffer);
+                    }
                     self.restore_state();
                     flip_rows(&mut rgba, self.width as usize * 4, self.height as usize);
                     if self.opaque {
-                        for px in rgba.chunks_exact_mut(4) {
+                        let (chunks, rem) = rgba.as_chunks_mut::<16>();
+                        for chunk in chunks {
+                            chunk[3] = 255;
+                            chunk[7] = 255;
+                            chunk[11] = 255;
+                            chunk[15] = 255;
+                        }
+                        for px in rem.chunks_exact_mut(4) {
                             px[3] = 255;
                         }
                     }

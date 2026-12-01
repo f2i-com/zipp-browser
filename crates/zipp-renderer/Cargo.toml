@@ -38,6 +38,7 @@ linebender_resource_handle = { workspace = true }
 
 # TinySkia software renderer (merged from anyrender_tinyskia)
 tiny-skia = { workspace = true }
+rustc-hash = { workspace = true }
 softbuffer = { workspace = true, optional = true }
 read-fonts = { workspace = true }
 raw-window-handle = { workspace = true, optional = true }

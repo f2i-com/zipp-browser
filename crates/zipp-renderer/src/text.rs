@@ -36,15 +36,30 @@ use crate::SELECTION_COLOR;
 /// displace it. The background covers the content area — the font's ascent to
 /// its descent — which is where a browser puts it.
 pub(crate) fn draw_inline_backgrounds<'a>(
-    scene: &mut impl PaintScene,
+    scene: &mut (impl PaintScene + BlurLayer),
     lines: impl Iterator<Item = Line<'a, TextBrush>>,
     doc: &BaseDocument,
     transform: Affine,
 ) {
     // (node id, x0, x1, top, bottom)
     let mut frags: Vec<(usize, f64, f64, f64, f64)> = Vec::new();
+    let coeffs = transform.as_coeffs();
+    let can_cull_y = coeffs[1] == 0.0 && coeffs[2] == 0.0 && coeffs[3] > 0.0;
+    let (clip_y0, clip_y1) = scene.viewport_clip_y();
 
     for line in lines {
+        if can_cull_y {
+            let lm = line.metrics();
+            let pad = lm.leading.max(0.0);
+            let line_top = coeffs[5] + (lm.baseline - lm.ascent - pad) as f64 * coeffs[3];
+            let line_bot = coeffs[5] + (lm.baseline + lm.descent + pad) as f64 * coeffs[3];
+            if line_bot < clip_y0 - 8.0 {
+                continue;
+            }
+            if line_top > clip_y1 + 8.0 {
+                break;
+            }
+        }
         frags.clear();
         for item in line.items() {
             let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
@@ -69,27 +84,36 @@ pub(crate) fn draw_inline_backgrounds<'a>(
             }
         }
 
+        let mut last_bg_id: Option<usize> = None;
+        let mut last_bg_color: Option<peniko::Color> = None;
         for &(id, x0, x1, top, bottom) in frags.iter() {
             if x1 - x0 <= 0.0 {
                 continue;
             }
-            let Some(styles) = doc.get_node(id).and_then(|n| n.primary_styles()) else {
+            let bg = if last_bg_id == Some(id) {
+                last_bg_color
+            } else {
+                last_bg_id = Some(id);
+                let resolved = doc.get_node(id).and_then(|n| n.primary_styles()).and_then(|styles| {
+                    let display = styles.clone_display();
+                    if display.outside() != DisplayOutside::Inline
+                        || display.inside() != DisplayInside::Flow
+                    {
+                        return None;
+                    }
+                    let current_color = styles.clone_color();
+                    let bg = styles
+                        .clone_background_color()
+                        .resolve_to_absolute(&current_color)
+                        .as_srgb_color();
+                    (bg.components[3] > 0.0).then_some(bg)
+                });
+                last_bg_color = resolved;
+                resolved
+            };
+            let Some(bg) = bg else {
                 continue;
             };
-            let display = styles.clone_display();
-            if display.outside() != DisplayOutside::Inline
-                || display.inside() != DisplayInside::Flow
-            {
-                continue;
-            }
-            let current_color = styles.clone_color();
-            let bg = styles
-                .clone_background_color()
-                .resolve_to_absolute(&current_color)
-                .as_srgb_color();
-            if bg.components[3] <= 0.0 {
-                continue;
-            }
             let rect = kurbo::Rect::new(x0, top, x1, bottom);
             scene.fill(Fill::NonZero, transform, bg, None, &rect);
         }
@@ -171,7 +195,25 @@ pub(crate) fn draw_text_runs_faded<'a>(
     transform: Affine,
     alpha: f32,
 ) {
+    let coeffs = transform.as_coeffs();
+    let can_cull_y = coeffs[1] == 0.0 && coeffs[2] == 0.0 && coeffs[3] > 0.0;
+    let (clip_y0, clip_y1) = scene.viewport_clip_y();
+    let mut decorations: Vec<(TextDecorationLine, anyrender::Paint)> = Vec::new();
+    let mut last_deco_brush_id: Option<usize> = None;
+
     for line in lines {
+        if can_cull_y {
+            let lm = line.metrics();
+            let pad = lm.leading.max(0.0);
+            let line_top = coeffs[5] + (lm.baseline - lm.ascent - pad) as f64 * coeffs[3];
+            let line_bot = coeffs[5] + (lm.baseline + lm.descent + pad) as f64 * coeffs[3];
+            if line_bot < clip_y0 - 8.0 {
+                continue;
+            }
+            if line_top > clip_y1 + 8.0 {
+                break;
+            }
+        }
         for item in line.items() {
             if let PositionedLayoutItem::GlyphRun(glyph_run) = item {
                 let run = glyph_run.run();
@@ -197,84 +239,81 @@ pub(crate) fn draw_text_runs_faded<'a>(
                 // `text-decoration` does NOT inherit — it PROPAGATES from the
                 // box that declares it down through that box's inline
                 // descendants, and is painted in the declaring box's own colour.
-                // Reading only the run's own element left a gap in the underline
-                // wherever a link contained a `<span>`, because the span's own
-                // `text-decoration-line` is `none`.
-                //
-                // So walk out to the block container, collecting every
-                // declaration on the way. Each is drawn separately: two
-                // ancestors can contribute differently coloured lines, and the
-                // spec paints both.
-                let mut decorations: Vec<(TextDecorationLine, anyrender::Paint)> = Vec::new();
-                let mut cursor = Some(style.brush.id);
-                while let Some(id) = cursor {
-                    let Some(ancestor) = doc.get_node(id) else {
-                        break;
-                    };
-                    let Some(astyles) = ancestor.primary_styles() else {
-                        break;
-                    };
-                    let atext = astyles.get_text();
-                    let line = atext.text_decoration_line;
-                    if !line.is_empty() {
-                        let color = atext
-                            .text_decoration_color
-                            .as_absolute()
-                            .map(ToColorColor::as_color_color)
-                            .unwrap_or_else(|| {
-                                astyles.get_inherited_text().color.as_color_color()
-                            });
-                        decorations.push((line, anyrender::Paint::from(color)));
+                // Cache across consecutive runs sharing the same `brush.id` to
+                // avoid repeated ancestor walks and per-run Vec allocations.
+                if last_deco_brush_id != Some(style.brush.id) {
+                    decorations.clear();
+                    last_deco_brush_id = Some(style.brush.id);
+                    let mut cursor = Some(style.brush.id);
+                    while let Some(id) = cursor {
+                        let Some(ancestor) = doc.get_node(id) else {
+                            break;
+                        };
+                        let Some(astyles) = ancestor.primary_styles() else {
+                            break;
+                        };
+                        let atext = astyles.get_text();
+                        let line = atext.text_decoration_line;
+                        if !line.is_empty() {
+                            let color = atext
+                                .text_decoration_color
+                                .as_absolute()
+                                .map(ToColorColor::as_color_color)
+                                .unwrap_or_else(|| {
+                                    astyles.get_inherited_text().color.as_color_color()
+                                });
+                            decorations.push((line, anyrender::Paint::from(color)));
+                        }
+                        // The block container ends the propagation chain.
+                        if astyles.clone_display().outside() != DisplayOutside::Inline {
+                            break;
+                        }
+                        cursor = ancestor.parent;
                     }
-                    // The block container ends the propagation chain.
-                    if astyles.clone_display().outside() != DisplayOutside::Inline {
-                        break;
-                    }
-                    cursor = ancestor.parent;
                 }
 
-                // `text-shadow`, painted behind the glyphs. It inherits, so the
-                // computed value here is already the effective one. The list is
-                // walked back to front: the first shadow in the list is the
-                // topmost, so it must be drawn last.
-                let current_color = styles.clone_color();
-                for shadow in itext_styles.text_shadow.0.iter().rev() {
-                    let color = shadow
-                        .color
-                        .resolve_to_absolute(&current_color)
-                        .as_srgb_color();
-                    if color.components[3] <= 0.0 {
-                        continue;
-                    }
-                    let offset = Affine::translate((
-                        shadow.horizontal.px() as f64,
-                        shadow.vertical.px() as f64,
-                    ));
-                    // CSS blur radius spans the ramp; a Gaussian of half that
-                    // sigma matches, the same convention box-shadow uses.
-                    let sigma = shadow.blur.px() / 2.0;
-                    let blurred = sigma >= 0.5;
-                    if blurred {
-                        scene.push_blur_layer(sigma);
-                    }
-                    scene.draw_glyphs(
-                        font,
-                        font_size,
-                        true,
-                        run.normalized_coords(),
-                        Fill::NonZero,
-                        &anyrender::Paint::from(color),
-                        1.0,
-                        offset * transform,
-                        glyph_xform,
-                        glyph_run.positioned_glyphs().map(|glyph| anyrender::Glyph {
-                            id: glyph.id as _,
-                            x: glyph.x,
-                            y: glyph.y,
-                        }),
-                    );
-                    if blurred {
-                        scene.pop_blur_layer();
+                // `text-shadow`, painted behind the glyphs. Only resolve `current_color`
+                // when `text-shadow` is non-empty (skips work on 99.9% of glyph runs).
+                if !itext_styles.text_shadow.0.is_empty() {
+                    let current_color = styles.clone_color();
+                    for shadow in itext_styles.text_shadow.0.iter().rev() {
+                        let color = shadow
+                            .color
+                            .resolve_to_absolute(&current_color)
+                            .as_srgb_color();
+                        if color.components[3] <= 0.0 {
+                            continue;
+                        }
+                        let offset = Affine::translate((
+                            shadow.horizontal.px() as f64,
+                            shadow.vertical.px() as f64,
+                        ));
+                        // CSS blur radius spans the ramp; a Gaussian of half that
+                        // sigma matches, the same convention box-shadow uses.
+                        let sigma = shadow.blur.px() / 2.0;
+                        let blurred = sigma >= 0.5;
+                        if blurred {
+                            scene.push_blur_layer(sigma);
+                        }
+                        scene.draw_glyphs(
+                            font,
+                            font_size,
+                            true,
+                            run.normalized_coords(),
+                            Fill::NonZero,
+                            &anyrender::Paint::from(color),
+                            1.0,
+                            offset * transform,
+                            glyph_xform,
+                            glyph_run.positioned_glyphs().map(|glyph| anyrender::Glyph {
+                                id: glyph.id as _,
+                                x: glyph.x,
+                                y: glyph.y,
+                            }),
+                        );
+                        if blurred {
+                            scene.pop_blur_layer();
+                        }
                     }
                 }
 

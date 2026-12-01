@@ -10,8 +10,8 @@
 // element plays through a context of its own the same way.
 (function () {
   "use strict";
-  // The global, not this scope's (hoisted) AudioContext below.
-  if (typeof globalThis.AudioContext !== "undefined") return;
+  if (globalThis.__zippWebAudioInstalled) return;
+  globalThis.__zippWebAudioInstalled = true;
 
   var BLOCK = 128;
   // How far ahead of the speaker the mix is written.
@@ -803,8 +803,7 @@
       emit(this, "volumechange");
     },
   });
-  // <audio autoplay>: a kiosk has no one to click first. The document is
-  // whole before any script runs; a timer runs once the page's have.
+  // <audio autoplay>: only schedule timer if autoplay audio actually exists.
   setTimeout(function () {
     var all = document.querySelectorAll("audio[autoplay]");
     for (var i = 0; i < all.length; i++) all[i].play().catch(function () {});
@@ -994,7 +993,7 @@
 
     // Called periodically by event_bridge.rs with live native MediaStatus updates
     // so JS listeners receive loadedmetadata, canplay, timeupdate, playing, ended, error.
-    globalThis.__zippVideoSync = function (json) {
+    globalThis.__zippVideoSyncImpl = function (json) {
       var map;
       try { map = JSON.parse(json); } catch (e) { return; }
       if (!map || typeof __nodesById === "undefined") return;
@@ -1049,20 +1048,27 @@
     return el;
   }
 
+  var exported = {
+    AudioContext: AudioContext,
+    webkitAudioContext: AudioContext,
+    OfflineAudioContext: OfflineAudioContext,
+    BaseAudioContext: BaseAudioContext,
+    AudioNode: AudioNode,
+    AudioParam: AudioParam,
+    AudioBuffer: AudioBuffer,
+    GainNode: GainNode,
+    OscillatorNode: OscillatorNode,
+    AudioBufferSourceNode: AudioBufferSourceNode,
+    ConstantSourceNode: ConstantSourceNode,
+    StereoPannerNode: StereoPannerNode,
+    DelayNode: DelayNode,
+    BiquadFilterNode: BiquadFilterNode,
+    AnalyserNode: AnalyserNode,
+    Audio: Audio,
+  };
   var g = typeof globalThis !== "undefined" ? globalThis : this;
-  g.AudioContext = g.webkitAudioContext = AudioContext;
-  g.OfflineAudioContext = OfflineAudioContext;
-  g.BaseAudioContext = BaseAudioContext;
-  g.AudioNode = AudioNode;
-  g.AudioParam = AudioParam;
-  g.AudioBuffer = AudioBuffer;
-  g.GainNode = GainNode;
-  g.OscillatorNode = OscillatorNode;
-  g.AudioBufferSourceNode = AudioBufferSourceNode;
-  g.ConstantSourceNode = ConstantSourceNode;
-  g.StereoPannerNode = StereoPannerNode;
-  g.DelayNode = DelayNode;
-  g.BiquadFilterNode = BiquadFilterNode;
-  g.AnalyserNode = AnalyserNode;
-  g.Audio = Audio;
+  for (var k in exported) {
+    g[k] = exported[k];
+    if (typeof window !== "undefined" && window !== g) window[k] = exported[k];
+  }
 })();

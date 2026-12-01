@@ -21,7 +21,7 @@
 //! Glyph outlines are extracted from OpenType fonts via [`skrifa`] and converted
 //! to tiny-skia paths through the [`GlyphOutlinePen`] adapter.
 
-use std::collections::HashMap;
+use std::cell::RefCell;
 #[cfg(feature = "window-renderer")]
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -34,6 +34,7 @@ use peniko::{
     color::{AlphaColor, Srgb},
     BlendMode, Fill, FontData,
 };
+use rustc_hash::FxHashMap;
 use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Transform};
 
 use skrifa::MetadataProvider;
@@ -76,13 +77,14 @@ struct GlyphCacheKey {
     skew_q: i16,
 }
 
-/// Tightly-cropped 1-byte-per-pixel anti-aliased coverage mask for a glyph.
+/// Tightly-cropped 1-byte-per-pixel anti-aliased coverage mask for a glyph
+/// (stores `tiny_skia::Mask` directly to avoid copying the rasterized buffer).
 struct CachedGlyph {
     ox: i32,
     oy: i32,
     w: u32,
     h: u32,
-    alpha: Vec<u8>,
+    mask: Option<tiny_skia::Mask>,
 }
 
 /// Exact integer division by 255 for `0 <= x <= 65025` (avoids hardware `div`).
@@ -532,6 +534,19 @@ impl ClipRegion {
 /// as a `RoundedPath` clip with a pre-computed bounding box. The bounding box
 /// is tracked incrementally during the transform pass to avoid a second traversal.
 fn transform_clip_shape(transform: Affine, shape: &impl Shape) -> ClipRegion {
+    // Zero-allocation fast path for axis-aligned rectangle clips (95%+ of all clips:
+    // sharp `overflow: hidden` panes, `unclipped` opacity layers, damage rects).
+    if let Some(r) = shape.as_rect() {
+        let c = transform.as_coeffs();
+        if c[1].abs() < 1e-6 && c[2].abs() < 1e-6 {
+            let x0 = c[0] * r.x0 + c[4];
+            let y0 = c[3] * r.y0 + c[5];
+            let x1 = c[0] * r.x1 + c[4];
+            let y1 = c[3] * r.y1 + c[5];
+            return ClipRegion::Rect(Rect::new(x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)));
+        }
+    }
+
     let mut min_x = f64::INFINITY;
     let mut min_y = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
@@ -762,12 +777,23 @@ pub struct TinySkiaPainter {
 
     /// Cache of pre-blurred CSS box-shadow pixmaps keyed by quantized geometry
     /// and RGB color (position-independent across scrolls and repaints).
-    shadow_cache: HashMap<ShadowCacheKey, CachedShadow>,
+    shadow_cache: FxHashMap<ShadowCacheKey, CachedShadow>,
     shadow_cache_bytes: usize,
 
     /// Cache of pre-rasterized glyph alpha coverage masks keyed by font, glyph ID,
-    /// variable-font coords, skew, and quantized pixel size.
-    glyph_cache: HashMap<GlyphCacheKey, Arc<CachedGlyph>>,
+    /// variable-font coords, skew, and quantized pixel size (stored by value to avoid
+    /// per-glyph `Arc` refcount atomic traffic).
+    glyph_cache: FxHashMap<GlyphCacheKey, CachedGlyph>,
+
+    /// Cache of pre-rasterized SVG pixmaps keyed by `(Arc::as_ptr(tree), w_px, h_px)`.
+    /// Retains an `Arc<usvg::Tree>` clone so pointer identity cannot ABA-collide.
+    #[cfg(feature = "svg")]
+    svg_cache: FxHashMap<(usize, u32, u32), (Arc<usvg::Tree>, Pixmap)>,
+    #[cfg(feature = "svg")]
+    svg_cache_bytes: usize,
+
+    /// Reusable column-lookup scratch buffer for scaled image / background blits.
+    scratch_src_x: Vec<usize>,
 }
 
 impl TinySkiaPainter {
@@ -784,9 +810,14 @@ impl TinySkiaPainter {
             blur_pool: Vec::new(),
             glyph_scratch: Vec::new(),
             dirty: None,
-            shadow_cache: HashMap::new(),
+            shadow_cache: FxHashMap::default(),
             shadow_cache_bytes: 0,
-            glyph_cache: HashMap::new(),
+            glyph_cache: FxHashMap::default(),
+            #[cfg(feature = "svg")]
+            svg_cache: FxHashMap::default(),
+            #[cfg(feature = "svg")]
+            svg_cache_bytes: 0,
+            scratch_src_x: Vec::new(),
         }
     }
 
@@ -1065,6 +1096,25 @@ pub trait BlurLayer {
     fn pop_blur_layer(&mut self);
     /// Blur what is ALREADY painted within `rect` — `backdrop-filter`.
     fn apply_backdrop_blur(&mut self, radius_px: f32, rect: (f32, f32, f32, f32));
+    /// Active vertical clip range in device pixels `(y0, y1)` for O(1) line culling.
+    fn viewport_clip_y(&self) -> (f64, f64) {
+        (0.0, f64::INFINITY)
+    }
+    /// Active clip bounding box in device pixels `(x0, y0, x1, y1)`, if any.
+    fn clip_bounds(&self) -> Option<(f64, f64, f64, f64)> {
+        None
+    }
+    /// Draw an SVG tree, using a cached rasterized pixmap when supported by the painter.
+    #[cfg(feature = "svg")]
+    fn draw_cached_svg(
+        &mut self,
+        svg: &Arc<usvg::Tree>,
+        transform: Affine,
+    ) where
+        Self: PaintScene + Sized,
+    {
+        anyrender_svg::render_svg_tree(self, svg, transform);
+    }
 }
 
 /// Upper bound on blur standard deviation (`sigma` in device pixels).
@@ -1127,25 +1177,36 @@ fn box_blur(pixmap: &mut tiny_skia::Pixmap, radius: f32) {
     let recip = Reciprocal::new((2 * r + 1) as u32);
 
     let data = pixmap.data_mut();
-    // A pixel at a time rather than a byte at a time. The window update is four
-    // independent lanes, and grouping them lets the compiler keep a pixel in one
-    // register and vectorize the pass; addressing every channel separately hid
-    // that, and cost a bounds check per channel on top.
+    // Operate directly on `pixmap`'s RGBA pixels as `&mut [[u8; 4]]` using a single
+    // thread-local scratch buffer: each iteration runs rows (`pixels -> scratch`) then
+    // cols (`scratch -> pixels`), leaving the final result in-place with zero copies
+    // and zero allocations after warmup.
+    let (pixels, _) = data.as_chunks_mut::<4>();
     let n = w * h;
-    let mut src: Vec<[u8; 4]> = Vec::with_capacity(n);
-    src.extend(data.chunks_exact(4).map(|p| [p[0], p[1], p[2], p[3]]));
-    let mut dst: Vec<[u8; 4]> = vec![[0u8; 4]; n];
-
-    for _ in 0..3 {
-        blur_rows(&src, &mut dst, w, h, r, recip);
-        std::mem::swap(&mut src, &mut dst);
-        blur_cols(&src, &mut dst, w, h, r, recip);
-        std::mem::swap(&mut src, &mut dst);
+    if pixels.len() < n {
+        return;
     }
+    let pixels = &mut pixels[..n];
 
-    for (out, px) in data.chunks_exact_mut(4).zip(src.iter()) {
-        out.copy_from_slice(px);
+    thread_local! {
+        static BLUR_SCRATCH: RefCell<Vec<[u8; 4]>> = const { RefCell::new(Vec::new()) };
     }
+    BLUR_SCRATCH.with(|cell| {
+        let mut dst = cell.borrow_mut();
+        if dst.len() < n {
+            dst.resize(n, [0u8; 4]);
+        }
+        let scratch = &mut dst[..n];
+        for _ in 0..3 {
+            blur_rows(pixels, scratch, w, h, r, recip);
+            blur_cols(scratch, pixels, w, h, r, recip);
+        }
+        // Cap retained thread-local scratch to 16 MiB so a one-off huge blur doesn't stick around.
+        if dst.capacity() > 4 * 1024 * 1024 {
+            dst.clear();
+            dst.shrink_to_fit();
+        }
+    });
 }
 
 /// Division by a fixed box width, as a multiply.
@@ -1389,6 +1450,95 @@ impl BlurLayer for TinySkiaPainter {
             tiny_skia::Transform::identity(),
             mask.as_deref(),
         );
+    }
+
+    #[inline]
+    fn viewport_clip_y(&self) -> (f64, f64) {
+        let fh = self.pixmap.height() as f64;
+        if let Some(ref clip) = self.active_clip {
+            let cb = clip.bounding_box();
+            (cb.y0.max(0.0), cb.y1.min(fh))
+        } else {
+            (0.0, fh)
+        }
+    }
+
+    #[inline]
+    fn clip_bounds(&self) -> Option<(f64, f64, f64, f64)> {
+        let cb = self.active_clip.as_ref()?.bounding_box();
+        Some((cb.x0, cb.y0, cb.x1, cb.y1))
+    }
+
+    #[cfg(feature = "svg")]
+    fn draw_cached_svg(&mut self, svg: &Arc<usvg::Tree>, transform: Affine) {
+        const MAX_CACHED_SVG_DIM: u32 = 512;
+        const MAX_SVG_CACHE_ENTRIES: usize = 192;
+        const MAX_SVG_CACHE_BYTES: usize = 16 * 1024 * 1024;
+
+        let coeffs = transform.as_coeffs();
+        let axis_aligned = coeffs[1].abs() < 1e-4
+            && coeffs[2].abs() < 1e-4
+            && coeffs[0] > 0.0
+            && coeffs[3] > 0.0;
+        let svg_size = svg.size();
+        let svg_w = svg_size.width() as f64;
+        let svg_h = svg_size.height() as f64;
+        if !axis_aligned || svg_w <= 0.0 || svg_h <= 0.0 {
+            anyrender_svg::render_svg_tree(self, svg, transform);
+            return;
+        }
+        let w_px = (svg_w * coeffs[0]).round() as u32;
+        let h_px = (svg_h * coeffs[3]).round() as u32;
+        if w_px == 0 || h_px == 0 {
+            return;
+        }
+        let tx = coeffs[4];
+        let ty = coeffs[5];
+        let bounds = Rect::new(tx, ty, tx + w_px as f64, ty + h_px as f64);
+        if self.is_culled(bounds) {
+            return;
+        }
+        if w_px > MAX_CACHED_SVG_DIM || h_px > MAX_CACHED_SVG_DIM {
+            anyrender_svg::render_svg_tree(self, svg, transform);
+            return;
+        }
+
+        let key = (Arc::as_ptr(svg) as usize, w_px, h_px);
+        self.mark_dirty(bounds);
+        let mask = self.clip_mask_for(bounds);
+        let tx_i = tx.round() as i32;
+        let ty_i = ty.round() as i32;
+        if let Some((_, cached_pm)) = self.svg_cache.get(&key) {
+            self.pixmap.draw_pixmap(
+                tx_i,
+                ty_i,
+                cached_pm.as_ref(),
+                &tiny_skia::PixmapPaint::default(),
+                tiny_skia::Transform::identity(),
+                mask.as_deref(),
+            );
+            return;
+        }
+        let mut sub = TinySkiaPainter::new(w_px, h_px);
+        let local_xform = Affine::scale_non_uniform(w_px as f64 / svg_w, h_px as f64 / svg_h);
+        anyrender_svg::render_svg_tree(&mut sub, svg, local_xform);
+        self.pixmap.draw_pixmap(
+            tx_i,
+            ty_i,
+            sub.pixmap.as_ref(),
+            &tiny_skia::PixmapPaint::default(),
+            tiny_skia::Transform::identity(),
+            mask.as_deref(),
+        );
+        let entry_bytes = (w_px as usize) * (h_px as usize) * 4;
+        if self.svg_cache.len() >= MAX_SVG_CACHE_ENTRIES
+            || self.svg_cache_bytes + entry_bytes > MAX_SVG_CACHE_BYTES
+        {
+            self.svg_cache.clear();
+            self.svg_cache_bytes = 0;
+        }
+        self.svg_cache_bytes += entry_bytes;
+        self.svg_cache.insert(key, (Arc::clone(svg), sub.pixmap));
     }
 
     fn pop_blur_layer(&mut self) {
@@ -1667,24 +1817,23 @@ impl PaintScene for TinySkiaPainter {
                                 for y in y0 as usize..y1 as usize {
                                     let row = &mut data[y * stride + (x0 as usize) * 4
                                         ..y * stride + (x1 as usize) * 4];
-                                    for dst in row.chunks_exact_mut(4) {
-                                        dst.copy_from_slice(&px);
-                                    }
+                                    let (pixels, _) = row.as_chunks_mut::<4>();
+                                    pixels.fill(px);
                                 }
                             } else {
                                 let sa = a as u32;
-                                let sr = (r as u32 * sa + 127) / 255;
-                                let sg = (g as u32 * sa + 127) / 255;
-                                let sb = (b as u32 * sa + 127) / 255;
+                                let sr = div255(r as u32 * sa);
+                                let sg = div255(g as u32 * sa);
+                                let sb = div255(b as u32 * sa);
                                 let inv = 255 - sa;
                                 for y in y0 as usize..y1 as usize {
                                     let row = &mut data[y * stride + (x0 as usize) * 4
                                         ..y * stride + (x1 as usize) * 4];
                                     for dst in row.chunks_exact_mut(4) {
-                                        dst[0] = (sr + (dst[0] as u32 * inv + 127) / 255).min(255) as u8;
-                                        dst[1] = (sg + (dst[1] as u32 * inv + 127) / 255).min(255) as u8;
-                                        dst[2] = (sb + (dst[2] as u32 * inv + 127) / 255).min(255) as u8;
-                                        dst[3] = (sa + (dst[3] as u32 * inv + 127) / 255).min(255) as u8;
+                                        dst[0] = (sr + div255(dst[0] as u32 * inv)).min(255) as u8;
+                                        dst[1] = (sg + div255(dst[1] as u32 * inv)).min(255) as u8;
+                                        dst[2] = (sb + div255(dst[2] as u32 * inv)).min(255) as u8;
+                                        dst[3] = (sa + div255(dst[3] as u32 * inv)).min(255) as u8;
                                     }
                                 }
                             }
@@ -1975,9 +2124,7 @@ impl PaintScene for TinySkiaPainter {
                     coords_hash,
                     skew_q,
                 };
-                let cached = if let Some(hit) = self.glyph_cache.get(&key) {
-                    Arc::clone(hit)
-                } else {
+                if !self.glyph_cache.contains_key(&key) {
                     if parsed_font.is_none() {
                         parsed_font = skrifa::FontRef::from_index(font_bytes, font.index).ok();
                         if !normalized_coords.is_empty() {
@@ -2033,38 +2180,42 @@ impl PaintScene for TinySkiaPainter {
                                             true,
                                             Transform::from_translate(-ox as f32, -oy as f32),
                                         );
-                                        Arc::new(CachedGlyph {
+                                        CachedGlyph {
                                             ox,
                                             oy,
                                             w: gw,
                                             h: gh,
-                                            alpha: mask.data().to_vec(),
-                                        })
+                                            mask: Some(mask),
+                                        }
                                     } else {
-                                        Arc::new(CachedGlyph { ox: 0, oy: 0, w: 0, h: 0, alpha: Vec::new() })
+                                        CachedGlyph { ox: 0, oy: 0, w: 0, h: 0, mask: None }
                                     }
                                 } else {
-                                    Arc::new(CachedGlyph { ox: 0, oy: 0, w: 0, h: 0, alpha: Vec::new() })
+                                    CachedGlyph { ox: 0, oy: 0, w: 0, h: 0, mask: None }
                                 }
                             } else {
-                                Arc::new(CachedGlyph { ox: 0, oy: 0, w: 0, h: 0, alpha: Vec::new() })
+                                CachedGlyph { ox: 0, oy: 0, w: 0, h: 0, mask: None }
                             }
                         } else {
-                            Arc::new(CachedGlyph { ox: 0, oy: 0, w: 0, h: 0, alpha: Vec::new() })
+                            CachedGlyph { ox: 0, oy: 0, w: 0, h: 0, mask: None }
                         }
                     } else {
-                        Arc::new(CachedGlyph { ox: 0, oy: 0, w: 0, h: 0, alpha: Vec::new() })
+                        CachedGlyph { ox: 0, oy: 0, w: 0, h: 0, mask: None }
                     };
                     if self.glyph_cache.len() >= 8192 {
                         self.glyph_cache.clear();
                     }
-                    self.glyph_cache.insert(key, Arc::clone(&entry));
-                    entry
-                };
+                    self.glyph_cache.insert(key, entry);
+                }
+                let cached = &self.glyph_cache[&key];
 
+                let Some(ref glyph_mask) = cached.mask else {
+                    continue;
+                };
                 if cached.w == 0 || cached.h == 0 {
                     continue;
                 }
+                let cached_alpha = glyph_mask.data();
                 let gx = ((glyph.x * scale + tx).round() as i32).saturating_add(cached.ox);
                 let gy = ((glyph.y * scale + ty).round() as i32).saturating_add(cached.oy);
                 let gw = cached.w as i32;
@@ -2085,52 +2236,88 @@ impl PaintScene for TinySkiaPainter {
                 let a32 = a as u32;
                 let src_w = cached.w as usize;
 
-                for py in dy0..dy1 {
-                    let sy = (py - gy) as usize;
-                    let src_row = sy * src_w;
-                    let dst_row = (py as usize) * fb_stride;
-                    let mask_row = (py as usize) * fb_w;
-                    for px in dx0..dx1 {
-                        let sx = (px - gx) as usize;
-                        // SAFETY: sy < cached.h, sx < cached.w, py < fh, px < fw
-                        unsafe {
-                            let mut cov = *cached.alpha.get_unchecked(src_row + sx) as u32;
-                            if cov == 0 {
-                                continue;
-                            }
-                            if let Some(mdata) = mask_data {
-                                let mi = mask_row + (px as usize);
-                                let mc = *mdata.get_unchecked(mi) as u32;
-                                if mc == 0 {
+                if mask_data.is_none() && a32 == 255 {
+                    // Hot path (95%+ of page text): opaque color, no rounded clip mask.
+                    for py in dy0..dy1 {
+                        let sy = (py - gy) as usize;
+                        let src_row = sy * src_w;
+                        let dst_row = (py as usize) * fb_stride;
+                        for px in dx0..dx1 {
+                            let sx = (px - gx) as usize;
+                            // SAFETY: sy < cached.h, sx < cached.w, py < fh, px < fw
+                            unsafe {
+                                let cov = *cached_alpha.get_unchecked(src_row + sx) as u32;
+                                if cov == 0 {
                                     continue;
                                 }
-                                if mc < 255 {
-                                    cov = div255(cov * mc);
-                                    if cov == 0 {
-                                        continue;
-                                    }
+                                let di = dst_row + (px as usize) * 4;
+                                let d = dst_buf.get_unchecked_mut(di..di + 4);
+                                if cov == 255 {
+                                    d[0] = r;
+                                    d[1] = g;
+                                    d[2] = b;
+                                    d[3] = 255;
+                                } else {
+                                    let sr = div255(r32 * cov);
+                                    let sg = div255(g32 * cov);
+                                    let sb = div255(b32 * cov);
+                                    let inv = 255 - cov;
+                                    d[0] = (sr + div255(d[0] as u32 * inv)).min(255) as u8;
+                                    d[1] = (sg + div255(d[1] as u32 * inv)).min(255) as u8;
+                                    d[2] = (sb + div255(d[2] as u32 * inv)).min(255) as u8;
+                                    d[3] = (cov + div255(d[3] as u32 * inv)).min(255) as u8;
                                 }
                             }
-                            let eff_a = if a32 == 255 { cov } else { div255(cov * a32) };
-                            if eff_a == 0 {
-                                continue;
-                            }
-                            let di = dst_row + (px as usize) * 4;
-                            let d = dst_buf.get_unchecked_mut(di..di + 4);
-                            if eff_a == 255 {
-                                d[0] = r;
-                                d[1] = g;
-                                d[2] = b;
-                                d[3] = 255;
-                            } else {
-                                let sr = div255(r32 * eff_a);
-                                let sg = div255(g32 * eff_a);
-                                let sb = div255(b32 * eff_a);
-                                let inv = 255 - eff_a;
-                                d[0] = (sr + div255(d[0] as u32 * inv)).min(255) as u8;
-                                d[1] = (sg + div255(d[1] as u32 * inv)).min(255) as u8;
-                                d[2] = (sb + div255(d[2] as u32 * inv)).min(255) as u8;
-                                d[3] = (eff_a + div255(d[3] as u32 * inv)).min(255) as u8;
+                        }
+                    }
+                } else {
+                    for py in dy0..dy1 {
+                        let sy = (py - gy) as usize;
+                        let src_row = sy * src_w;
+                        let dst_row = (py as usize) * fb_stride;
+                        let mask_row = (py as usize) * fb_w;
+                        for px in dx0..dx1 {
+                            let sx = (px - gx) as usize;
+                            // SAFETY: sy < cached.h, sx < cached.w, py < fh, px < fw
+                            unsafe {
+                                let mut cov = *cached_alpha.get_unchecked(src_row + sx) as u32;
+                                if cov == 0 {
+                                    continue;
+                                }
+                                if let Some(mdata) = mask_data {
+                                    let mi = mask_row + (px as usize);
+                                    let mc = *mdata.get_unchecked(mi) as u32;
+                                    if mc == 0 {
+                                        continue;
+                                    }
+                                    if mc < 255 {
+                                        cov = div255(cov * mc);
+                                        if cov == 0 {
+                                            continue;
+                                        }
+                                    }
+                                }
+                                let eff_a = if a32 == 255 { cov } else { div255(cov * a32) };
+                                if eff_a == 0 {
+                                    continue;
+                                }
+                                let di = dst_row + (px as usize) * 4;
+                                let d = dst_buf.get_unchecked_mut(di..di + 4);
+                                if eff_a == 255 {
+                                    d[0] = r;
+                                    d[1] = g;
+                                    d[2] = b;
+                                    d[3] = 255;
+                                } else {
+                                    let sr = div255(r32 * eff_a);
+                                    let sg = div255(g32 * eff_a);
+                                    let sb = div255(b32 * eff_a);
+                                    let inv = 255 - eff_a;
+                                    d[0] = (sr + div255(d[0] as u32 * inv)).min(255) as u8;
+                                    d[1] = (sg + div255(d[1] as u32 * inv)).min(255) as u8;
+                                    d[2] = (sb + div255(d[2] as u32 * inv)).min(255) as u8;
+                                    d[3] = (eff_a + div255(d[3] as u32 * inv)).min(255) as u8;
+                                }
                             }
                         }
                     }
@@ -2209,16 +2396,79 @@ impl PaintScene for TinySkiaPainter {
         let dest_x = coeffs[4] as f32;
         let dest_y = coeffs[5] as f32;
 
+        // Rotated, skewed, flipped (negative scale), or semi-transparent sampler images:
+        // delegate to tiny-skia's affine Pixmap blitter for exact geometry + AA clip masks.
+        let is_non_axis_aligned = coeffs[1].abs() > 1e-4
+            || coeffs[2].abs() > 1e-4
+            || scale_x <= 0.0
+            || scale_y <= 0.0
+            || (image.sampler.alpha - 1.0).abs() > 1e-4;
+        if is_non_axis_aligned {
+            let src_rect = Rect::new(0.0, 0.0, image_width as f64, image_height as f64);
+            let p0 = transform * kurbo::Point::new(src_rect.x0, src_rect.y0);
+            let p1 = transform * kurbo::Point::new(src_rect.x1, src_rect.y0);
+            let p2 = transform * kurbo::Point::new(src_rect.x0, src_rect.y1);
+            let p3 = transform * kurbo::Point::new(src_rect.x1, src_rect.y1);
+            let bounds = Rect::new(
+                p0.x.min(p1.x).min(p2.x).min(p3.x),
+                p0.y.min(p1.y).min(p2.y).min(p3.y),
+                p0.x.max(p1.x).max(p2.x).max(p3.x),
+                p0.y.max(p1.y).max(p2.y).max(p3.y),
+            );
+            if self.is_culled(bounds) {
+                return;
+            }
+            self.mark_dirty(bounds);
+            let clip_mask = self.clip_mask_for(bounds);
+            let byte_len = (image_width as usize) * (image_height as usize) * 4;
+            let mut premul = vec![0u8; byte_len];
+            for (dst, src) in premul
+                .chunks_exact_mut(4)
+                .zip(source_pixels[..byte_len].chunks_exact(4))
+            {
+                let a = src[3] as u32;
+                if a == 255 {
+                    dst.copy_from_slice(src);
+                } else if a > 0 {
+                    dst[0] = div255(src[0] as u32 * a) as u8;
+                    dst[1] = div255(src[1] as u32 * a) as u8;
+                    dst[2] = div255(src[2] as u32 * a) as u8;
+                    dst[3] = src[3];
+                }
+            }
+            if let Some(size) = tiny_skia::IntSize::from_wh(image_width, image_height)
+                && let Some(pm) = Pixmap::from_vec(premul, size)
+            {
+                let paint = tiny_skia::PixmapPaint {
+                    opacity: image.sampler.alpha.clamp(0.0, 1.0),
+                    quality: match image.sampler.quality {
+                        peniko::ImageQuality::Low => tiny_skia::FilterQuality::Nearest,
+                        _ => tiny_skia::FilterQuality::Bilinear,
+                    },
+                    ..Default::default()
+                };
+                self.pixmap.draw_pixmap(
+                    0,
+                    0,
+                    pm.as_ref(),
+                    &paint,
+                    affine_to_transform(transform),
+                    clip_mask.as_deref(),
+                );
+            }
+            return;
+        }
+
         // Destination rectangle dimensions (the scaled image size on screen)
         let dest_width = (image_width as f32 * scale_x).max(1.0);
         let dest_height = (image_height as f32 * scale_y).max(1.0);
 
         let framebuffer_width = self.pixmap.width() as i32;
         let framebuffer_height = self.pixmap.height() as i32;
-        let dest_x_i = dest_x as i32;
-        let dest_y_i = dest_y as i32;
-        let dest_w_i = dest_width as i32;
-        let dest_h_i = dest_height as i32;
+        let dest_x_i = dest_x.floor() as i32;
+        let dest_y_i = dest_y.floor() as i32;
+        let dest_w_i = dest_width.round() as i32;
+        let dest_h_i = dest_height.round() as i32;
 
         let bounds = Rect::new(
             dest_x as f64,
@@ -2313,8 +2563,10 @@ impl PaintScene for TinySkiaPainter {
         let max_src_col = image_width - 1;
         let max_src_row = image_height - 1;
 
-        // Precompute source X byte offsets once for all rows (eliminates per-pixel float math)
-        let mut src_x_bytes = Vec::with_capacity(span_cols);
+        // Precompute source X byte offsets once for all rows (reusing scratch buffer)
+        let mut src_x_bytes = std::mem::take(&mut self.scratch_src_x);
+        src_x_bytes.clear();
+        src_x_bytes.reserve(span_cols);
         for px in min_px_x..max_px_x {
             let col = (px - dest_x_i) as f32;
             let src_col = ((col * sample_ratio_x) as u32).min(max_src_col) as usize;
@@ -2331,18 +2583,24 @@ impl PaintScene for TinySkiaPainter {
                 let mask_row_base = (py as usize) * fb_w + (min_px_x as usize);
                 for (i, &sx) in src_x_bytes.iter().enumerate() {
                     let mi = mask_row_base + i;
-                    if mi < mdata.len() && mdata[mi] == 0 {
+                    // SAFETY: py < fb_h, min_px_x + i < fb_w so mi < fb_w * fb_h == mdata.len()
+                    let mc = unsafe { *mdata.get_unchecked(mi) } as u32;
+                    if mc == 0 {
                         continue;
                     }
                     let si = src_row_base + sx;
                     let di = dst_row_base + i * 4;
                     // SAFETY: src_row <= max_src_row, sx <= max_src_col*4, py < fb_h, min_px_x+i < fb_w
                     unsafe {
-                        let sa = *source_pixels.get_unchecked(si + 3);
+                        let sa = *source_pixels.get_unchecked(si + 3) as u32;
                         if sa == 0 {
                             continue;
                         }
-                        if sa == 255 {
+                        let eff_a = if mc == 255 { sa } else { div255(sa * mc) };
+                        if eff_a == 0 {
+                            continue;
+                        }
+                        if eff_a == 255 {
                             framebuffer
                                 .get_unchecked_mut(di..di + 4)
                                 .copy_from_slice(source_pixels.get_unchecked(si..si + 4));
@@ -2355,7 +2613,7 @@ impl PaintScene for TinySkiaPainter {
                                 sr,
                                 sg,
                                 sb,
-                                sa,
+                                eff_a as u8,
                             );
                         }
                     }
@@ -2390,6 +2648,7 @@ impl PaintScene for TinySkiaPainter {
                 }
             }
         }
+        self.scratch_src_x = src_x_bytes;
     }
 
     /// Draw a box shadow: the (rounded) box filled with the shadow colour and
@@ -2659,7 +2918,9 @@ impl TinySkiaPainter {
         let fb_row_stride = fb_w * 4;
 
         let span_cols = (max_px_x - min_px_x) as usize;
-        let mut src_x_bytes = Vec::with_capacity(span_cols);
+        let mut src_x_bytes = std::mem::take(&mut self.scratch_src_x);
+        src_x_bytes.clear();
+        src_x_bytes.reserve(span_cols);
         for px in min_px_x..max_px_x {
             let u = (px - dest_x_i) as f32 * inv_sx;
             let src_col = if wrap_x {
@@ -2734,6 +2995,7 @@ impl TinySkiaPainter {
                 }
             }
         }
+        self.scratch_src_x = src_x_bytes;
     }
 }
 
@@ -2848,6 +3110,22 @@ pub trait CachedFramePresenter {
     fn present_cached(&mut self) -> bool {
         false
     }
+
+    /// Partial-damage repaint preserving pixels outside `damage = (x0, y0, x1, y1)`.
+    /// When `preserve` is `true`, existing pixels inside `damage` are also kept (for
+    /// opaque `<canvas>` + overlay repaints). Returns `false` if no cached frame is
+    /// available and the caller should perform a full `render` instead.
+    fn render_damage<F: FnOnce(&mut <Self as WindowRenderer>::ScenePainter<'_>)>(
+        &mut self,
+        _damage: (f64, f64, f64, f64),
+        _preserve: bool,
+        _draw_fn: F,
+    ) -> bool
+    where
+        Self: WindowRenderer,
+    {
+        false
+    }
 }
 
 /// Window renderer that uses [`TinySkiaPainter`] for CPU rasterization and
@@ -2871,6 +3149,13 @@ pub struct TinySkiaWindowRenderer {
 }
 
 /// Convert RGBA8 (`tiny-skia`) straight into softbuffer's `0x00RRGGBB` (`u32`) buffer,
+#[inline(always)]
+fn pack_rgba_to_bgr0(p: &[u8]) -> u32 {
+    let w = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+    ((w & 0x00FF_00FF).rotate_left(16)) | (w & 0x0000_FF00)
+}
+
+/// Fast single-pass RGBA8 -> BGR0 (softbuffer 0RGB) blitter for all 4 display rotations,
 /// eliminating the intermediate `cached_bgr0` full-frame copy and using 16x16 cache-blocked
 /// tiling for 90°/270° rotated panels.
 fn blit_rgba_to_bgr0(
@@ -2881,18 +3166,28 @@ fn blit_rgba_to_bgr0(
     stride: usize,
     rotation: u8,
 ) {
-    #[inline(always)]
-    fn pack(p: &[u8]) -> u32 {
-        let word = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
-        (word & 0x0000_FF00) | ((word & 0x0000_00FF) << 16) | ((word & 0x00FF_0000) >> 16)
-    }
-
     let len = dst.len();
     match rotation {
         0 => {
-            let pixel_count = len.min(lw * lh);
-            for (out, chunk) in dst[..pixel_count].iter_mut().zip(rgba_pixels.chunks_exact(4)) {
-                *out = pack(chunk);
+            if stride == lw {
+                let pixel_count = len.min(lw * lh);
+                let (src_px, _) = rgba_pixels[..pixel_count * 4].as_chunks::<4>();
+                for (out, p) in dst[..pixel_count].iter_mut().zip(src_px.iter()) {
+                    *out = pack_rgba_to_bgr0(p);
+                }
+            } else {
+                for y in 0..lh {
+                    let dst_row_start = y * stride;
+                    if dst_row_start + lw > len {
+                        break;
+                    }
+                    let src_row = &rgba_pixels[y * lw * 4..(y + 1) * lw * 4];
+                    let (src_px, _) = src_row.as_chunks::<4>();
+                    let dst_row = &mut dst[dst_row_start..dst_row_start + lw];
+                    for (out, p) in dst_row.iter_mut().zip(src_px.iter()) {
+                        *out = pack_rgba_to_bgr0(p);
+                    }
+                }
             }
         }
         2 => {
@@ -2906,7 +3201,7 @@ fn blit_rgba_to_bgr0(
                 let src_row = &rgba_pixels[y * lw * 4..(y + 1) * lw * 4];
                 let dst_row = &mut dst[dst_row_start..dst_row_start + lw];
                 for (x, chunk) in src_row.chunks_exact(4).enumerate() {
-                    dst_row[lw - 1 - x] = pack(chunk);
+                    dst_row[lw - 1 - x] = pack_rgba_to_bgr0(chunk);
                 }
             }
         }
@@ -2925,7 +3220,7 @@ fn blit_rgba_to_bgr0(
                         for (dx, chunk) in src_row.chunks_exact(4).enumerate() {
                             let at = (x0 + dx) * stride + px;
                             if at < len {
-                                dst[at] = pack(chunk);
+                                dst[at] = pack_rgba_to_bgr0(chunk);
                             }
                         }
                     }
@@ -2950,7 +3245,7 @@ fn blit_rgba_to_bgr0(
                             let py = lw - 1 - (x0 + dx);
                             let at = py * stride + px;
                             if at < len {
-                                dst[at] = pack(chunk);
+                                dst[at] = pack_rgba_to_bgr0(chunk);
                             }
                         }
                     }
@@ -2958,6 +3253,37 @@ fn blit_rgba_to_bgr0(
                 }
                 y0 = y1;
             }
+        }
+    }
+}
+
+/// Swizzle only the damaged rectangle `[x0..x1, y0..y1]` into an unrotated softbuffer.
+#[allow(clippy::too_many_arguments)]
+fn blit_rgba_to_bgr0_rect(
+    rgba_pixels: &[u8],
+    lw: usize,
+    dst: &mut [u32],
+    stride: usize,
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+) {
+    let cols = x1.saturating_sub(x0);
+    if cols == 0 {
+        return;
+    }
+    let len = dst.len();
+    for y in y0..y1 {
+        let dst_start = y * stride + x0;
+        if dst_start + cols > len {
+            break;
+        }
+        let src_start = (y * lw + x0) * 4;
+        let (src_px, _) = rgba_pixels[src_start..src_start + cols * 4].as_chunks::<4>();
+        let dst_row = &mut dst[dst_start..dst_start + cols];
+        for (out, p) in dst_row.iter_mut().zip(src_px.iter()) {
+            *out = pack_rgba_to_bgr0(p);
         }
     }
 }
@@ -2994,16 +3320,93 @@ impl CachedFramePresenter for TinySkiaWindowRenderer {
             return false;
         };
         let (rotation, _, _) = screen_transform();
-        let (surf_w, _) = surface_size(self.width, self.height);
-        blit_rgba_to_bgr0(
-            self.painter.pixmap.data(),
-            self.width as usize,
-            self.height as usize,
-            &mut buffer,
-            surf_w.get() as usize,
-            rotation,
-        );
+        // When the OS retained the previous backbuffer (`age() == 1`) and rotation
+        // hasn't changed, skip re-swizzling the entire framebuffer (0 bytes touched).
+        if buffer.age() != 1 || rotation != self.last_rotation {
+            let (surf_w, _) = surface_size(self.width, self.height);
+            blit_rgba_to_bgr0(
+                self.painter.pixmap.data(),
+                self.width as usize,
+                self.height as usize,
+                &mut buffer,
+                surf_w.get() as usize,
+                rotation,
+            );
+            self.last_rotation = rotation;
+        }
         let _ = buffer.present();
+        true
+    }
+
+    fn render_damage<F: FnOnce(&mut <Self as WindowRenderer>::ScenePainter<'_>)>(
+        &mut self,
+        damage: (f64, f64, f64, f64),
+        preserve: bool,
+        draw_fn: F,
+    ) -> bool
+    where
+        Self: WindowRenderer,
+    {
+        if !self.has_cached_frame {
+            return false;
+        }
+        if preserve {
+            self.painter.reset_damage_preserve(damage.0, damage.1, damage.2, damage.3);
+        } else {
+            self.painter.reset_damage(damage.0, damage.1, damage.2, damage.3);
+        }
+        draw_fn(&mut self.painter);
+
+        let Some(ref mut surface) = self.surface else {
+            return true;
+        };
+        let Ok(mut buffer) = surface.buffer_mut() else {
+            return true;
+        };
+        let (rotation, _, _) = screen_transform();
+        let (surf_w, _) = surface_size(self.width, self.height);
+        let ix0 = (damage.0.floor() as i32).clamp(0, self.width as i32) as usize;
+        let iy0 = (damage.1.floor() as i32).clamp(0, self.height as i32) as usize;
+        let ix1 = (damage.2.ceil() as i32).clamp(0, self.width as i32) as usize;
+        let iy1 = (damage.3.ceil() as i32).clamp(0, self.height as i32) as usize;
+
+        if rotation == 0
+            && rotation == self.last_rotation
+            && buffer.age() == 1
+            && ix1 > ix0
+            && iy1 > iy0
+            && let Some(dw) = NonZeroU32::new((ix1 - ix0) as u32)
+            && let Some(dh) = NonZeroU32::new((iy1 - iy0) as u32)
+        {
+            blit_rgba_to_bgr0_rect(
+                self.painter.pixmap.data(),
+                self.width as usize,
+                &mut buffer,
+                surf_w.get() as usize,
+                ix0,
+                iy0,
+                ix1,
+                iy1,
+            );
+            let rect = softbuffer::Rect {
+                x: ix0 as u32,
+                y: iy0 as u32,
+                width: dw,
+                height: dh,
+            };
+            let _ = buffer.present_with_damage(&[rect]);
+        } else {
+            blit_rgba_to_bgr0(
+                self.painter.pixmap.data(),
+                self.width as usize,
+                self.height as usize,
+                &mut buffer,
+                surf_w.get() as usize,
+                rotation,
+            );
+            self.last_rotation = rotation;
+            let _ = buffer.present();
+        }
         true
     }
 }
@@ -3020,8 +3423,16 @@ impl WindowRenderer for TinySkiaWindowRenderer {
         self.has_cached_frame = false;
         self.painter.resize(width, height);
 
-        let ctx = softbuffer::Context::new(window.clone()).unwrap();
-        let mut surface = softbuffer::Surface::new(&ctx, window).unwrap();
+        let Ok(ctx) = softbuffer::Context::new(window.clone()) else {
+            self.surface = None;
+            self.context = None;
+            return;
+        };
+        let Ok(mut surface) = softbuffer::Surface::new(&ctx, window) else {
+            self.surface = None;
+            self.context = None;
+            return;
+        };
         let (w, h) = surface_size(width, height);
         let _ = surface.resize(w, h);
 

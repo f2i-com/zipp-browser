@@ -266,14 +266,39 @@ fn apply_patches(doc: &mut BaseDocument, patches: Vec<crate::DomPatch>) -> bool 
                 let Some(&node_id) = nodes.get(&flid) else {
                     continue;
                 };
+                // Remove old descendant flids incrementally before replacing children.
+                if let Some(root) = doc.nodes.get(node_id) {
+                    let mut stack: Vec<usize> = root.children.clone();
+                    while let Some(cid) = stack.pop() {
+                        if let Some(child) = doc.nodes.get(cid) {
+                            if let Some(old_flid) = child
+                                .attr(flid_attr.clone())
+                                .and_then(|v| v.parse::<u32>().ok())
+                                && nodes.get(&old_flid) == Some(&cid)
+                            {
+                                nodes.remove(&old_flid);
+                            }
+                            stack.extend_from_slice(&child.children);
+                        }
+                    }
+                }
                 replace_children(doc, node_id, &html);
                 remade = true;
-                // The ids of the subtree's nodes changed.
-                nodes = doc
-                    .nodes
-                    .iter()
-                    .filter_map(|(id, n)| Some((n.attr(flid_attr.clone())?.parse().ok()?, id)))
-                    .collect();
+                // Insert only the newly created subtree's flids instead of rescanning the entire document.
+                if let Some(root) = doc.nodes.get(node_id) {
+                    let mut stack: Vec<usize> = root.children.clone();
+                    while let Some(cid) = stack.pop() {
+                        if let Some(child) = doc.nodes.get(cid) {
+                            if let Some(new_flid) = child
+                                .attr(flid_attr.clone())
+                                .and_then(|v| v.parse::<u32>().ok())
+                            {
+                                nodes.insert(new_flid, cid);
+                            }
+                            stack.extend_from_slice(&child.children);
+                        }
+                    }
+                }
             }
         }
     }
@@ -289,28 +314,6 @@ fn replace_children(doc: &mut BaseDocument, node_id: usize, html: &str) {
     // back once its node is rebuilt: a page that re-renders
     // every frame would otherwise lose it at once (a game's
     // canvas, reading the arrow keys).
-    let focused = doc
-        .focus_node_id
-        .and_then(|id| doc.get_node(id))
-        .and_then(|n| {
-            let attr = |name: &str| n.attr(markup5ever::LocalName::from(name)).map(str::to_string);
-            attr("data-flid")
-                .map(|flid| format!("[data-flid=\"{flid}\"]"))
-                .or_else(|| attr("id").map(|id| format!("#{id}")))
-        });
-    // And how far each scrolled element was scrolled -- a
-    // console following its output, an editor -- or every
-    // re-render sent them all back to the top.
-    // A focused text field keeps its editor -- the caret, the
-    // selection -- when the re-render gives it the same text:
-    // typing re-renders the page, and the caret went back to
-    // the start with every key.
-    //
-    // Only a field inside what is replaced: another one is not rebuilt, and
-    // has nothing to keep. Taken from every focused field, an editor ahead of
-    // its `value` attribute (a key typed in the same batch as this change)
-    // was not given back, and the desktop's taskbar refreshing on its timer
-    // sent the terminal's caret to the start of the line in mid-word.
     let is_replaced = |doc: &BaseDocument, id: usize| {
         let mut at = doc.get_node(id).and_then(|n| n.parent);
         while let Some(parent) = at {
@@ -321,6 +324,16 @@ fn replace_children(doc: &mut BaseDocument, node_id: usize, html: &str) {
         }
         false
     };
+    let focused = doc
+        .focus_node_id
+        .filter(|&id| is_replaced(doc, id))
+        .and_then(|id| doc.get_node(id))
+        .and_then(|n| {
+            let attr = |name: &str| n.attr(markup5ever::LocalName::from(name)).map(str::to_string);
+            attr("data-flid")
+                .map(|flid| format!("[data-flid=\"{flid}\"]"))
+                .or_else(|| attr("id").map(|id| format!("[id=\"{id}\"]")))
+        });
     let focused_editor = doc.focus_node_id.filter(|&id| is_replaced(doc, id)).and_then(|id| {
         let el = doc.nodes.get_mut(id)?.element_data_mut()?;
         el.text_input_data()?;
@@ -359,12 +372,24 @@ fn replace_children(doc: &mut BaseDocument, node_id: usize, html: &str) {
         }
     }
     let flid_attr = markup5ever::LocalName::from("data-flid");
-    let scrolled: Vec<(String, crate::Point<f64>)> = doc
-        .nodes
-        .iter()
-        .filter(|(_, n)| n.scroll_offset.x != 0.0 || n.scroll_offset.y != 0.0)
-        .filter_map(|(_, n)| Some((n.attr(flid_attr.clone())?.to_string(), n.scroll_offset)))
-        .collect();
+    // Only scan descendants of `node_id` (not the entire slab) for preserved scroll offsets.
+    let mut scrolled: Vec<(String, crate::Point<f64>)> = Vec::new();
+    {
+        let mut stack: Vec<usize> = doc
+            .get_node(node_id)
+            .map(|n| n.children.clone())
+            .unwrap_or_default();
+        while let Some(cid) = stack.pop() {
+            if let Some(n) = doc.get_node(cid) {
+                if (n.scroll_offset.x != 0.0 || n.scroll_offset.y != 0.0)
+                    && let Some(flid) = n.attr(flid_attr.clone())
+                {
+                    scrolled.push((flid.to_string(), n.scroll_offset));
+                }
+                stack.extend_from_slice(&n.children);
+            }
+        }
+    }
     let mut mutator = crate::DocumentMutator::new(doc);
     mutator.set_inner_html(node_id, html);
     drop(mutator);
@@ -392,14 +417,21 @@ fn replace_children(doc: &mut BaseDocument, node_id: usize, html: &str) {
     if !scrolled.is_empty() {
         let mut by_flid: std::collections::HashMap<&str, crate::Point<f64>> =
             scrolled.iter().map(|(k, v)| (k.as_str(), *v)).collect();
-        for (_, node) in doc.nodes.iter_mut() {
-            if let Some(flid) = node.attr(flid_attr.clone())
-                && let Some(offset) = by_flid.remove(flid)
-            {
-                node.scroll_offset = offset;
-                if by_flid.is_empty() {
-                    break;
+        let mut stack: Vec<usize> = doc
+            .get_node(node_id)
+            .map(|n| n.children.clone())
+            .unwrap_or_default();
+        while let Some(cid) = stack.pop() {
+            if let Some(node) = doc.get_node_mut(cid) {
+                if let Some(flid) = node.attr(flid_attr.clone())
+                    && let Some(offset) = by_flid.remove(flid)
+                {
+                    node.scroll_offset = offset;
+                    if by_flid.is_empty() {
+                        break;
+                    }
                 }
+                stack.extend_from_slice(&node.children);
             }
         }
     }

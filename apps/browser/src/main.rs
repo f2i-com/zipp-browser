@@ -117,19 +117,20 @@ lazy_static::lazy_static! {
     /// generation and post-redirect final URL at fetch time so any login/logout/cookie
     /// change automatically invalidates stale HTML snapshots. Bounded to 24 entries.
     static ref PAGE_CACHE: Mutex<HashMap<String, (u64, String, String)>> = Mutex::new(HashMap::new());
-    /// Shared blocking HTTP client -- reused across all fetch() calls to
-    /// take advantage of connection pooling and avoid per-request TLS setup.
-    /// For what a page asks of another site: the same, with no cookies, as a
-    /// page does not get to act as the person on a site it is not.
+    /// Shared blocking HTTP clients -- unified across desktop, mobile, and
+    /// custom User-Agent modes so warm HTTP/2 connections are never split across
+    /// per-UA pools. The active `User-Agent` header is attached dynamically per
+    /// request via [`active_user_agent()`].
     static ref ANONYMOUS_CLIENT: reqwest::blocking::Client = reqwest::blocking::Client::builder()
         .redirect(reqwest::redirect::Policy::limited(10))
         .connect_timeout(std::time::Duration::from_secs(15))
         .timeout(std::time::Duration::from_secs(60))
         .tcp_nodelay(true)
+        .tcp_keepalive(Some(std::time::Duration::from_secs(60)))
+        .http2_adaptive_window(true)
         .pool_max_idle_per_host(16)
         .pool_idle_timeout(std::time::Duration::from_secs(90))
         .danger_accept_invalid_certs(accept_invalid_certs())
-        .user_agent(USER_AGENT)
         .build()
         .expect("http client");
     static ref HTTP_CLIENT: reqwest::blocking::Client = reqwest::blocking::Client::builder()
@@ -137,12 +138,13 @@ lazy_static::lazy_static! {
         .connect_timeout(std::time::Duration::from_secs(15))
         .timeout(std::time::Duration::from_secs(60))
         .tcp_nodelay(true)
+        .tcp_keepalive(Some(std::time::Duration::from_secs(60)))
+        .http2_adaptive_window(true)
         .pool_max_idle_per_host(16)
         .pool_idle_timeout(std::time::Duration::from_secs(90))
         // A proxy on the path that signs what it passes on is told apart by
         // asking for it (`ZIPP_ACCEPT_INVALID_CERTS=1`), not by trusting anyone.
         .danger_accept_invalid_certs(accept_invalid_certs())
-        .user_agent(USER_AGENT)
         // Every `fetch()` the page's JS makes goes through this client. Without
         // a cookie store it discarded every `Set-Cookie` the server sent, so a
         // login POST succeeded and the session it established was thrown away
@@ -154,39 +156,21 @@ lazy_static::lazy_static! {
         .cookie_provider(zipp_shell::cookies::jar())
         .build()
         .expect("failed to build HTTP client");
-    static ref ANONYMOUS_MOBILE_CLIENT: reqwest::blocking::Client = reqwest::blocking::Client::builder()
-        .redirect(reqwest::redirect::Policy::limited(10))
-        .connect_timeout(std::time::Duration::from_secs(15))
-        .timeout(std::time::Duration::from_secs(60))
-        .tcp_nodelay(true)
-        .pool_max_idle_per_host(16)
-        .pool_idle_timeout(std::time::Duration::from_secs(90))
-        .danger_accept_invalid_certs(accept_invalid_certs())
-        .user_agent(MOBILE_USER_AGENT)
-        .build()
-        .expect("mobile http client");
-    static ref MOBILE_HTTP_CLIENT: reqwest::blocking::Client = reqwest::blocking::Client::builder()
-        .redirect(reqwest::redirect::Policy::limited(10))
-        .connect_timeout(std::time::Duration::from_secs(15))
-        .timeout(std::time::Duration::from_secs(60))
-        .tcp_nodelay(true)
-        .pool_max_idle_per_host(16)
-        .pool_idle_timeout(std::time::Duration::from_secs(90))
-        .danger_accept_invalid_certs(accept_invalid_certs())
-        .user_agent(MOBILE_USER_AGENT)
-        .cookie_provider(zipp_shell::cookies::jar())
-        .build()
-        .expect("failed to build mobile HTTP client");
 }
 
-/// Active HTTP client matching Desktop vs Mobile View (`--mobile` / toolbar toggle).
+/// Shared cookie-aware HTTP/2 client (attach [`active_user_agent()`] per request).
 pub(crate) fn http_client() -> &'static reqwest::blocking::Client {
-    if is_mobile_view() { &MOBILE_HTTP_CLIENT } else { &HTTP_CLIENT }
+    &HTTP_CLIENT
 }
 
-/// Active anonymous (cookie-free) HTTP client matching Desktop vs Mobile View.
+/// Shared anonymous (cookie-free) HTTP/2 client (attach [`active_user_agent()`] per request).
 pub(crate) fn anonymous_http_client() -> &'static reqwest::blocking::Client {
-    if is_mobile_view() { &ANONYMOUS_MOBILE_CLIENT } else { &ANONYMOUS_CLIENT }
+    &ANONYMOUS_CLIENT
+}
+
+/// Currently active User-Agent string (configured preset/custom, `--user-agent`, or mobile/desktop default).
+pub(crate) fn active_user_agent() -> String {
+    settings::effective_user_agent(is_mobile_view())
 }
 
 /// Default desktop viewport (logical CSS pixels).
@@ -209,7 +193,7 @@ pub(crate) fn is_mobile_view() -> bool {
 /// Toggle between Desktop (`1280×800`) and Mobile (`412×915`) viewports at runtime.
 pub(crate) fn toggle_mobile_view() -> (bool, (u32, u32)) {
     let now_mobile = !MOBILE_VIEW.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
-    zipp_shell::cache::set_mobile_ua(now_mobile);
+    settings::sync_user_agent_runtime();
     let target = if now_mobile { MOBILE_WINDOW_SIZE } else { INITIAL_WINDOW_SIZE };
     if let Some(proxy) = SHELL_PROXY.get() {
         proxy.send_event(zipp_shell::ShellEvent::ResizeWindow {
@@ -330,6 +314,7 @@ enum CliAction {
         clear_cache: bool,
         clear_data: bool,
         no_cache: bool,
+        user_agent: Option<String>,
     },
     Reftest { pairs: String, results: String },
     Run {
@@ -343,6 +328,7 @@ enum CliAction {
         clear_cache: bool,
         clear_data: bool,
         no_cache: bool,
+        user_agent: Option<String>,
     },
 }
 
@@ -355,6 +341,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
     let mut clear_cache = false;
     let mut clear_data = false;
     let mut no_cache = false;
+    let mut user_agent: Option<String> = None;
     let mut screenshot_mode = false;
     let mut positional: Vec<String> = Vec::new();
     let mut i = 0;
@@ -420,6 +407,17 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
                 no_cache = true;
                 i += 1;
             }
+            "--user-agent" => {
+                let raw = args.get(i + 1).ok_or("--user-agent requires a value (preset name like firefox/chrome/safari/edge or custom string)")?;
+                let resolved = settings::preset_user_agent(raw)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| settings::sanitize_user_agent(raw));
+                if resolved.is_empty() {
+                    return Err("--user-agent value cannot be empty".to_string());
+                }
+                user_agent = Some(resolved);
+                i += 2;
+            }
             "--screenshot" => {
                 screenshot_mode = true;
                 i += 1;
@@ -448,10 +446,11 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
             clear_cache,
             clear_data,
             no_cache,
+            user_agent,
         });
     }
 
-    if positional.is_empty() && !mobile && !incognito && !kiosk && !app && custom_viewport.is_none() {
+    if positional.is_empty() && !mobile && !incognito && !kiosk && !app && custom_viewport.is_none() && user_agent.is_none() {
         if clear_data {
             return Ok(CliAction::ClearDataOnly);
         }
@@ -477,6 +476,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
         clear_cache,
         clear_data,
         no_cache,
+        user_agent,
     })
 }
 
@@ -494,6 +494,7 @@ fn print_usage() {
          \x20 --portable            Store settings, cookies, history, and cache in ./data next to the executable\n\
          \x20 --mobile              Open in Mobile View (412x915 Pixel 9a logical viewport + mobile UA/touch)\n\
          \x20 --viewport <WxH>      Set initial logical viewport size (e.g. 390x844, 1440x900)\n\
+         \x20 --user-agent <UA>     Override User-Agent (preset: firefox, chrome, safari, edge, mobile, or custom string)\n\
          \x20 --app                 Chromeless application window (restricted local file access)\n\
          \x20 --kiosk               Full-screen DRM/KMS mode (Linux only)\n\
          \x20 --clear-cache         Clear persistent HTTP/asset disk cache (exits if no URL given)\n\
@@ -668,7 +669,7 @@ fn main() {
             let ok = run_js_suite("COMPAT", include_str!("js_compat_tests.js"), 20);
             std::process::exit(if ok { 0 } else { 1 });
         }
-        CliAction::Screenshot { out, url, width, height, mobile, incognito, no_chrome, clear_cache, clear_data, no_cache } => {
+        CliAction::Screenshot { out, url, width, height, mobile, incognito, no_chrome, clear_cache, clear_data, no_cache, user_agent } => {
             if incognito {
                 zipp_shell::profile::set_incognito(true);
             }
@@ -677,10 +678,12 @@ fn main() {
             } else if clear_cache {
                 clear_browser_cache();
             }
-            settings::apply_runtime(no_cache);
             if mobile {
                 MOBILE_VIEW.store(true, std::sync::atomic::Ordering::Relaxed);
-                zipp_shell::cache::set_mobile_ua(true);
+            }
+            settings::apply_runtime(no_cache);
+            if user_agent.is_some() {
+                settings::set_cli_user_agent(user_agent);
             }
             if no_chrome {
                 NO_CHROME.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -694,7 +697,7 @@ fn main() {
             save_profile();
             std::process::exit(if ok { 0 } else { 1 });
         }
-        CliAction::Run { url, mobile, incognito, viewport, kiosk, app, app_files, clear_cache, clear_data, no_cache } => {
+        CliAction::Run { url, mobile, incognito, viewport, kiosk, app, app_files, clear_cache, clear_data, no_cache, user_agent } => {
             if incognito {
                 zipp_shell::profile::set_incognito(true);
             }
@@ -703,14 +706,20 @@ fn main() {
             } else if clear_cache {
                 clear_browser_cache();
             }
+            if mobile {
+                MOBILE_VIEW.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             settings::apply_runtime(no_cache);
+            if user_agent.is_some() {
+                settings::set_cli_user_agent(user_agent);
+            }
             (url, mobile, viewport, kiosk, app, app_files)
         }
     };
 
     if mobile {
         MOBILE_VIEW.store(true, std::sync::atomic::Ordering::Relaxed);
-        zipp_shell::cache::set_mobile_ua(true);
+        settings::sync_user_agent_runtime();
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -1232,7 +1241,11 @@ fn app_icon(big: bool) -> Option<winit::icon::Icon> {
 }
 
 fn load_fonts() -> FontContext {
+    // Keep the template Collection unshared so each document clones a clean
+    // baseline (without cross-navigation `@font-face` leakage) and calls
+    // `make_shared()` for its own Rayon worker pool inside `BaseDocument::new`.
     let mut font_ctx = FontContext::default();
+    font_ctx.source_cache.make_shared();
 
     // Fonts are compiled in, not read from disk. This used to be a hardcoded
     // list of `C:\Windows\Fonts\*.ttf` paths, which tied text rendering to
@@ -1243,6 +1256,12 @@ fn load_fonts() -> FontContext {
     font_ctx
         .collection
         .register_fonts(Blob::new(Arc::new(zipp_dom::BULLET_FONT) as _), None);
+
+    // Pre-warm common system font family lookups off the main thread so initial
+    // parallel Parley shaping does not contend on cold OS font-enumeration locks.
+    for family in ["Segoe UI", "Arial", "Consolas", "Times New Roman", "Liberation Sans"] {
+        let _ = font_ctx.collection.family_id(family);
+    }
 
     font_ctx
 }
@@ -1297,7 +1316,10 @@ fn fetch(url: &str) -> Result<String, String> {
         zipp_shell::cache::Lookup::Miss => None,
     };
 
-    let mut req = http_client().get(url);
+    let ua = active_user_agent();
+    let mut req = http_client()
+        .get(url)
+        .header(reqwest::header::USER_AGENT, ua.as_str());
     if let Some(ref prev) = revalidate {
         if let Some(ref etag) = prev.etag {
             req = req.header(reqwest::header::IF_NONE_MATCH, etag.as_str());
@@ -2184,7 +2206,10 @@ pub(crate) fn fetch_media_bytes(url: &str) -> Option<(String, Vec<u8>)> {
         zipp_shell::cache::Lookup::Revalidate(entry) => Some(entry),
         _ => None,
     };
-    let mut req = http_client().get(url);
+    let ua = active_user_agent();
+    let mut req = http_client()
+        .get(url)
+        .header(reqwest::header::USER_AGENT, ua.as_str());
     if let Some(ref prev) = revalidate {
         if let Some(ref etag) = prev.etag {
             req = req.header(reqwest::header::IF_NONE_MATCH, etag.as_str());
@@ -2266,7 +2291,10 @@ fn fetch_bytes_with_mime(url: &str, creds: CredentialsMode) -> Result<(u16, Stri
         None
     };
 
-    let mut req = client_for_page(url, creds).get(url);
+    let ua = active_user_agent();
+    let mut req = client_for_page(url, creds)
+        .get(url)
+        .header(reqwest::header::USER_AGENT, ua.as_str());
     if let Some(ref origin) = page_origin {
         req = req.header("Origin", origin.as_str());
     }
@@ -2399,8 +2427,10 @@ fn cors_preflight(
             req_headers.push(low);
         }
     }
+    let ua = active_user_agent();
     let mut preflight = anonymous_http_client()
         .request(reqwest::Method::OPTIONS, url)
+        .header(reqwest::header::USER_AGENT, ua.as_str())
         .header("Origin", origin)
         .header("Access-Control-Request-Method", method);
     if !req_headers.is_empty() {
@@ -2674,8 +2704,10 @@ fn browser_host_call_ctx(ctx: &mut dyn HostCtx, kind: &str, args: &[String]) -> 
             let (status, mime, bytes) = match &foreign {
                 None => fetch_bytes_with_mime(&url, creds)?,
                 Some(origin) => {
+                    let ua = active_user_agent();
                     let resp = client_for_page(&url, creds)
                         .get(&url)
+                        .header(reqwest::header::USER_AGENT, ua.as_str())
                         .header("Origin", origin.as_str())
                         .send()
                         .map_err(|e| format!("TypeError: Failed to fetch: GET {url}: {e}"))?;
@@ -2805,6 +2837,52 @@ fn browser_host_call_ctx(ctx: &mut dyn HostCtx, kind: &str, args: &[String]) -> 
 
 fn browser_host_call(kind: &str, args: &[String]) -> Result<String, String> {
     match kind {
+        // On-demand lazy JS shims so pages that never touch WebGL, Canvas2D,
+        // WebAudio, IndexedDB, WebGPU, WebUSB, Workers, structuredClone, or
+        // navigator.zipp skip compiling ~230 KB of JS on every navigation.
+        "shim" => {
+            static IDB_SHIM: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            static WEBGPU_SHIM: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            static WEBUSB_SHIM: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            static WEBGL_SHIM: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            static CANVAS2D_SHIM: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            static WEBAUDIO_SHIM: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            static CLONE_SHIM: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            static WORKER_PAGE_SHIM: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            static ZIPP_SHIM: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            let name = args.first().map(String::as_str).unwrap_or("");
+            let src = match name {
+                "indexeddb" => IDB_SHIM
+                    .get_or_init(|| strip_js_shim(include_str!("indexeddb_shim.js")))
+                    .clone(),
+                "webgpu" => WEBGPU_SHIM
+                    .get_or_init(|| strip_js_shim(include_str!("webgpu_shim.js")))
+                    .clone(),
+                "webusb" => WEBUSB_SHIM
+                    .get_or_init(|| strip_js_shim(include_str!("webusb_shim.js")))
+                    .clone(),
+                "webgl" => WEBGL_SHIM
+                    .get_or_init(|| strip_js_shim(include_str!("webgl_shim.js")))
+                    .clone(),
+                "canvas2d" => CANVAS2D_SHIM
+                    .get_or_init(|| strip_js_shim(include_str!("canvas2d_shim.js")))
+                    .clone(),
+                "webaudio" => WEBAUDIO_SHIM
+                    .get_or_init(|| strip_js_shim(include_str!("webaudio_shim.js")))
+                    .clone(),
+                "clone" => CLONE_SHIM
+                    .get_or_init(|| strip_js_shim(include_str!("clone.js")))
+                    .clone(),
+                "worker" => WORKER_PAGE_SHIM
+                    .get_or_init(|| strip_js_shim(include_str!("worker_page.js")))
+                    .clone(),
+                "zipp" if system::allowed() => ZIPP_SHIM
+                    .get_or_init(|| strip_js_shim(include_str!("zipp_shim.js")))
+                    .clone(),
+                _ => String::new(),
+            };
+            Ok(src)
+        }
         // What the site keeps -- IndexedDB, `localStorage` -- in its own
         // folder: which site's is decided here, from the document.
         "site_read" | "site_write" | "site_delete" | "site_names" => {
@@ -3106,6 +3184,7 @@ fn execute_network_http(p: PreparedHttpRequest) -> Result<String, String> {
         }
     }
 
+    let ua = active_user_agent();
     let mut req = match method_str {
         "POST" => client.post(url_str).header("Content-Type", ct_str).body(body),
         "PUT" => client.put(url_str).header("Content-Type", ct_str).body(body),
@@ -3119,7 +3198,8 @@ fn execute_network_http(p: PreparedHttpRequest) -> Result<String, String> {
         }
         "HEAD" => client.head(url_str),
         _ => client.get(url_str),
-    };
+    }
+    .header(reqwest::header::USER_AGENT, ua.as_str());
     for (k, v) in &extra_headers {
         if !k.eq_ignore_ascii_case("content-type") {
             req = req.header(k.as_str(), v.as_str());
@@ -3596,7 +3676,10 @@ fn spawn_html_preloads(html: &str, page_url: &str) {
                         zipp_shell::cache::Lookup::Revalidate(prev) => Some(prev),
                         zipp_shell::cache::Lookup::Miss => None,
                     };
-                    let mut req = client.get(&url);
+                    let ua = active_user_agent();
+                    let mut req = client
+                        .get(&url)
+                        .header(reqwest::header::USER_AGENT, ua.as_str());
                     if let Some(ref prev) = revalidate {
                         if let Some(ref etag) = prev.etag {
                             req = req.header(reqwest::header::IF_NONE_MATCH, etag.as_str());
@@ -4679,17 +4762,11 @@ fn run_zipp_js_inner(
     static BASE_SHIM: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let base_shim = BASE_SHIM.get_or_init(|| {
         let dom_shim = platform_shim_desktop(&format!("{}\n{}", include_str!("console_shim.js"), include_str!("dom_shim.js")));
-        format!(
-            "{HOST_PRELUDE_JS}\n{dom_shim}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
-            include_str!("clone.js"),
-            include_str!("indexeddb_shim.js"),
-            include_str!("worker_page.js"),
-            include_str!("webgl_shim.js"),
-            include_str!("canvas2d_shim.js"),
-            include_str!("webgpu_shim.js"),
-            include_str!("webusb_shim.js"),
-            include_str!("webaudio_shim.js"),
-        )
+        let combined = format!(
+            "{HOST_PRELUDE_JS}\n{dom_shim}\n{LAZY_OPTIONAL_SHIMS_JS}\n{}",
+            include_str!("canvas_core_shim.js"),
+        );
+        strip_js_shim(&combined)
     });
     let router_helpers = include_str!("router_helpers.js");
     // Single-pass placeholder substitution so page URL/title values containing
@@ -4710,8 +4787,17 @@ fn run_zipp_js_inner(
         ],
     );
     if system::allowed() {
-        shim_prog.push('\n');
-        shim_prog.push_str(include_str!("zipp_shim.js"));
+        shim_prog.push_str("\nif (typeof __zippDefNavLazy === \"function\") __zippDefNavLazy(\"zipp\", \"zipp\", []);\n");
+    }
+    let active_ua = active_user_agent();
+    if active_ua != USER_AGENT {
+        let (plat, vendor) = settings::navigator_metadata(&active_ua);
+        shim_prog.push_str(&format!(
+            "\nif (typeof __zippSetUserAgent === \"function\") __zippSetUserAgent(\"{}\", \"{}\", \"{}\");\n",
+            js_quoted(&active_ua),
+            js_quoted(plat),
+            js_quoted(vendor),
+        ));
     }
     if is_mobile_view() {
         shim_prog.push_str("\nif (typeof __zippSetMobileMode === \"function\") __zippSetMobileMode(true);\n");
@@ -4826,7 +4912,7 @@ fn run_zipp_js_inner(
                         }
                         _ => patched,
                     };
-                    let prepared = js_opt::prepare_script(&patched);
+                    let prepared = js_opt::prepare_script_owned(patched);
                     prepared_scripts.push((script_url, prepared));
                 }
                 (records, prepared_scripts)
@@ -5309,6 +5395,62 @@ impl NavigationProvider for BrowserNavProvider {
                         ""
                     };
                     ("zipp:settings", Some(format!("Start page set to {next}{suffix}.")), None)
+                }
+                "set-ua" => {
+                    let preset = params
+                        .get("preset")
+                        .map(String::as_str)
+                        .unwrap_or(settings::DEFAULT_UA_PRESET)
+                        .trim()
+                        .to_ascii_lowercase();
+                    let updated = settings::update(|s| {
+                        s.user_agent_preset = preset.clone();
+                    });
+                    let label = settings::preset_label(&updated.user_agent_preset);
+                    crate::blog!("[SETTINGS] User-Agent preset -> {label} ({})", active_user_agent());
+                    (
+                        "zipp:settings",
+                        Some(format!("User-Agent switched to {label}. Reload open sites to apply.")),
+                        None,
+                    )
+                }
+                "save-ua" => {
+                    let raw = params.get("ua").map(String::as_str).unwrap_or("");
+                    let cleaned = settings::sanitize_user_agent(raw);
+                    if cleaned.is_empty() {
+                        settings::update(|s| {
+                            s.user_agent_preset = settings::DEFAULT_UA_PRESET.to_string();
+                            s.custom_user_agent.clear();
+                        });
+                        ("zipp:settings", Some("User-Agent reset to ZIPP Default.".to_string()), None)
+                    } else if let Some((id, label, _)) = settings::UA_PRESETS
+                        .iter()
+                        .find(|(_, _, ua)| *ua == cleaned)
+                    {
+                        settings::update(|s| {
+                            s.user_agent_preset = (*id).to_string();
+                        });
+                        ("zipp:settings", Some(format!("User-Agent switched to {label}.")), None)
+                    } else {
+                        settings::update(|s| {
+                            s.user_agent_preset = "custom".to_string();
+                            s.custom_user_agent = cleaned.clone();
+                        });
+                        crate::blog!("[SETTINGS] Custom User-Agent -> {cleaned}");
+                        (
+                            "zipp:settings",
+                            Some("Custom User-Agent applied. Reload open sites to use it.".to_string()),
+                            None,
+                        )
+                    }
+                }
+                "reset-ua" => {
+                    settings::set_cli_user_agent(None);
+                    settings::update(|s| {
+                        s.user_agent_preset = settings::DEFAULT_UA_PRESET.to_string();
+                        s.custom_user_agent.clear();
+                    });
+                    ("zipp:settings", Some("User-Agent reset to ZIPP Default.".to_string()), None)
                 }
                 "toggle-cache" => {
                     let updated = settings::update(|s| s.cache_enabled = !s.cache_enabled);
@@ -5942,8 +6084,10 @@ fn fetch_iframe_document(url: &str, parent_url: &str, no_referrer: bool) -> Resu
     let client = client_for_page(url, CredentialsMode::Include);
     let same = web_origin(parent_url).is_some()
         && web_origin(parent_url) == web_origin(url);
+    let ua = active_user_agent();
     let mut req = client
         .get(url)
+        .header(reqwest::header::USER_AGENT, ua.as_str())
         .header(
             "Accept",
             "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -6226,6 +6370,7 @@ fn show_canvas_frames(
         if let Some(element) = doc.get_node_mut(node).and_then(|n| n.element_data_mut()) {
             let image = RasterImageData::new(width, height, rgba);
             element.special_data = SpecialElementData::Image(Box::new(ImageData::Raster(image)));
+            doc.mark_canvas_dirty(node);
         }
     }
     true
@@ -6856,6 +7001,188 @@ fn page_title(html: &str) -> String {
     text.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&")
 }
 
+/// Lazy stubs for heavy optional browser APIs (WebGL, Canvas2D, WebAudio,
+/// IndexedDB, WebGPU, WebUSB, structuredClone, Workers, navigator.zipp): pages
+/// that never touch them avoid parsing/compiling ~230 KB of JS, while first
+/// access transparently tears down every lazy getter for that shim and evaluates
+/// the full implementation.
+const LAZY_OPTIONAL_SHIMS_JS: &str = r#"
+(function() {
+  var loaded = {};
+  var teardowns = {};
+  function addTeardown(shimName, fn) {
+    var prev = teardowns[shimName];
+    teardowns[shimName] = prev ? function() { prev(); fn(); } : fn;
+  }
+  function loadShim(name) {
+    if (loaded[name]) return;
+    loaded[name] = true;
+    var td = teardowns[name];
+    if (td) { delete teardowns[name]; td(); }
+    var src = __zippHostCall("shim", name);
+    if (src) (0, eval)(src);
+  }
+  globalThis.__zippLoadShim = loadShim;
+  if (typeof window !== "undefined" && window !== globalThis) {
+    window.__zippLoadShim = loadShim;
+  }
+  function defLazy(keys, shimName) {
+    addTeardown(shimName, function() {
+      for (var j = 0; j < keys.length; j++) {
+        try { delete globalThis[keys[j]]; } catch (e) {}
+        if (typeof window !== "undefined" && window !== globalThis) {
+          try { delete window[keys[j]]; } catch (e) {}
+        }
+      }
+    });
+    for (var i = 0; i < keys.length; i++) {
+      (function(k) {
+        var desc = {
+          configurable: true,
+          enumerable: true,
+          get: function() {
+            loadShim(shimName);
+            return globalThis[k];
+          },
+          set: function(v) {
+            Object.defineProperty(this, k, { value: v, writable: true, configurable: true, enumerable: true });
+          }
+        };
+        try { Object.defineProperty(globalThis, k, desc); } catch (e) {}
+        if (typeof window !== "undefined" && window !== globalThis) {
+          try { Object.defineProperty(window, k, desc); } catch (e) {}
+        }
+      })(keys[i]);
+    }
+  }
+  var navTargets = [navigator];
+  if (typeof window !== "undefined" && window.navigator && window.navigator !== navigator) {
+    navTargets.push(window.navigator);
+  }
+  function defNavLazy(prop, shimName, extraGlobals) {
+    addTeardown(shimName, function() {
+      for (var j = 0; j < navTargets.length; j++) {
+        try { delete navTargets[j][prop]; } catch (e) {}
+      }
+    });
+    for (var i = 0; i < navTargets.length; i++) {
+      (function(nav) {
+        try {
+          Object.defineProperty(nav, prop, {
+            configurable: true,
+            enumerable: true,
+            get: function() {
+              loadShim(shimName);
+              return nav[prop];
+            },
+            set: function(v) {
+              Object.defineProperty(this, prop, { value: v, writable: true, configurable: true, enumerable: true });
+            }
+          });
+        } catch (e) {}
+      })(navTargets[i]);
+    }
+    if (extraGlobals && extraGlobals.length) defLazy(extraGlobals, shimName);
+  }
+  globalThis.__zippDefNavLazy = defNavLazy;
+
+  defLazy(["__zippClone", "structuredClone"], "clone");
+  defLazy(["Worker"], "worker");
+  defLazy([
+    "WebGLRenderingContext", "WebGL2RenderingContext", "WebGLBuffer", "WebGLTexture",
+    "WebGLProgram", "WebGLShader", "WebGLFramebuffer", "WebGLRenderbuffer",
+    "WebGLUniformLocation", "WebGLVertexArrayObject", "WebGLSampler",
+    "WebGLQuery", "WebGLSync", "WebGLTransformFeedback"
+  ], "webgl");
+  defLazy([
+    "CanvasRenderingContext2D", "CanvasGradient", "CanvasPattern", "Path2D", "ImageData"
+  ], "canvas2d");
+  defLazy([
+    "AudioContext", "webkitAudioContext", "OfflineAudioContext", "BaseAudioContext",
+    "AudioNode", "AudioParam", "AudioBuffer", "GainNode", "OscillatorNode",
+    "AudioBufferSourceNode", "ConstantSourceNode", "StereoPannerNode",
+    "DelayNode", "BiquadFilterNode", "AnalyserNode", "Audio"
+  ], "webaudio");
+  defLazy([
+    "indexedDB", "IDBFactory", "IDBDatabase", "IDBTransaction",
+    "IDBObjectStore", "IDBIndex", "IDBCursor", "IDBCursorWithValue",
+    "IDBKeyRange", "IDBRequest", "IDBOpenDBRequest", "IDBVersionChangeEvent"
+  ], "indexeddb");
+  defNavLazy("gpu", "webgpu", ["GPUBufferUsage", "GPUTextureUsage", "GPUShaderStage", "GPUMapMode", "GPUColorWrite"]);
+  defNavLazy("usb", "webusb", ["USBDevice"]);
+  var usbStub = function(id, json) {
+    loadShim("webusb");
+    if (typeof globalThis.__zippUsbComplete === "function" && globalThis.__zippUsbComplete !== usbStub) {
+      return globalThis.__zippUsbComplete(id, json);
+    }
+  };
+  globalThis.__zippUsbComplete = usbStub;
+})();
+"#;
+
+/// Strip full-line `//` comments, blank lines, and leading indentation from
+/// built-in JS shims while preserving multiline template literals verbatim.
+pub(crate) fn strip_js_shim(src: &str) -> String {
+    let mut out = String::with_capacity(src.len() * 4 / 5);
+    let mut in_template = false;
+    for raw_line in src.lines() {
+        if in_template {
+            out.push_str(raw_line);
+            out.push('\n');
+            let mut esc = false;
+            for b in raw_line.bytes() {
+                if esc {
+                    esc = false;
+                } else if b == b'\\' {
+                    esc = true;
+                } else if b == b'`' {
+                    in_template = !in_template;
+                }
+            }
+            continue;
+        }
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            continue;
+        }
+        let bytes = trimmed.as_bytes();
+        let mut i = 0;
+        let mut quote: u8 = 0;
+        let mut esc = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if esc {
+                esc = false;
+                i += 1;
+                continue;
+            }
+            if quote != 0 {
+                if b == b'\\' {
+                    esc = true;
+                } else if b == quote {
+                    quote = 0;
+                }
+                i += 1;
+                continue;
+            }
+            if !in_template && b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+                break;
+            }
+            if b == b'\'' || b == b'"' {
+                if !in_template {
+                    quote = b;
+                }
+            } else if b == b'`' {
+                in_template = !in_template;
+            }
+            i += 1;
+        }
+        out.push_str(trimmed);
+        out.push('\n');
+    }
+    out
+}
+
 /// `s` safely escaped for either single- or double-quoted JS string literals.
 fn js_quoted(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 8);
@@ -7024,6 +7351,7 @@ mod tests {
                 clear_cache: false,
                 clear_data: false,
                 no_cache: false,
+                user_agent: None,
             })
         );
         assert_eq!(
@@ -7039,6 +7367,7 @@ mod tests {
                 clear_cache: false,
                 clear_data: false,
                 no_cache: true,
+                user_agent: None,
             })
         );
         assert_eq!(
@@ -7054,6 +7383,7 @@ mod tests {
                 clear_cache: false,
                 clear_data: false,
                 no_cache: false,
+                user_agent: None,
             })
         );
         assert_eq!(
@@ -7069,6 +7399,23 @@ mod tests {
                 clear_cache: true,
                 clear_data: false,
                 no_cache: false,
+                user_agent: None,
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&s(&["--user-agent", "firefox", "https://example.com"])),
+            Ok(CliAction::Run {
+                url: "https://example.com".into(),
+                mobile: false,
+                incognito: false,
+                viewport: None,
+                kiosk: false,
+                app: false,
+                app_files: vec![],
+                clear_cache: false,
+                clear_data: false,
+                no_cache: false,
+                user_agent: Some(settings::preset_user_agent("firefox").unwrap().to_string()),
             })
         );
         assert_eq!(
@@ -7084,6 +7431,7 @@ mod tests {
                 clear_cache: false,
                 clear_data: false,
                 no_cache: false,
+                user_agent: None,
             })
         );
         assert_eq!(
@@ -7099,6 +7447,7 @@ mod tests {
                 clear_cache: false,
                 clear_data: false,
                 no_cache: false,
+                user_agent: None,
             })
         );
         assert_eq!(
@@ -7114,9 +7463,12 @@ mod tests {
                 clear_cache: false,
                 clear_data: false,
                 no_cache: false,
+                user_agent: None,
             })
         );
         assert!(parse_cli_args(&s(&["--viewport", "bad"])).is_err());
+        assert!(strip_js_shim("  // comment\n  var x = `line1\n  // keep\nline2`;\n").contains("  // keep\n"));
+        assert!(!strip_js_shim("  // comment\n  var x = 1;\n").contains("// comment"));
     }
 
     #[test]

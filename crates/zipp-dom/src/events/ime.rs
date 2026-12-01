@@ -29,6 +29,8 @@ pub(crate) fn handle_ime_event<F: FnMut(DomEvent)>(
                 ImeEvent::Commit(text) => {
                     driver.insert_or_replace_selection(&text);
                     let value = input_data.editor.raw_text().to_string();
+                    drop(font_ctx);
+                    doc.text_content_dirty = true;
                     dispatch_event(DomEvent::new(
                         node_id,
                         DomEventData::Input(InputEvent { value }),
