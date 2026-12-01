@@ -279,12 +279,12 @@ var __zippWebGL = (function () {
     ctx._dirty = false;
     ctx._attrs = attributes || {};
     ctx._program = null;
-    ctx._uniforms = {};
-    ctx._ext = {};
-    ctx._enabled = {};
+    ctx._uniforms = Object.create(null);
+    ctx._ext = Object.create(null);
+    ctx._enabled = Object.create(null);
     ctx._packAlignment = 4;
-    ctx._bound = {};
-    ctx._textures = {};
+    ctx._bound = Object.create(null);
+    ctx._textures = Object.create(null);
     ctx._activeTexture = GL.TEXTURE0;
     __zippCanvasContexts.push(ctx);
     // A page's first context lets go of the last page's (their numbers

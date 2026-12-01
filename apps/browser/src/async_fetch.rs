@@ -17,6 +17,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex};
 
 const POOL_THREADS: usize = 8;
+const MAX_QUEUED_JOBS: usize = 1024;
+const MAX_PENDING_PER_SCOPE: usize = 256;
 
 type JobFn = Box<dyn FnOnce() -> Result<String, String> + Send + 'static>;
 pub(crate) type FetchOutcome = (u64, Result<String, String>);
@@ -83,7 +85,10 @@ fn worker_loop() {
         if !alive {
             continue;
         }
-        let res = (job.run)();
+        let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(job.run)) {
+            Ok(r) => r,
+            Err(_) => Err("Error: fetch worker panicked".into()),
+        };
         {
             let mut state = RESULTS.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(count) = state.pending.get_mut(&job.scope) {
@@ -177,11 +182,26 @@ where
     let req_id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
     {
         let mut state = RESULTS.lock().unwrap_or_else(|e| e.into_inner());
-        *state.pending.entry(scope).or_insert(0) += 1;
+        let entry = state.pending.entry(scope).or_insert(0);
+        if *entry >= MAX_PENDING_PER_SCOPE {
+            return None;
+        }
+        *entry += 1;
     }
     let (lock, cvar) = &*POOL;
     {
         let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if q.jobs.len() >= MAX_QUEUED_JOBS {
+            drop(q);
+            let mut state = RESULTS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(count) = state.pending.get_mut(&scope) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    state.pending.remove(&scope);
+                }
+            }
+            return None;
+        }
         q.jobs.push_back(Job {
             scope,
             req_id,

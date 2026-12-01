@@ -13,6 +13,17 @@ use sha2::{Digest, Sha256};
 
 pub const VIRTUAL_ORIGIN: &str = "https://app.softn.local";
 
+/// Strip `VIRTUAL_ORIGIN` only at a proper origin boundary (`/`, `?`, `#`, or end of string),
+/// preventing prefix confusion like `https://app.softn.local.evil.com/...`.
+pub fn strip_virtual_origin(raw: &str) -> Option<&str> {
+    let rest = raw.strip_prefix(VIRTUAL_ORIGIN)?;
+    if rest.is_empty() || rest.starts_with('/') || rest.starts_with('?') || rest.starts_with('#') {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct BackendConfig {
     pub runtime: String,
@@ -134,6 +145,8 @@ pub struct PermissionsMap {
     pub haptics: Option<BoolPermission>,
     #[serde(default)]
     pub notifications: Option<BoolPermission>,
+    #[serde(default)]
+    pub clipboard: Option<BoolPermission>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -186,7 +199,7 @@ pub fn resolve_vfs_url(raw: &str, importer_path: &str, frontend_root: &str) -> O
         return None;
     }
 
-    let rel = if let Some(rest) = stripped.strip_prefix(VIRTUAL_ORIGIN) {
+    let rel = if let Some(rest) = strip_virtual_origin(stripped) {
         rest
     } else if stripped.starts_with("http://")
         || stripped.starts_with("https://")
@@ -260,19 +273,27 @@ pub fn mime_type_for(path: &str) -> &'static str {
 
 fn is_private_asset_path(rel: &str) -> bool {
     let lower = rel.to_ascii_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
     lower.starts_with("backend/")
         || lower.starts_with("server/")
         || lower.starts_with("private/")
         || lower.starts_with("db/")
         || lower.starts_with("database/")
         || lower.ends_with(".php")
+        || lower.ends_with(".phtml")
         || lower.ends_with(".sql")
         || lower.ends_with(".db")
         || lower.ends_with(".sqlite")
         || lower.ends_with(".sqlite3")
+        || lower.ends_with(".rs")
+        || lower.ends_with(".py")
         || lower == "permission.json"
-        || lower == ".htaccess"
-        || lower.contains("/.htaccess")
+        || lower == "manifest.json"
+        || base == ".htaccess"
+        || base == ".env"
+        || base.starts_with(".env.")
+        || base == "cargo.toml"
+        || base == "cargo.lock"
 }
 
 impl SoftnBundle {
@@ -289,11 +310,12 @@ impl SoftnBundle {
             return Err("Archive exceeds maximum entry count (10000)".into());
         }
 
+        const MAX_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
         let mut vfs = HashMap::with_capacity(archive.len());
         let mut total_bytes: usize = 0;
 
         for i in 0..archive.len() {
-            let mut file = archive
+            let file = archive
                 .by_index(i)
                 .map_err(|e| format!("Failed to read archive entry #{i}: {e}"))?;
             if file.is_dir() {
@@ -303,17 +325,27 @@ impl SoftnBundle {
                 .name()
                 .map_err(|e| format!("Invalid archive entry name #{i}: {e}"))?
                 .into_owned();
+            if raw_name.starts_with('/')
+                || raw_name.starts_with('\\')
+                || raw_name.contains('\0')
+                || raw_name.as_bytes().get(1) == Some(&b':')
+                || raw_name.split(['/', '\\']).any(|seg| seg == "..")
+            {
+                return Err(format!("Unsafe archive entry path #{i}: '{raw_name}'"));
+            }
             let name = normalize_vfs_path(&raw_name);
             if name.is_empty() {
                 continue;
             }
+            let remaining = MAX_ARCHIVE_BYTES.saturating_sub(total_bytes);
             let mut buf = Vec::new();
-            file.read_to_end(&mut buf)
+            file.take((remaining as u64).saturating_add(1))
+                .read_to_end(&mut buf)
                 .map_err(|e| format!("Failed to decompress '{name}': {e}"))?;
-            total_bytes = total_bytes.saturating_add(buf.len());
-            if total_bytes > 256 * 1024 * 1024 {
+            if buf.len() > remaining {
                 return Err("Archive uncompressed size exceeds 256 MiB limit".into());
             }
+            total_bytes = total_bytes.saturating_add(buf.len());
             vfs.insert(name, buf);
         }
 
@@ -495,6 +527,9 @@ impl SoftnBundle {
         if p.notifications.as_ref().and_then(|c| c.enabled) == Some(true) {
             out.push("notifications");
         }
+        if p.clipboard.as_ref().and_then(|c| c.enabled) == Some(true) {
+            out.push("clipboard");
+        }
         out
     }
 
@@ -528,12 +563,62 @@ impl SoftnBundle {
         if scheme != "https" && !(scheme == "http" && net.allow_http == Some(true)) {
             return Err(format!("Blocked URL scheme '{scheme}': HTTPS required"));
         }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err("Blocked URL containing credentials".into());
+        }
         let Some(host) = parsed.host_str() else {
             return Err("URL missing host".into());
         };
+        let lower_host = host.to_ascii_lowercase();
+        if lower_host == "localhost"
+            || lower_host.ends_with(".localhost")
+            || lower_host.ends_with(".local")
+        {
+            return Err(format!("Blocked local host '{host}'"));
+        }
+        match parsed.host() {
+            Some(url::Host::Ipv4(ip)) => {
+                let o = ip.octets();
+                let cgnat = o[0] == 100 && (64..=127).contains(&o[1]);
+                if ip.is_private()
+                    || ip.is_loopback()
+                    || ip.is_link_local()
+                    || ip.is_unspecified()
+                    || ip.is_broadcast()
+                    || ip.is_multicast()
+                    || cgnat
+                {
+                    return Err(format!("Blocked non-public IP host '{host}'"));
+                }
+            }
+            Some(url::Host::Ipv6(ip)) => {
+                let seg0 = ip.segments()[0];
+                let unique_local = (seg0 & 0xfe00) == 0xfc00;
+                let link_local = (seg0 & 0xffc0) == 0xfe80;
+                let mapped_private = ip.to_ipv4_mapped().is_some_and(|v4| {
+                    let o = v4.octets();
+                    v4.is_private()
+                        || v4.is_loopback()
+                        || v4.is_link_local()
+                        || v4.is_unspecified()
+                        || v4.is_broadcast()
+                        || v4.is_multicast()
+                        || (o[0] == 100 && (64..=127).contains(&o[1]))
+                });
+                if ip.is_loopback()
+                    || ip.is_unspecified()
+                    || ip.is_multicast()
+                    || unique_local
+                    || link_local
+                    || mapped_private
+                {
+                    return Err(format!("Blocked non-public IPv6 host '{host}'"));
+                }
+            }
+            _ => {}
+        }
         if let Some(allowed) = &net.allowed_hosts {
             if !allowed.is_empty() {
-                let lower_host = host.to_ascii_lowercase();
                 let ok = allowed.iter().any(|rule| {
                     let r = rule.trim().to_ascii_lowercase();
                     if let Some(suffix) = r.strip_prefix("*.") {
@@ -552,7 +637,7 @@ impl SoftnBundle {
 }
 
 fn sanitize_app_id(raw: &str) -> String {
-    let out: String = raw
+    let mut out: String = raw
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' {
@@ -562,7 +647,13 @@ fn sanitize_app_id(raw: &str) -> String {
             }
         })
         .collect();
-    if out.is_empty() {
+    while out.starts_with('.') {
+        out.remove(0);
+    }
+    if out.len() > 128 {
+        out.truncate(128);
+    }
+    if out.is_empty() || out == "." || out == ".." || out.contains("..") {
         "softn_app".to_string()
     } else {
         out

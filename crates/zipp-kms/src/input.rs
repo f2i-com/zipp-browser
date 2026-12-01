@@ -80,7 +80,7 @@ fn eviocg(nr: u64, size: u64) -> libc::c_ulong {
 /// A bitmap the kernel fills in (EVIOCGBIT, EVIOCGPROP, EVIOCGKEY).
 fn bits<const N: usize>(fd: RawFd, nr: u64) -> [u8; N] {
     let mut bits = [0u8; N];
-    unsafe { libc::ioctl(fd, eviocg(nr, N as u64), bits.as_mut_ptr()) };
+    unsafe { libc::ioctl(fd, eviocg(nr, N as u64) as _, bits.as_mut_ptr()) };
     bits
 }
 
@@ -140,7 +140,7 @@ impl Device {
         let fd = file.as_raw_fd();
         let range = |axis: u16| -> Option<(i32, i32)> {
             let mut info = AbsInfo::default();
-            let ok = unsafe { libc::ioctl(fd, eviocg(0x40 + axis as u64, size_of::<AbsInfo>() as u64), &mut info) } >= 0;
+            let ok = unsafe { libc::ioctl(fd, eviocg(0x40 + axis as u64, size_of::<AbsInfo>() as u64) as _, &mut info) } >= 0;
             (ok && info.maximum > info.minimum).then_some((info.minimum, info.maximum))
         };
         let abs_bits: [u8; 8] = bits(fd, 0x20 + EV_ABS as u64);
@@ -169,7 +169,7 @@ impl Device {
             Absolute::Ignored
         };
         let mut name = [0u8; 128];
-        let len = unsafe { libc::ioctl(fd, eviocg(0x06, name.len() as u64), name.as_mut_ptr()) };
+        let len = unsafe { libc::ioctl(fd, eviocg(0x06, name.len() as u64) as _, name.as_mut_ptr()) };
         let name = if len > 0 {
             let n = (len as usize).min(name.len());
             String::from_utf8_lossy(&name[..n]).trim_end_matches('\0').to_string()
@@ -393,10 +393,10 @@ impl Input {
                 device.buttons.push((button, state));
             }
             (EV_KEY, code) if !(BTN_MISC..KEY_OK).contains(&code) => self.key(device_id, code, event.value, out),
-            (EV_REL, REL_X) => device.rel.0 += event.value,
-            (EV_REL, REL_Y) => device.rel.1 += event.value,
-            (EV_REL, REL_WHEEL) => device.wheel.1 += event.value,
-            (EV_REL, REL_HWHEEL) => device.wheel.0 += event.value,
+            (EV_REL, REL_X) => device.rel.0 = device.rel.0.saturating_add(event.value),
+            (EV_REL, REL_Y) => device.rel.1 = device.rel.1.saturating_add(event.value),
+            (EV_REL, REL_WHEEL) => device.wheel.1 = device.wheel.1.saturating_add(event.value),
+            (EV_REL, REL_HWHEEL) => device.wheel.0 = device.wheel.0.saturating_add(event.value),
             (EV_ABS, ABS_X) if !device.mt_only => device.abs.0 = Some(event.value),
             (EV_ABS, ABS_Y) if !device.mt_only => device.abs.1 = Some(event.value),
             (EV_ABS, ABS_MT_SLOT) if device.mt_only => device.mt_slot = event.value,
@@ -427,6 +427,7 @@ impl Input {
         }
         self.event(index, report(), out);
         self.devices[index].pad_last = None;
+        self.devices[index].mt_slot = 0;
     }
 
     /// Release everything a device holds down (it went away).
@@ -473,8 +474,11 @@ impl Input {
                     if let Some(last) = device.pad_last {
                         let now = (ax.unwrap_or(last.0), ay.unwrap_or(last.1));
                         // The same scale both ways: a pad's units are square.
-                        let scale = w / (x1 - x0) as f64;
-                        let (dx, dy) = ((now.0 - last.0) as f64 * scale, (now.1 - last.1) as f64 * scale);
+                        let scale = w / (x1 as f64 - x0 as f64);
+                        let (dx, dy) = (
+                            (now.0 as f64 - last.0 as f64) * scale,
+                            (now.1 as f64 - last.1 as f64) * scale,
+                        );
                         if dx != 0.0 || dy != 0.0 {
                             self.touched = false;
                             self.pointer.0 = (self.pointer.0 + dx).clamp(0.0, max_x);
@@ -494,11 +498,13 @@ impl Input {
                 let max_px = (pw - 1.0).max(0.0);
                 let max_py = (ph - 1.0).max(0.0);
                 if let Some(x) = ax {
-                    device.panel_pos.0 = ((x - x0) as f64 * max_px / (x1 - x0) as f64).clamp(0.0, max_px);
+                    device.panel_pos.0 =
+                        ((x as f64 - x0 as f64) * max_px / (x1 as f64 - x0 as f64)).clamp(0.0, max_px);
                     moved = true;
                 }
                 if let Some(y) = ay {
-                    device.panel_pos.1 = ((y - y0) as f64 * max_py / (y1 - y0) as f64).clamp(0.0, max_py);
+                    device.panel_pos.1 =
+                        ((y as f64 - y0 as f64) * max_py / (y1 as f64 - y0 as f64)).clamp(0.0, max_py);
                     moved = true;
                 }
                 if moved {

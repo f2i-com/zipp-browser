@@ -38,6 +38,8 @@ const STATIC_HEURISTIC_SECS: u64 = 300;
 const IMMUTABLE_DEFAULT_SECS: u64 = 7 * 24 * 3600;
 /// Run a disk size trim at most every N writes to avoid scanning the directory on every asset.
 const TRIM_EVERY_WRITES: u64 = 32;
+/// Unique counter for atomic temp filenames during `write_disk()`.
+static WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// One cached HTTP response.
 #[derive(Clone, Debug)]
@@ -100,6 +102,8 @@ impl MemState {
     fn insert(&mut self, key: String, entry: CachedEntry) {
         let size = entry.body.len();
         if size > MAX_MEM_BYTES / 2 {
+            // Evict any stale copy already in memory so an oversized update never leaves stale data behind.
+            self.remove(&key);
             return;
         }
         if let Some((_, old)) = self.entries.remove(&key) {
@@ -256,6 +260,7 @@ fn looks_like_static_asset(url: &str, content_type: &str) -> bool {
 struct CacheDirectives {
     no_store: bool,
     no_cache: bool,
+    private: bool,
     must_revalidate: bool,
     immutable: bool,
     max_age: Option<u64>,
@@ -265,6 +270,7 @@ fn parse_cache_control(headers: &HeaderMap) -> CacheDirectives {
     let mut d = CacheDirectives {
         no_store: false,
         no_cache: false,
+        private: false,
         must_revalidate: false,
         immutable: false,
         max_age: None,
@@ -277,15 +283,23 @@ fn parse_cache_control(headers: &HeaderMap) -> CacheDirectives {
                 d.no_store = true;
             } else if t.eq_ignore_ascii_case("no-cache") {
                 d.no_cache = true;
+            } else if t.eq_ignore_ascii_case("private") {
+                d.private = true;
             } else if t.eq_ignore_ascii_case("must-revalidate") {
                 d.must_revalidate = true;
             } else if t.eq_ignore_ascii_case("immutable") {
                 d.immutable = true;
-            } else if let Some((k, v)) = t.split_once('=')
-                && k.trim().eq_ignore_ascii_case("max-age")
-                && let Ok(secs) = v.trim().trim_matches('"').parse::<u64>()
-            {
-                d.max_age = Some(secs);
+            } else if let Some((k, v)) = t.split_once('=') {
+                let k = k.trim();
+                if k.eq_ignore_ascii_case("max-age") {
+                    if let Ok(secs) = v.trim().trim_matches('"').parse::<i64>() {
+                        d.max_age = Some(secs.max(0) as u64);
+                    }
+                } else if k.eq_ignore_ascii_case("no-cache") {
+                    d.no_cache = true;
+                } else if k.eq_ignore_ascii_case("private") {
+                    d.private = true;
+                }
             }
         }
     }
@@ -298,6 +312,117 @@ fn parse_cache_control(headers: &HeaderMap) -> CacheDirectives {
     d
 }
 
+fn parse_age_secs(headers: &HeaderMap) -> u64 {
+    headers
+        .get(reqwest::header::AGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+fn parse_month(s: &str) -> Option<u32> {
+    match s.to_ascii_lowercase().as_str() {
+        "jan" => Some(1),
+        "feb" => Some(2),
+        "mar" => Some(3),
+        "apr" => Some(4),
+        "may" => Some(5),
+        "jun" => Some(6),
+        "jul" => Some(7),
+        "aug" => Some(8),
+        "sep" => Some(9),
+        "oct" => Some(10),
+        "nov" => Some(11),
+        "dec" => Some(12),
+        _ => None,
+    }
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+            if leap { 29 } else { 28 }
+        }
+        _ => 0,
+    }
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let mp = if month > 2 { month - 3 } else { month + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + day as u64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+fn parse_hms(s: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = s.split(':');
+    let h: u32 = parts.next()?.parse().ok()?;
+    let m: u32 = parts.next()?.parse().ok()?;
+    let sec: u32 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || h > 23 || m > 59 || sec > 60 {
+        return None;
+    }
+    Some((h, m, sec.min(59)))
+}
+
+/// Parse an HTTP-date (`IMF-fixdate`, obsolete RFC 850, or ANSI C `asctime`) into Unix seconds.
+fn parse_http_date(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    let (year, month, day, hms) = if let Some((_, rest)) = s.split_once(',') {
+        let parts: Vec<&str> = rest.split_whitespace().collect();
+        if parts.len() == 5 && parts[4].eq_ignore_ascii_case("GMT") {
+            // IMF-fixdate: `Sun, 06 Nov 1994 08:49:37 GMT`
+            let day: u32 = parts[0].parse().ok()?;
+            let month = parse_month(parts[1])?;
+            let year: i64 = parts[2].parse().ok()?;
+            (year, month, day, parts[3])
+        } else if parts.len() == 3 && parts[2].eq_ignore_ascii_case("GMT") {
+            // RFC 850: `Sunday, 06-Nov-94 08:49:37 GMT`
+            let dmy: Vec<&str> = parts[0].split('-').collect();
+            if dmy.len() != 3 {
+                return None;
+            }
+            let day: u32 = dmy[0].parse().ok()?;
+            let month = parse_month(dmy[1])?;
+            let mut year: i64 = dmy[2].parse().ok()?;
+            if dmy[2].len() == 2 {
+                year += if year >= 70 { 1900 } else { 2000 };
+            }
+            (year, month, day, parts[1])
+        } else {
+            return None;
+        }
+    } else {
+        // asctime: `Sun Nov  6 08:49:37 1994`
+        let parts: Vec<&str> = s.split_whitespace().collect();
+        if parts.len() != 5 {
+            return None;
+        }
+        let month = parse_month(parts[1])?;
+        let day: u32 = parts[2].parse().ok()?;
+        let year: i64 = parts[4].parse().ok()?;
+        (year, month, day, parts[3])
+    };
+    if year < 1970 || day == 0 || day > days_in_month(year, month) {
+        return None;
+    }
+    let (h, m, sec) = parse_hms(hms)?;
+    let days = days_from_civil(year, month, day);
+    if days < 0 {
+        return None;
+    }
+    let secs = (days as u64)
+        .checked_mul(86_400)?
+        .checked_add(u64::from(h) * 3600 + u64::from(m) * 60 + u64::from(sec))?;
+    Some(secs)
+}
+
 fn header_str(headers: &HeaderMap, name: reqwest::header::HeaderName) -> Option<String> {
     headers
         .get(name)
@@ -307,12 +432,17 @@ fn header_str(headers: &HeaderMap, name: reqwest::header::HeaderName) -> Option<
         .map(sanitize_header)
 }
 
+/// Because this cache keys solely on `(bucket, url)` and does not store request
+/// headers for content negotiation, only `Vary: Accept-Encoding` is safe to cache.
 fn vary_forbids_cache(headers: &HeaderMap) -> bool {
     for val in headers.get_all(reqwest::header::VARY) {
-        let Ok(s) = val.to_str() else { continue };
+        let Ok(s) = val.to_str() else { return true };
         for part in s.split(',') {
             let p = part.trim();
-            if p == "*" || p.eq_ignore_ascii_case("cookie") || p.eq_ignore_ascii_case("authorization") {
+            if p.is_empty() {
+                continue;
+            }
+            if !p.eq_ignore_ascii_case("accept-encoding") {
                 return true;
             }
         }
@@ -320,7 +450,13 @@ fn vary_forbids_cache(headers: &HeaderMap) -> bool {
     false
 }
 
-/// Compute `(storeable, expires_at_unix, must_revalidate)` from response headers.
+struct CachePolicy {
+    expires_at: u64,
+    must_revalidate: bool,
+    disk_persist: bool,
+}
+
+/// Compute caching policy from response headers (`None` means never store).
 fn evaluate_policy(
     bucket: &str,
     url: &str,
@@ -329,9 +465,9 @@ fn evaluate_policy(
     headers: &HeaderMap,
     has_validators: bool,
     now: u64,
-) -> Option<(u64, bool)> {
-    // Only cache standard GET success / permanent redirect statuses.
-    if !matches!(status, 200 | 203 | 204 | 301) {
+) -> Option<CachePolicy> {
+    // Only cache standard GET success statuses (301 is omitted because Location is not stored).
+    if !matches!(status, 200 | 203 | 204) {
         return None;
     }
     // Never cache responses carrying Set-Cookie so auth/session state stays exact.
@@ -345,34 +481,75 @@ fn evaluate_policy(
     if cc.no_store {
         return None;
     }
+    // Never write `Cache-Control: private` responses to the persistent disk cache.
+    let disk_persist = !cc.private;
 
     if cc.no_cache || cc.max_age == Some(0) {
         // Store only if we can conditionally revalidate later.
-        return has_validators.then_some((0, true));
+        return has_validators.then_some(CachePolicy {
+            expires_at: 0,
+            must_revalidate: true,
+            disk_persist,
+        });
     }
 
     if let Some(max_age) = cc.max_age {
-        return Some((now.saturating_add(max_age), cc.must_revalidate));
+        let remaining = max_age.saturating_sub(parse_age_secs(headers));
+        if remaining == 0 {
+            return has_validators.then_some(CachePolicy {
+                expires_at: 0,
+                must_revalidate: true,
+                disk_persist,
+            });
+        }
+        return Some(CachePolicy {
+            expires_at: now.saturating_add(remaining),
+            must_revalidate: cc.must_revalidate,
+            disk_persist,
+        });
     }
 
     if cc.immutable {
-        return Some((now.saturating_add(IMMUTABLE_DEFAULT_SECS), false));
+        return Some(CachePolicy {
+            expires_at: now.saturating_add(IMMUTABLE_DEFAULT_SECS),
+            must_revalidate: false,
+            disk_persist,
+        });
     }
 
-    // Check `Expires: 0` or `-1` as immediate staleness.
-    if let Some(exp) = header_str(headers, reqwest::header::EXPIRES)
-        && (exp == "0" || exp == "-1")
-    {
-        return has_validators.then_some((0, true));
+    // Honor `Expires`: valid future HTTP-date sets freshness; invalid / `0` / `-1` / past is stale.
+    if let Some(exp) = header_str(headers, reqwest::header::EXPIRES) {
+        if let Some(exp_ts) = parse_http_date(&exp)
+            && exp_ts > now
+        {
+            return Some(CachePolicy {
+                expires_at: exp_ts,
+                must_revalidate: cc.must_revalidate,
+                disk_persist,
+            });
+        }
+        return has_validators.then_some(CachePolicy {
+            expires_at: 0,
+            must_revalidate: true,
+            disk_persist,
+        });
     }
 
     // Heuristic freshness: static subresources get a short fresh window; dynamic
     // documents/API JSON without explicit `max-age` only keep validators for 304.
     if bucket != "doc" && looks_like_static_asset(url, content_type) {
-        return Some((now.saturating_add(STATIC_HEURISTIC_SECS), false));
+        return Some(CachePolicy {
+            expires_at: now.saturating_add(STATIC_HEURISTIC_SECS),
+            must_revalidate: false,
+            disk_persist,
+        });
     }
     if has_validators {
-        return Some((0, true));
+        return Some(CachePolicy {
+            expires_at: 0,
+            must_revalidate: true,
+            disk_persist,
+        });
     }
     None
 }
@@ -543,10 +720,12 @@ impl HttpCache {
 
     /// Store a GET response if permitted by HTTP caching headers.
     pub fn store(&self, bucket: &str, url: &str, status: u16, headers: &HeaderMap, body: Vec<u8>) {
-        if self.is_disabled()
-            || !(url.starts_with("http://") || url.starts_with("https://"))
-            || body.len() > MAX_ENTRY_BYTES
-        {
+        if self.is_disabled() || !(url.starts_with("http://") || url.starts_with("https://")) {
+            return;
+        }
+        let key = cache_key(bucket, url);
+        if body.len() > MAX_ENTRY_BYTES {
+            self.remove_key(&key);
             return;
         }
         let content_type = header_str(headers, reqwest::header::CONTENT_TYPE).unwrap_or_default();
@@ -555,11 +734,11 @@ impl HttpCache {
         let has_validators = etag.is_some() || last_modified.is_some();
         let now = unix_now();
 
-        let Some((expires_at, must_revalidate)) =
+        let Some(policy) =
             evaluate_policy(bucket, url, status, &content_type, headers, has_validators, now)
         else {
             // If the server explicitly returned `no-store` or `Set-Cookie`, remove any older cached copy.
-            self.remove_key(&cache_key(bucket, url));
+            self.remove_key(&key);
             return;
         };
 
@@ -571,12 +750,15 @@ impl HttpCache {
             etag,
             last_modified,
             stored_at: now,
-            expires_at,
-            must_revalidate,
+            expires_at: policy.expires_at,
+            must_revalidate: policy.must_revalidate,
             body: Arc::new(body),
         };
-        let key = cache_key(bucket, url);
-        self.write_disk(&key, &entry);
+        if policy.disk_persist {
+            self.write_disk(&key, &entry);
+        } else if let Some(path) = self.disk_path(&key) {
+            let _ = std::fs::remove_file(path);
+        }
         self.mem.lock().unwrap_or_else(|e| e.into_inner()).insert(key, entry);
     }
 
@@ -595,9 +777,27 @@ impl HttpCache {
         let last_modified = header_str(headers, reqwest::header::LAST_MODIFIED)
             .or(previous.last_modified);
         let has_validators = etag.is_some() || last_modified.is_some();
-        let (expires_at, must_revalidate) =
+        let key = cache_key(bucket, url);
+        self.revalidated.fetch_add(1, Ordering::Relaxed);
+
+        let Some(policy) =
             evaluate_policy(bucket, url, 200, &content_type, headers, has_validators, now)
-                .unwrap_or((0, true));
+        else {
+            // 304 carried `no-store`, `Set-Cookie`, or uncacheable `Vary`: evict stored copy.
+            self.remove_key(&key);
+            return CachedEntry {
+                url: previous.url,
+                bucket: previous.bucket,
+                status: previous.status,
+                content_type,
+                etag,
+                last_modified,
+                stored_at: now,
+                expires_at: 0,
+                must_revalidate: true,
+                body: previous.body,
+            };
+        };
 
         let updated = CachedEntry {
             url: previous.url,
@@ -607,13 +807,15 @@ impl HttpCache {
             etag,
             last_modified,
             stored_at: now,
-            expires_at,
-            must_revalidate,
+            expires_at: policy.expires_at,
+            must_revalidate: policy.must_revalidate,
             body: previous.body,
         };
-        self.revalidated.fetch_add(1, Ordering::Relaxed);
-        let key = cache_key(bucket, url);
-        self.write_disk(&key, &updated);
+        if policy.disk_persist {
+            self.write_disk(&key, &updated);
+        } else if let Some(path) = self.disk_path(&key) {
+            let _ = std::fs::remove_file(path);
+        }
         self.mem.lock().unwrap_or_else(|e| e.into_inner()).insert(key, updated.clone());
         updated
     }
@@ -705,11 +907,18 @@ impl HttpCache {
         let Some(dir) = &self.dir else { return };
         let _ = std::fs::create_dir_all(dir);
         let path = dir.join(format!("{key}.zcache"));
-        let tmp = dir.join(format!("{key}.{}.tmp", std::process::id()));
+        let seq = WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!("{key}.{}.{seq}.tmp", std::process::id()));
         let bytes = encode_disk_entry(entry);
-        if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, &path).is_err() {
-            let _ = std::fs::remove_file(&path);
-            let _ = std::fs::rename(&tmp, &path);
+        if std::fs::write(&tmp, &bytes).is_ok() {
+            if std::fs::rename(&tmp, &path).is_err() {
+                let _ = std::fs::remove_file(&path);
+                if std::fs::rename(&tmp, &path).is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp);
         }
         let n = self.writes_since_trim.fetch_add(1, Ordering::Relaxed) + 1;
         if n.is_multiple_of(TRIM_EVERY_WRITES) {

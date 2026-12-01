@@ -244,10 +244,24 @@ fn paint(card: &Card, crtc: crtc::Handle, state: &mut State) {
 }
 
 fn rect((x, y): (i32, i32), rotation: u8, max_w: i32, max_h: i32) -> ClipRect {
-    let clamp_x = |v: i32| v.clamp(0, max_w.min(u16::MAX as i32)) as u16;
-    let clamp_y = |v: i32| v.clamp(0, max_h.min(u16::MAX as i32)) as u16;
+    let hi_x = max_w.clamp(0, u16::MAX as i32);
+    let hi_y = max_h.clamp(0, u16::MAX as i32);
+    let clamp_x = |v: i32| v.clamp(0, hi_x) as u16;
+    let clamp_y = |v: i32| v.clamp(0, hi_y) as u16;
     let ((w, h), _) = turned_box(rotation);
-    ClipRect::new(clamp_x(x), clamp_y(y), clamp_x(x + w), clamp_y(y + h))
+    ClipRect::new(clamp_x(x), clamp_y(y), clamp_x(x.saturating_add(w)), clamp_y(y.saturating_add(h)))
+}
+
+/// Closes the GEM handle returned by `GETFB` once mapped (or on early error).
+struct GemHandleGuard<'a> {
+    card: &'a Card,
+    handle: u32,
+}
+
+impl Drop for GemHandleGuard<'_> {
+    fn drop(&mut self) {
+        let _ = drm_ffi::gem::close(self.card.as_fd(), self.handle);
+    }
 }
 
 /// A framebuffer's pixels, mapped: 32 bits each, rows `stride` apart.
@@ -270,12 +284,32 @@ impl Mapping {
             fail("no buffer handle");
             return None;
         };
+        // `DRM_IOCTL_MODE_GETFB` allocates a new GEM handle reference for this fd;
+        // closing it after `mmap` keeps the mapping alive without leaking VRAM.
+        let _gem_guard = GemHandleGuard { card, handle: u32::from(handle) };
+        if info.bpp() != 32 {
+            fail(&format!("unsupported bpp {}", info.bpp()));
+            return None;
+        }
         let (width, height) = info.size();
         let pitch = info.pitch() as usize;
+        if width == 0
+            || height == 0
+            || width > i32::MAX as u32
+            || height > i32::MAX as u32
+            || !pitch.is_multiple_of(4)
+            || (width as usize).checked_mul(4).is_none_or(|row| row > pitch)
+        {
+            fail("invalid framebuffer dimensions or pitch");
+            return None;
+        }
+        let Some(len) = pitch.checked_mul(height as usize) else {
+            fail("framebuffer mapping size overflow");
+            return None;
+        };
         let map = drm_ffi::mode::dumbbuffer::map(card.as_fd(), u32::from(handle), 0, 0)
             .inspect_err(|e| fail(&format!("MAP_DUMB: {e}")))
             .ok()?;
-        let len = pitch * height as usize;
         let ptr = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),

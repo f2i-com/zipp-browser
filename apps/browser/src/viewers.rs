@@ -26,17 +26,24 @@ const PDF_SCALE: f32 = 96.0 / 72.0;
 const NAVIGATION_ACCEPT: &str =
     "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8";
 
+const MAX_DOC_BYTES: usize = 128 * 1024 * 1024;
+
 /// Load `url` as a top-level document: the page's own HTML, or a viewer page
 /// for anything else.
 ///
 /// With `allow_download` false (prerendering), content that would be saved to
 /// disk is an error instead -- a background prefetch must never write files.
 pub(crate) fn fetch_document(url: &str, allow_download: bool) -> Result<String, String> {
-    if let Some(path) = url.strip_prefix("file://") {
-        let path = local_path(path);
+    if url.starts_with("file:") {
+        let path = crate::parse_local_file_url(url)
+            .ok_or_else(|| format!("invalid or remote file URL: {url}"))?;
         // An app (`--app`) shows its own files, not the machine's.
         if !crate::within_app_files(&path) {
             return Err(format!("{} is not this app's to read", path.display()));
+        }
+        let meta = std::fs::metadata(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        if meta.len() > MAX_DOC_BYTES as u64 {
+            return Err(format!("{} exceeds {} MiB limit", path.display(), MAX_DOC_BYTES / (1024 * 1024)));
         }
         let bytes = std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         let mime = mime_from_extension(&path);
@@ -82,6 +89,7 @@ pub(crate) fn fetch_document(url: &str, allow_download: bool) -> Result<String, 
         }
     }
     let response = req.send().map_err(|e| e.to_string())?;
+    let final_url = response.url().as_str().to_string();
     let status = response.status().as_u16();
     if status == 304
         && let Some(prev) = revalidate
@@ -107,18 +115,18 @@ pub(crate) fn fetch_document(url: &str, allow_download: bool) -> Result<String, 
         .filter(|m| !m.is_empty());
     let disposition_name = header(reqwest::header::CONTENT_DISPOSITION).and_then(|d| disposition_filename(&d));
 
-    // HTML and text go through `text()`, which honours the declared charset.
+    let bytes = crate::read_response_capped(response, MAX_DOC_BYTES, url)?;
+    if final_url == url {
+        cache.store("doc", url, status, &resp_headers, bytes.clone());
+    }
     if mime.as_deref().is_some_and(|m| is_html_mime(m) || is_text_mime(m)) {
-        let text = response.text().map_err(|e| e.to_string())?;
-        cache.store("doc", url, status, &resp_headers, text.as_bytes().to_vec());
+        let text = String::from_utf8_lossy(&bytes).into_owned();
         return Ok(if mime.as_deref().is_some_and(is_html_mime) {
             text
         } else {
             text_viewer_html(url, &text)
         });
     }
-    let bytes = response.bytes().map_err(|e| e.to_string())?.to_vec();
-    cache.store("doc", url, status, &resp_headers, bytes.clone());
     classify(url, bytes, mime, disposition_name, allow_download)
 }
 
@@ -152,15 +160,29 @@ fn classify(
     Ok(download_page_html(url, &saved, bytes.len()))
 }
 
-/// `zipp-save:<url>` -- the PDF viewer's Save button. Fetches the file again,
-/// writes it to Downloads, and returns the viewer with a note saying where.
+/// `zipp-save:` -- the PDF viewer's Save button. Fetches the file again,
+/// validates it as a PDF, writes it to Downloads, and returns the viewer with a note.
 pub(crate) fn save_pdf(url: &str) -> Result<String, String> {
-    let bytes = if let Some(path) = url.strip_prefix("file://") {
-        std::fs::read(local_path(path)).map_err(|e| e.to_string())?
-    } else {
+    let bytes = if url.starts_with("file:") {
+        let path = crate::parse_local_file_url(url)
+            .ok_or_else(|| format!("invalid or remote file URL: {url}"))?;
+        if !crate::within_app_files(&path) {
+            return Err(format!("{} is not this app's to read", path.display()));
+        }
+        let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
+        if meta.len() > MAX_DOC_BYTES as u64 {
+            return Err(format!("{} exceeds {} MiB limit", path.display(), MAX_DOC_BYTES / (1024 * 1024)));
+        }
+        std::fs::read(&path).map_err(|e| e.to_string())?
+    } else if url.starts_with("http://") || url.starts_with("https://") {
         let response = crate::http_client().get(url).send().map_err(|e| e.to_string())?;
-        response.bytes().map_err(|e| e.to_string())?.to_vec()
+        crate::read_response_capped(response, MAX_DOC_BYTES, url)?
+    } else {
+        return Err(format!("unsupported save scheme: {url}"));
     };
+    // Validate as a readable PDF before writing anything to Downloads.
+    hayro::hayro_syntax::Pdf::new(bytes.clone())
+        .map_err(|e| format!("not a readable PDF: {e:?}"))?;
     let saved = save_to_downloads(&filename_from_url(url), &bytes)?;
     eprintln!("[DOWNLOAD] {url} -> {}", saved.display());
     pdf_viewer_html(url, &bytes, Some(&format!("Saved to {}", saved.display())))
@@ -205,6 +227,11 @@ fn pdf_viewer_html(url: &str, bytes: &[u8], notice: Option<&str>) -> Result<Stri
     let notice = notice
         .map(|n| format!(r#"<div class="pdf-notice">{}</div>"#, escape(n)))
         .unwrap_or_default();
+    let save_href = format!(
+        "zipp-save:?__zipp_chrome={}&url={}",
+        crate::chrome_token(),
+        urlencoding::encode(url)
+    );
     Ok(format!(
         r#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>{name}</title><style>
 html,body{{margin:0;background:#525659}}
@@ -216,16 +243,29 @@ html,body{{margin:0;background:#525659}}
 .pdf-pages{{padding:16px 0 8px}}
 .pdf-page{{display:block;margin:0 auto 16px;max-width:calc(100% - 32px);height:auto;background:#fff;box-shadow:0 2px 6px rgba(0,0,0,.45)}}
 .pdf-more{{color:#e8eaed;font:14px Arial,sans-serif;text-align:center;margin:8px 0 24px}}
-</style></head><body><div class="pdf-bar"><span class="pdf-name">{name}</span><span class="pdf-count">{count}</span><a class="pdf-save" href="zipp-save:{href}">Save</a></div>{notice}<div class="pdf-pages">{body}</div></body></html>"#,
-        href = escape(url),
+</style></head><body><div class="pdf-bar"><span class="pdf-name">{name}</span><span class="pdf-count">{count}</span><a class="pdf-save" href="{href}">Save</a></div>{notice}<div class="pdf-pages">{body}</div></body></html>"#,
+        href = escape(&save_href),
     ))
+}
+
+fn safe_image_mime(mime: &str) -> &str {
+    let valid = mime.starts_with("image/")
+        && mime.len() <= 64
+        && mime
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'+' | b'-' | b'.'));
+    if valid { mime } else { "image/png" }
 }
 
 fn image_viewer_html(url: &str, bytes: &[u8], mime: &str) -> String {
     let name = escape(&filename_from_url(url));
+    let safe_mime = safe_image_mime(mime);
     // A data URI rather than the URL: the bytes are already here, and a URL that
     // needed cookies or a one-time token would not load a second time.
-    let src = format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes));
+    let src = format!(
+        "data:{safe_mime};base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    );
     format!(
         r#"<!DOCTYPE html><html><head><meta charset="utf-8"><title>{name}</title><style>
 html,body{{margin:0;background:#0e0e0e}}
@@ -426,20 +466,6 @@ pub(crate) fn image_info(url: &str) -> Result<String, String> {
     Ok(format!("{{\"width\":{},\"height\":{}}}", size.0, size.1))
 }
 
-/// `file:///C:/x`, `file://C:/x` and `file:///c%3A/x` alike.
-pub(crate) fn local_path(path: &str) -> PathBuf {
-    // A file URL's query and fragment are not part of the path (`app.js?v=2`
-    // is app.js); a `?` or `#` in a file's name is percent-encoded.
-    let path = path.split(['?', '#']).next().unwrap_or_default();
-    let path = path.trim_start_matches('/');
-    let path = urlencoding::decode(path).map(|c| c.into_owned()).unwrap_or_else(|_| path.to_string());
-    // Off Windows a file URL's path is absolute: `file:///app/x` is `/app/x`,
-    // not `app/x` in whatever directory the browser was started from.
-    #[cfg(not(windows))]
-    let path = format!("/{path}");
-    PathBuf::from(path)
-}
-
 // ---------------------------------------------------------------------------
 // Downloads
 // ---------------------------------------------------------------------------
@@ -452,32 +478,86 @@ fn downloads_dir() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
 }
 
-/// Write `bytes` to Downloads under a safe form of `name`, never overwriting:
+/// Write `bytes` to Downloads under a safe form of `name`, atomically never overwriting:
 /// `a.pdf`, then `a (1).pdf`, `a (2).pdf`, ...
 fn save_to_downloads(name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    use std::io::Write as _;
     let dir = downloads_dir();
     let safe = sanitize_filename(name);
     let (stem, ext) = match safe.rsplit_once('.') {
         Some((stem, ext)) if !stem.is_empty() => (stem.to_string(), format!(".{ext}")),
         _ => (safe.clone(), String::new()),
     };
-    let mut path = dir.join(&safe);
-    let mut n = 1;
-    while path.exists() {
-        path = dir.join(format!("{stem} ({n}){ext}"));
-        n += 1;
+    for n in 0u32..10_000 {
+        let candidate = if n == 0 {
+            dir.join(&safe)
+        } else {
+            dir.join(format!("{stem} ({n}){ext}"))
+        };
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                if let Err(e) = file.write_all(bytes) {
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(format!("cannot save {}: {e}", candidate.display()));
+                }
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("cannot save {}: {e}", candidate.display())),
+        }
     }
-    std::fs::write(&path, bytes).map_err(|e| format!("cannot save {}: {e}", path.display()))?;
-    Ok(path)
+    Err(format!("cannot save {safe}: too many existing files in {}", dir.display()))
+}
+
+fn is_windows_reserved_device(stem: &str) -> bool {
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
 }
 
 fn sanitize_filename(name: &str) -> String {
     let cleaned: String = name
         .chars()
         .map(|c| if c.is_control() || r#"<>:"/\|?*"#.contains(c) { '_' } else { c })
+        .take(200)
         .collect();
     let cleaned = cleaned.trim().trim_matches('.').to_string();
-    if cleaned.is_empty() { "download".to_string() } else { cleaned }
+    if cleaned.is_empty() {
+        return "download".to_string();
+    }
+    let stem = cleaned.split('.').next().unwrap_or("");
+    if is_windows_reserved_device(stem) {
+        format!("_{cleaned}")
+    } else {
+        cleaned
+    }
 }
 
 fn human_size(bytes: usize) -> String {

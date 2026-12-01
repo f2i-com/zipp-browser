@@ -74,6 +74,32 @@ mod viewers;
 // Global caches
 // ---------------------------------------------------------------------------
 
+fn accept_invalid_certs() -> bool {
+    std::env::var("ZIPP_ACCEPT_INVALID_CERTS")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+const MAX_HTTP_RESPONSE_BYTES: usize = 128 * 1024 * 1024;
+
+fn read_response_capped(
+    resp: reqwest::blocking::Response,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    if resp.content_length().is_some_and(|len| len > max_bytes as u64) {
+        return Err(format!("Error: {label}: response exceeds {} MiB limit", max_bytes / (1024 * 1024)));
+    }
+    let mut bytes = Vec::new();
+    resp.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Error: reading {label}: {e}"))?;
+    if bytes.len() > max_bytes {
+        return Err(format!("Error: {label}: response exceeds {} MiB limit", max_bytes / (1024 * 1024)));
+    }
+    Ok(bytes)
+}
+
 lazy_static::lazy_static! {
     /// The URL of the page currently loaded, so a relative `window.open` or
     /// `location.assign` from the page can be resolved against it.
@@ -88,15 +114,19 @@ lazy_static::lazy_static! {
     /// page does not get to act as the person on a site it is not.
     static ref ANONYMOUS_CLIENT: reqwest::blocking::Client = reqwest::blocking::Client::builder()
         .redirect(reqwest::redirect::Policy::limited(10))
-        .danger_accept_invalid_certs(std::env::var_os("ZIPP_ACCEPT_INVALID_CERTS").is_some())
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(60))
+        .danger_accept_invalid_certs(accept_invalid_certs())
         .user_agent(USER_AGENT)
         .build()
         .expect("http client");
     static ref HTTP_CLIENT: reqwest::blocking::Client = reqwest::blocking::Client::builder()
         .redirect(reqwest::redirect::Policy::limited(10))
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(60))
         // A proxy on the path that signs what it passes on is told apart by
-        // asking for it (`ZIPP_ACCEPT_INVALID_CERTS`), not by trusting anyone.
-        .danger_accept_invalid_certs(std::env::var_os("ZIPP_ACCEPT_INVALID_CERTS").is_some())
+        // asking for it (`ZIPP_ACCEPT_INVALID_CERTS=1`), not by trusting anyone.
+        .danger_accept_invalid_certs(accept_invalid_certs())
         .user_agent(USER_AGENT)
         // Every `fetch()` the page's JS makes goes through this client. Without
         // a cookie store it discarded every `Set-Cookie` the server sent, so a
@@ -111,13 +141,17 @@ lazy_static::lazy_static! {
         .expect("failed to build HTTP client");
     static ref ANONYMOUS_MOBILE_CLIENT: reqwest::blocking::Client = reqwest::blocking::Client::builder()
         .redirect(reqwest::redirect::Policy::limited(10))
-        .danger_accept_invalid_certs(std::env::var_os("ZIPP_ACCEPT_INVALID_CERTS").is_some())
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(60))
+        .danger_accept_invalid_certs(accept_invalid_certs())
         .user_agent(MOBILE_USER_AGENT)
         .build()
         .expect("mobile http client");
     static ref MOBILE_HTTP_CLIENT: reqwest::blocking::Client = reqwest::blocking::Client::builder()
         .redirect(reqwest::redirect::Policy::limited(10))
-        .danger_accept_invalid_certs(std::env::var_os("ZIPP_ACCEPT_INVALID_CERTS").is_some())
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(60))
+        .danger_accept_invalid_certs(accept_invalid_certs())
         .user_agent(MOBILE_USER_AGENT)
         .cookie_provider(zipp_shell::cookies::jar())
         .build()
@@ -418,7 +452,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
 
 fn print_usage() {
     println!(
-        "ZIPP Browser v{} (Part of the ZIPP Project · zipp-vm 0.0.40 + Stylo + Taffy + TinySkia)\n\
+        "ZIPP Browser v{} (Part of the ZIPP Project · zipp-vm {} + Stylo + Taffy + TinySkia)\n\
          \n\
          USAGE:\n\
          \x20 zipp-browser [OPTIONS] [URL]\n\
@@ -454,7 +488,8 @@ fn print_usage() {
          \x20 Alt+Home              Go to configured Start Page\n\
          \x20 Alt+Left / Alt+Right  History Back / Forward\n\
          \x20 F5 / Ctrl+R           Reload page",
-        env!("CARGO_PKG_VERSION")
+        env!("CARGO_PKG_VERSION"),
+        env!("ZIPP_VM_VERSION"),
     );
 }
 
@@ -471,6 +506,19 @@ const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 (K
 #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
 const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Zipp/1.0";
 
+/// Desktop platform substitution independent of runtime Mobile View toggles.
+fn platform_shim_desktop(js: &str) -> String {
+    #[cfg(target_os = "linux")]
+    {
+        let platform = if cfg!(target_arch = "aarch64") { "Linux aarch64" } else { "Linux x86_64" };
+        js.replace("Windows NT 10.0; Win64; x64", &format!("X11; {platform}"))
+            .replace("platform:\"Win32\"", &format!("platform:\"{platform}\""))
+            .replace("platform: \"Win32\"", &format!("platform: \"{platform}\""))
+    }
+    #[cfg(not(target_os = "linux"))]
+    js.to_string()
+}
+
 /// A shim with the platform it is told about made this one's: the shims say
 /// Windows (`navigator.userAgent`, `navigator.platform`), as `USER_AGENT` does
 /// there.
@@ -484,15 +532,7 @@ pub(crate) fn platform_shim(js: &str) -> String {
             .replace("maxTouchPoints:0", "maxTouchPoints:5")
             .replace("orientation:{type:\"landscape-primary\",angle:0}", "orientation:{type:\"portrait-primary\",angle:0}");
     }
-    #[cfg(target_os = "linux")]
-    {
-        let platform = if cfg!(target_arch = "aarch64") { "Linux aarch64" } else { "Linux x86_64" };
-        js.replace("Windows NT 10.0; Win64; x64", &format!("X11; {platform}"))
-            .replace("platform:\"Win32\"", &format!("platform:\"{platform}\""))
-            .replace("platform: \"Win32\"", &format!("platform: \"{platform}\""))
-    }
-    #[cfg(not(target_os = "linux"))]
-    js.to_string()
+    platform_shim_desktop(js)
 }
 
 // ---------------------------------------------------------------------------
@@ -529,7 +569,7 @@ fn main() {
             return;
         }
         CliAction::Version => {
-            println!("zipp-browser {} (ZIPP v0.0.40 · Apache-2.0)", env!("CARGO_PKG_VERSION"));
+            println!("zipp-browser {} (ZIPP v{} · Apache-2.0)", env!("CARGO_PKG_VERSION"), env!("ZIPP_VM_VERSION"));
             return;
         }
         CliAction::ClearCacheOnly => {
@@ -1077,7 +1117,7 @@ fn prerender_linked_pages(html: &str, base_url: &str) {
             page_cache_put(link.clone(), page);
         }
     }
-    eprintln!("[PRERENDER] Done -- {} pages cached", PAGE_CACHE.lock().unwrap().len());
+    eprintln!("[PRERENDER] Done -- {} pages cached", PAGE_CACHE.lock().unwrap_or_else(|e| e.into_inner()).len());
 }
 
 // ---------------------------------------------------------------------------
@@ -1128,9 +1168,23 @@ fn load_fonts() -> FontContext {
 // Networking
 // ---------------------------------------------------------------------------
 
+pub(crate) fn parse_local_file_url(url: &str) -> Option<std::path::PathBuf> {
+    let parsed = url::Url::parse(url).ok()?;
+    if parsed.scheme() != "file" {
+        return None;
+    }
+    if let Some(host) = parsed.host_str()
+        && !host.is_empty()
+        && !host.eq_ignore_ascii_case("localhost")
+    {
+        return None;
+    }
+    parsed.to_file_path().ok()
+}
+
 fn fetch(url: &str) -> Result<String, String> {
     if url.starts_with("blob:") {
-        let (_, bytes) = lookup_blob(url).ok_or_else(|| format!("blob URL not found: {url}"))?;
+        let (_, bytes) = lookup_blob_for_caller(url).ok_or_else(|| format!("blob URL not found: {url}"))?;
         return Ok(String::from_utf8_lossy(&bytes).into_owned());
     }
     if url.starts_with("data:") {
@@ -1141,8 +1195,9 @@ fn fetch(url: &str) -> Result<String, String> {
     // is what makes a local CSS test corpus possible: comparing against another
     // browser on hand-written test cases is far more precise than only ever
     // loading live sites.
-    if let Some(path) = url.strip_prefix("file://") {
-        let path = viewers::local_path(path);
+    if url.starts_with("file:") {
+        let path = parse_local_file_url(url)
+            .ok_or_else(|| format!("invalid or remote file URL: {url}"))?;
         if !page_may_read(&path) {
             return Err(format!("{} is not this page's to read", path.display()));
         }
@@ -1169,6 +1224,7 @@ fn fetch(url: &str) -> Result<String, String> {
         }
     }
     let resp = req.send().map_err(|e| e.to_string())?;
+    let final_url = resp.url().as_str().to_string();
     let status = resp.status().as_u16();
     if status == 304
         && let Some(prev) = revalidate
@@ -1177,8 +1233,10 @@ fn fetch(url: &str) -> Result<String, String> {
         return Ok(String::from_utf8_lossy(&refreshed.body).into_owned());
     }
     let resp_headers = resp.headers().clone();
-    let bytes = resp.bytes().map_err(|e| e.to_string())?.to_vec();
-    cache.store("sub", url, status, &resp_headers, bytes.clone());
+    let bytes = read_response_capped(resp, MAX_HTTP_RESPONSE_BYTES, url)?;
+    if final_url == url {
+        cache.store("sub", url, status, &resp_headers, bytes.clone());
+    }
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
@@ -1676,7 +1734,7 @@ static APP_FILES: Mutex<Vec<std::path::PathBuf>> = Mutex::new(Vec::new());
 static APP_STORAGE: Mutex<Option<String>> = Mutex::new(None);
 
 pub(crate) fn app_storage_name() -> Option<String> {
-    APP_STORAGE.lock().unwrap().clone()
+    APP_STORAGE.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// Set for a run that loads a trusted tree of test pages (`--reftest`), whose
@@ -1685,7 +1743,7 @@ static ANY_FILE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 
 /// `--app <url> [file ...]`: the page's folder, when it is on disk, and the files.
 fn allow_app_files(url: &str, files: impl Iterator<Item = String>) {
-    let mut allowed = APP_FILES.lock().unwrap();
+    let mut allowed = APP_FILES.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(dir) = url::Url::parse(url).ok().and_then(|u| u.to_file_path().ok()).and_then(|p| p.parent().map(Into::into)) {
         allowed.extend(std::fs::canonicalize::<std::path::PathBuf>(dir));
     }
@@ -1698,7 +1756,7 @@ fn allow_app_files(url: &str, files: impl Iterator<Item = String>) {
         let hash = f.to_string_lossy().bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
         format!("app_{hash:016x}")
     });
-    *APP_STORAGE.lock().unwrap() = named;
+    *APP_STORAGE.lock().unwrap_or_else(|e| e.into_inner()) = named;
     allowed.extend(files);
     // Nothing that exists: then nothing at all, rather than everything.
     if allowed.is_empty() {
@@ -1708,11 +1766,11 @@ fn allow_app_files(url: &str, files: impl Iterator<Item = String>) {
 
 /// Whether `path` is within what `--app` allowed (anything, outside `--app`).
 pub(crate) fn is_app() -> bool {
-    !APP_FILES.lock().unwrap().is_empty()
+    !APP_FILES.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
 }
 
 pub(crate) fn within_app_files(path: &std::path::Path) -> bool {
-    let allowed = APP_FILES.lock().unwrap();
+    let allowed = APP_FILES.lock().unwrap_or_else(|e| e.into_inner());
     allowed.is_empty() || std::fs::canonicalize(path).is_ok_and(|real| allowed.iter().any(|a| real.starts_with(a)))
 }
 
@@ -1785,11 +1843,15 @@ pub(crate) fn page_url() -> String {
 }
 
 /// Folders any page on disk may read, besides its own: `ZIPP_FILE_ROOTS`,
-/// separated by `:`. zipp-linux names the pages of its image, which load from
-/// beside each other.
+/// separated by the platform path list separator (`:` on Unix, `;` on Windows).
 fn file_roots() -> Vec<std::path::PathBuf> {
-    std::env::var("ZIPP_FILE_ROOTS")
-        .map(|roots| roots.split(':').filter(|r| !r.is_empty()).filter_map(|r| std::fs::canonicalize(r).ok()).collect())
+    std::env::var_os("ZIPP_FILE_ROOTS")
+        .map(|roots| {
+            std::env::split_paths(&roots)
+                .filter(|r| !r.as_os_str().is_empty())
+                .filter_map(|r| std::fs::canonicalize(r).ok())
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -1873,6 +1935,10 @@ fn caller_blob_origin() -> String {
         .unwrap_or_else(|| "null".to_string())
 }
 
+const MAX_BLOB_ENTRIES: usize = 4096;
+const MAX_BLOB_TOTAL_BYTES: usize = 256 * 1024 * 1024;
+const MAX_SINGLE_BLOB_BYTES: usize = 128 * 1024 * 1024;
+
 pub(crate) fn store_blob(_origin_hint: &str, mime: &str, bytes: Vec<u8>) -> String {
     let origin = caller_blob_origin();
     let scope = async_fetch::current_scope();
@@ -1889,10 +1955,26 @@ pub(crate) fn store_blob(_origin_hint: &str, mime: &str, bytes: Vec<u8>) -> Stri
     };
     let base = if origin.is_empty() || origin == "null" { "null" } else { origin.trim_end_matches('/') };
     let url = format!("blob:{base}/zipp-{token}");
-    BLOB_STORE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(url.clone(), BlobEntry { mime: mime.to_string(), bytes, origin, scope });
+    let mut store = BLOB_STORE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut total_bytes: usize = store.values().map(|e| e.bytes.len()).sum();
+    while !store.is_empty()
+        && (store.len() >= MAX_BLOB_ENTRIES
+            || total_bytes.saturating_add(bytes.len()) > MAX_BLOB_TOTAL_BYTES)
+    {
+        let victim = store
+            .iter()
+            .find(|(_, e)| e.scope != scope)
+            .or_else(|| store.iter().next())
+            .map(|(k, _)| k.clone());
+        if let Some(k) = victim {
+            if let Some(removed) = store.remove(&k) {
+                total_bytes = total_bytes.saturating_sub(removed.bytes.len());
+            }
+        } else {
+            break;
+        }
+    }
+    store.insert(url.clone(), BlobEntry { mime: mime.to_string(), bytes, origin, scope });
     url
 }
 
@@ -1963,13 +2045,19 @@ pub(crate) fn decode_data_url(url: &str) -> Option<(String, Vec<u8>)> {
         mime = "text/plain;charset=US-ASCII".to_string();
     }
     let bytes = if is_base64 {
-        let cleaned: String = payload.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-        let decoded = urlencoding::decode(&cleaned).unwrap_or(std::borrow::Cow::Borrowed(&cleaned));
+        if payload.len() > MAX_HTTP_RESPONSE_BYTES {
+            return None;
+        }
+        let decoded = urlencoding::decode(payload).unwrap_or(std::borrow::Cow::Borrowed(payload));
+        let cleaned: String = decoded.chars().filter(|c| !c.is_ascii_whitespace()).collect();
         base64::engine::general_purpose::STANDARD
-            .decode(decoded.as_bytes())
-            .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(decoded.as_bytes()))
+            .decode(cleaned.as_bytes())
+            .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(cleaned.as_bytes()))
             .ok()?
     } else {
+        if payload.len() > MAX_HTTP_RESPONSE_BYTES {
+            return None;
+        }
         urlencoding::decode_binary(payload.as_bytes()).into_owned()
     };
     Some((mime, bytes))
@@ -2070,17 +2158,18 @@ fn fetch_bytes_with_mime(url: &str, creds: CredentialsMode) -> Result<(u16, Stri
             None => Err(format!("TypeError: Failed to fetch: invalid data URL: {url}")),
         };
     }
-    if let Ok(parsed) = url::Url::parse(url)
-        && parsed.scheme() == "file" {
-            let path = parsed.to_file_path().map_err(|_| format!("Error: GET {url}: not a file path"))?;
-            if !page_may_read(&path) {
-                return Ok((403, String::new(), Vec::new()));
-            }
-            return match std::fs::read(&path) {
-                Ok(bytes) => Ok((200, guess_mime_from_url(url).to_string(), bytes)),
-                Err(_) => Ok((404, String::new(), Vec::new())),
-            };
+    if url.starts_with("file:") {
+        let path = parse_local_file_url(url)
+            .ok_or_else(|| format!("Error: GET {url}: invalid or remote file path"))?;
+        if !page_may_read(&path) {
+            return Ok((403, String::new(), Vec::new()));
         }
+        return match std::fs::read(&path) {
+            Ok(bytes) => Ok((200, guess_mime_from_url(url).to_string(), bytes)),
+            Err(_) => Ok((404, String::new(), Vec::new())),
+        };
+    }
+    let page_origin = web_origin(&page_url()).map(|o| o.ascii_serialization());
     let cache = zipp_shell::cache::global();
     let revalidate = if creds != CredentialsMode::Omit {
         match cache.lookup("sub", url) {
@@ -2095,6 +2184,9 @@ fn fetch_bytes_with_mime(url: &str, creds: CredentialsMode) -> Result<(u16, Stri
     };
 
     let mut req = client_for_page(url, creds).get(url);
+    if let Some(ref origin) = page_origin {
+        req = req.header("Origin", origin.as_str());
+    }
     if let Some(ref prev) = revalidate {
         if let Some(ref etag) = prev.etag {
             req = req.header(reqwest::header::IF_NONE_MATCH, etag.as_str());
@@ -2104,6 +2196,13 @@ fn fetch_bytes_with_mime(url: &str, creds: CredentialsMode) -> Result<(u16, Stri
         }
     }
     let resp = req.send().map_err(|e| format!("Error: GET {url}: {e}"))?;
+    let final_url = resp.url().as_str().to_string();
+    if let Some(ref origin) = page_origin
+        && resp.url().origin().ascii_serialization() != *origin
+        && !cors_allows(&resp, origin, creds)
+    {
+        return Err(format!("TypeError: Failed to fetch: {final_url} does not allow {origin} to read it"));
+    }
     let status = resp.status().as_u16();
     if status == 304
         && let Some(prev) = revalidate
@@ -2117,8 +2216,8 @@ fn fetch_bytes_with_mime(url: &str, creds: CredentialsMode) -> Result<(u16, Stri
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let bytes = resp.bytes().map_err(|e| format!("Error: reading {url}: {e}"))?.to_vec();
-    if creds != CredentialsMode::Omit {
+    let bytes = read_response_capped(resp, MAX_HTTP_RESPONSE_BYTES, url)?;
+    if creds != CredentialsMode::Omit && final_url == url {
         cache.store("sub", url, status, &resp_headers, bytes.clone());
     }
     Ok((status, mime, bytes))
@@ -2188,8 +2287,8 @@ fn cors_allows(resp: &reqwest::blocking::Response, origin: &str, creds: Credenti
 
 /// A request a form could not make (a PUT, a JSON POST) asks first, so that
 /// a site that never heard of CORS is not sent one by a page elsewhere.
+/// Per the Fetch spec, preflight OPTIONS requests never carry credentials/cookies.
 fn cors_preflight(
-    client: &'static reqwest::blocking::Client,
     method: &str,
     url: &str,
     origin: &str,
@@ -2197,25 +2296,63 @@ fn cors_preflight(
     extra_header_names: &[String],
     creds: CredentialsMode,
 ) -> Result<(), String> {
-    let mut req_headers = vec!["content-type".to_string()];
+    let ct_essence = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let mut req_headers: Vec<String> = Vec::new();
+    if matches!(method, "POST" | "PUT" | "PATCH" | "DELETE")
+        && !matches!(
+            ct_essence.as_str(),
+            "" | "text/plain" | "application/x-www-form-urlencoded" | "multipart/form-data"
+        )
+    {
+        req_headers.push("content-type".to_string());
+    }
     for h in extra_header_names {
         let low = h.to_ascii_lowercase();
-        if !req_headers.contains(&low) {
+        if !matches!(
+            low.as_str(),
+            "accept" | "accept-language" | "content-language" | "content-type"
+        ) && !req_headers.contains(&low)
+        {
             req_headers.push(low);
         }
     }
-    let resp = client
+    let mut preflight = anonymous_http_client()
         .request(reqwest::Method::OPTIONS, url)
         .header("Origin", origin)
-        .header("Access-Control-Request-Method", method)
-        .header("Access-Control-Request-Headers", req_headers.join(", "))
+        .header("Access-Control-Request-Method", method);
+    if !req_headers.is_empty() {
+        preflight = preflight.header("Access-Control-Request-Headers", req_headers.join(", "));
+    }
+    let resp = preflight
         .send()
         .map_err(|e| format!("TypeError: Failed to fetch: {method} {url}: {e}"))?;
-    let methods = resp.headers().get("access-control-allow-methods").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-    let allowed = resp.status().is_success()
-        && cors_allows(&resp, origin, creds)
-        && (matches!(method, "GET" | "HEAD" | "POST")
-            || methods.split(',').any(|m| m.trim() == "*" || m.trim().eq_ignore_ascii_case(method)));
+    let methods = resp
+        .headers()
+        .get("access-control-allow-methods")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let allow_headers_raw = resp
+        .headers()
+        .get("access-control-allow-headers")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let allow_headers: Vec<&str> = allow_headers_raw
+        .split(',')
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .collect();
+    let wildcard_headers = !creds.is_include() && allow_headers.contains(&"*");
+    let headers_ok = req_headers.iter().all(|h| {
+        (wildcard_headers && !h.eq_ignore_ascii_case("authorization"))
+            || allow_headers.iter().any(|ah| ah.eq_ignore_ascii_case(h))
+    });
+    let method_ok = matches!(method, "GET" | "HEAD" | "POST")
+        || methods.split(',').any(|m| {
+            let m = m.trim();
+            (!creds.is_include() && m == "*") || m.eq_ignore_ascii_case(method)
+        });
+    let allowed = resp.status().is_success() && cors_allows(&resp, origin, creds) && method_ok && headers_ok;
     if allowed {
         Ok(())
     } else {
@@ -2323,7 +2460,7 @@ fn browser_host_call_ctx(ctx: &mut dyn HostCtx, kind: &str, args: &[String]) -> 
                 crypto::digest_hex(alg, &[])
             } else {
                 let (addr, count, kind) = ctx.typed_array_region("__zippHostBytes")?;
-                if kind != 1 || len > count {
+                if kind != 1 || len > count || addr == 0 {
                     return Err("RangeError: crypto_digest buffer mismatch".into());
                 }
                 // SAFETY: engine pinned `__zippHostBytes` (`count` u8s at `addr`).
@@ -2406,14 +2543,20 @@ fn browser_host_call_ctx(ctx: &mut dyn HostCtx, kind: &str, args: &[String]) -> 
                 if len == 0 {
                     Vec::new()
                 } else {
+                    if len > MAX_SINGLE_BLOB_BYTES {
+                        return Err("QuotaExceededError: blob exceeds 128 MiB limit".into());
+                    }
                     let (addr, count, kind) = ctx.typed_array_region("__zippHostBytes")?;
-                    if kind != 1 || len > count {
+                    if kind != 1 || len > count || addr == 0 {
                         return Err("RangeError: blob_create buffer mismatch".into());
                     }
                     // SAFETY: engine pinned `__zippHostBytes` (`count` u8s at `addr`).
                     unsafe { std::slice::from_raw_parts(addr as *const u8, len).to_vec() }
                 }
             };
+            if bytes.len() > MAX_SINGLE_BLOB_BYTES {
+                return Err("QuotaExceededError: blob exceeds 128 MiB limit".into());
+            }
             Ok(store_blob(origin, mime, bytes))
         }
         "blob_revoke" => {
@@ -2441,7 +2584,10 @@ fn browser_host_call_ctx(ctx: &mut dyn HostCtx, kind: &str, args: &[String]) -> 
             let url = resolve_page_url(args.first().map(String::as_str).unwrap_or_default());
             let creds = CredentialsMode::from_arg(args.get(1).map(String::as_str).unwrap_or_default());
             let origin = web_origin(&page_url()).map(|o| o.ascii_serialization());
-            let foreign = origin.filter(|_| url.starts_with("http") && !same_origin(&url));
+            let foreign = origin
+                .as_ref()
+                .filter(|_| (url.starts_with("http://") || url.starts_with("https://")) && !same_origin(&url))
+                .cloned();
             let (status, mime, bytes) = match &foreign {
                 None => fetch_bytes_with_mime(&url, creds)?,
                 Some(origin) => {
@@ -2460,7 +2606,8 @@ fn browser_host_call_ctx(ctx: &mut dyn HostCtx, kind: &str, args: &[String]) -> 
                         .and_then(|v| v.to_str().ok())
                         .unwrap_or("")
                         .to_string();
-                    (status, mime, resp.bytes().map_err(|e| format!("Error: reading {url}: {e}"))?.to_vec())
+                    let bytes = read_response_capped(resp, MAX_HTTP_RESPONSE_BYTES, &url)?;
+                    (status, mime, bytes)
                 }
             };
             let len = bytes.len();
@@ -2533,9 +2680,14 @@ fn browser_host_call_ctx(ctx: &mut dyn HostCtx, kind: &str, args: &[String]) -> 
                 if bytes.len() > count {
                     return Err("RangeError: __zippHostBytes is too small".to_string());
                 }
-                // SAFETY: the engine pinned the array: `count` bytes at `addr`,
-                // alive and in place for the rest of this call.
-                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, bytes.len()) };
+                if !bytes.is_empty() {
+                    if addr == 0 {
+                        return Err("RangeError: __zippHostBytes pointer is null".to_string());
+                    }
+                    // SAFETY: the engine pinned the array: `count` bytes at `addr`,
+                    // alive and in place for the rest of this call.
+                    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, bytes.len()) };
+                }
                 Ok(bytes.len().to_string())
             })
         }
@@ -2728,7 +2880,15 @@ enum PreparedHttp {
 }
 
 fn prepare_http_request(args: &[String]) -> Result<PreparedHttp, String> {
-    let method = args.first().map(String::as_str).unwrap_or("GET").to_string();
+    let method = args
+        .first()
+        .map(String::as_str)
+        .unwrap_or("GET")
+        .trim()
+        .to_ascii_uppercase();
+    if matches!(method.as_str(), "CONNECT" | "TRACE" | "TRACK") {
+        return Err(format!("TypeError: Failed to fetch: forbidden method {method}"));
+    }
     let url = args.get(1).map(String::as_str).unwrap_or_default();
     let body = args.get(2).cloned().unwrap_or_default();
     let content_type = args.get(3).map(String::as_str).unwrap_or("");
@@ -2847,18 +3007,19 @@ fn execute_network_http(p: PreparedHttpRequest) -> Result<String, String> {
                 "accept" | "accept-language" | "content-language" | "content-type"
             )
         });
+        let ct_essence = ct_str.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
         let simple = !has_non_simple_header
             && match method_str {
                 "GET" | "HEAD" => true,
                 "POST" => matches!(
-                    ct_str.split(';').next().unwrap_or("").trim(),
+                    ct_essence.as_str(),
                     "text/plain" | "application/x-www-form-urlencoded" | "multipart/form-data"
                 ),
                 _ => false,
             };
         if !simple {
             let names: Vec<String> = extra_headers.iter().map(|(k, _)| k.clone()).collect();
-            cors_preflight(client, method_str, url_str, origin, ct_str, &names, creds)?;
+            cors_preflight(method_str, url_str, origin, ct_str, &names, creds)?;
         }
     }
 
@@ -2888,8 +3049,18 @@ fn execute_network_http(p: PreparedHttpRequest) -> Result<String, String> {
     {
         req = req.header("Origin", origin.as_str());
     }
+    // strict-origin-when-cross-origin Referer policy:
+    // - Same-origin: send full page URL
+    // - Cross-origin: send origin only (never downgrade HTTPS -> HTTP)
     if page_href.starts_with("http://") || page_href.starts_with("https://") {
-        req = req.header("Referer", page_href.as_str());
+        let downgrade = page_href.starts_with("https://") && url_str.starts_with("http://");
+        if !downgrade {
+            if foreign.is_none() {
+                req = req.header("Referer", page_href.as_str());
+            } else if let Some(origin) = &page_origin {
+                req = req.header("Referer", format!("{origin}/"));
+            }
+        }
     }
     req = req
         .header("Sec-Fetch-Mode", "cors")
@@ -2914,11 +3085,17 @@ fn execute_network_http(p: PreparedHttpRequest) -> Result<String, String> {
     let resp = req
         .send()
         .map_err(|e| format!("Error: {method_str} {url_str}: {e}"))?;
-    if let Some(origin) = &foreign
+    let final_url = resp.url().as_str().to_string();
+    let effective_foreign = foreign.as_deref().or_else(|| {
+        page_origin
+            .as_deref()
+            .filter(|orig| resp.url().origin().ascii_serialization() != *orig)
+    });
+    if let Some(origin) = effective_foreign
         && !cors_allows(&resp, origin, creds)
     {
         return Err(format!(
-            "TypeError: Failed to fetch: {url_str} does not allow {origin} to read it"
+            "TypeError: Failed to fetch: {final_url} does not allow {origin} to read it"
         ));
     }
     let cache = zipp_shell::cache::global();
@@ -2946,11 +3123,8 @@ fn execute_network_http(p: PreparedHttpRequest) -> Result<String, String> {
         .unwrap_or("")
         .to_string();
     let headers_json = safe_response_headers_json(&resp_headers);
-    let raw_bytes = resp
-        .bytes()
-        .map_err(|e| format!("Error: reading {url_str}: {e}"))?
-        .to_vec();
-    if cacheable_get {
+    let raw_bytes = read_response_capped(resp, MAX_HTTP_RESPONSE_BYTES, url_str)?;
+    if cacheable_get && final_url == url_str {
         cache.store("sub", url_str, status, &resp_headers, raw_bytes.clone());
     } else if matches!(method_str, "POST" | "PUT" | "PATCH" | "DELETE") {
         cache.invalidate_url(url_str);
@@ -3073,7 +3247,7 @@ fn render_page(
     viewport: (u32, u32),
     fetch_ms: Option<u128>,
 ) -> (String, Option<String>, Option<ScriptState>) {
-    *CURRENT_URL.lock().unwrap() = url.to_string();
+    *CURRENT_URL.lock().unwrap_or_else(|e| e.into_inner()) = url.to_string();
     clear_failed_iframes();
     devtools::new_page(url, html);
     let html = html.to_string();
@@ -3978,22 +4152,49 @@ fn run_zipp_js_inner(
     // a fragment of its own), so they join the graph in document order.
     let mut inline_modules: HashMap<String, String> = HashMap::new();
     let mut import_map = esm::ImportMap::default();
+    let lower_html = html.to_ascii_lowercase();
     let mut pos = 0;
-    while let Some(start) = html[pos..].find("<script") {
+    while pos < lower_html.len() {
+        let next_script = lower_html[pos..].find("<script");
+        let next_comment = lower_html[pos..].find("<!--");
+        if let Some(c_rel) = next_comment
+            && next_script.is_none_or(|s_rel| c_rel < s_rel)
+        {
+            let c_abs = pos + c_rel;
+            pos = match lower_html[c_abs + 4..].find("-->") {
+                Some(end_rel) => c_abs + 4 + end_rel + 3,
+                None => break,
+            };
+            continue;
+        }
+        let Some(start) = next_script else {
+            break;
+        };
         let abs = pos + start;
-        let tag_end = abs + html[abs..].find('>')? + 1;
+        let after_tag_name = lower_html.as_bytes().get(abs + 7).copied();
+        if !matches!(after_tag_name, Some(b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'/')) {
+            pos = abs + 7;
+            continue;
+        }
+        let Some(tag_end_rel) = html[abs..].find('>') else {
+            break;
+        };
+        let tag_end = abs + tag_end_rel + 1;
         let tag = &html[abs..tag_end];
         let ty = attr(tag, "type").unwrap_or_default();
         let ty = ty.trim().to_ascii_lowercase();
+        let is_nomodule = attr(tag, "nomodule").is_some();
         // A `type` that names a non-JS format (importmap, application/json,
         // text/template) is data, not code, and must not be executed.
-        let is_js = ty.is_empty()
-            || ty == "module"
-            || ty == "text/javascript"
-            || ty == "application/javascript";
+        // Module-capable browsers also ignore `<script nomodule>`.
+        let is_js = !is_nomodule
+            && (ty.is_empty()
+                || ty == "module"
+                || ty == "text/javascript"
+                || ty == "application/javascript");
         if let Some(src) = attr(tag, "src") {
             let full = resolve(&base_url, &src);
-            if ty == "module" {
+            if ty == "module" && !is_nomodule {
                 module_entries.push(full);
             } else if is_js {
                 match fetch(&full) {
@@ -4021,7 +4222,7 @@ fn run_zipp_js_inner(
             // behaviour lives in a `<script>` block ran none of it — the tag was
             // parsed for `src`, found none, and moved on.
             let body_start = tag_end;
-            if let Some(close) = html[body_start..].find("</script") {
+            if let Some(close) = lower_html[body_start..].find("</script") {
                 let code = &html[body_start..body_start + close];
                 if ty == "importmap" {
                     import_map.add(code, &base_url, &resolve);
@@ -4063,7 +4264,7 @@ fn run_zipp_js_inner(
 
     static BASE_SHIM: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let base_shim = BASE_SHIM.get_or_init(|| {
-        let dom_shim = platform_shim(&format!("{}\n{}", include_str!("console_shim.js"), include_str!("dom_shim.js")));
+        let dom_shim = platform_shim_desktop(&format!("{}\n{}", include_str!("console_shim.js"), include_str!("dom_shim.js")));
         format!(
             "{HOST_PRELUDE_JS}\n{dom_shim}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
             include_str!("clone.js"),
@@ -4077,19 +4278,23 @@ fn run_zipp_js_inner(
         )
     });
     let router_helpers = include_str!("router_helpers.js");
-    // Substitute the 5 small page placeholders in one pass (avoiding redundant full-shim
-    // copies and the previously dead `__BODY_HTML__` escaping of the entire document).
-    let escaped_url = page_url.replace('\\', "\\\\").replace('\'', "\\'");
+    // Single-pass placeholder substitution so page URL/title values containing
+    // placeholder tokens cannot trigger cross-substitution or JS injection.
+    let escaped_url = js_quoted(page_url);
     let escaped_title = js_quoted(&page_title(html));
     let vw_str = viewport.0.to_string();
     let vh_str = viewport.1.to_string();
     let dark_str = if system_prefers_dark() { "true" } else { "false" };
-    let mut shim_prog = base_shim
-        .replace("__PAGE_URL__", &escaped_url)
-        .replace("__PAGE_TITLE__", &escaped_title)
-        .replace("__VIEWPORT_W__", &vw_str)
-        .replace("__VIEWPORT_H__", &vh_str)
-        .replace("__PREFERS_DARK__", dark_str);
+    let mut shim_prog = replace_placeholders(
+        base_shim,
+        &[
+            ("__PAGE_URL__", escaped_url.as_str()),
+            ("__PAGE_TITLE__", escaped_title.as_str()),
+            ("__VIEWPORT_W__", vw_str.as_str()),
+            ("__VIEWPORT_H__", vh_str.as_str()),
+            ("__PREFERS_DARK__", dark_str),
+        ],
+    );
     if system::allowed() {
         shim_prog.push('\n');
         shim_prog.push_str(include_str!("zipp_shim.js"));
@@ -4672,11 +4877,18 @@ impl NavigationProvider for BrowserNavProvider {
 
         // The PDF viewer's Save button: write the file to Downloads and show the
         // viewer again with a note of where it went.
-        if let Some(target) = url.strip_prefix("zipp-save:") {
-            let target = target.to_string();
+        if url.starts_with("zipp-save:") {
+            if !chrome {
+                eprintln!("[NAV] refused unauthenticated zipp-save action");
+                return;
+            }
+            let target = url::Url::parse(&url)
+                .ok()
+                .and_then(|u| u.query_pairs().find(|(k, _)| k == "url").map(|(_, v)| v.into_owned()))
+                .unwrap_or_default();
             // The file showing, and no other: a page's link could otherwise
             // copy any file to Downloads.
-            if target != tabs::active_url() {
+            if target.is_empty() || target != tabs::active_url() {
                 eprintln!("[NAV] refused to save {target}: it is not the page showing");
                 return;
             }
@@ -4731,12 +4943,27 @@ impl NavigationProvider for BrowserNavProvider {
                 url = normalize_url(&typed);
                 eprintln!("[NAV] Address bar -> {url}");
             }
-        } else if url.starts_with("file:") && !tabs::active_url().starts_with("file:") {
-            // A page on the web does not open the machine's files, by a link
-            // or by script. The person can, by typing the address.
-            eprintln!("[NAV] refused: a page on the web may not open {url}");
-            console::push(console::Level::Error, format!("Not allowed to load local resource: {url}"));
-            return;
+        } else {
+            let lower = url.to_ascii_lowercase();
+            let active = tabs::active_url();
+            if lower.starts_with("file:") && !active.starts_with("file:") {
+                // A page on the web does not open the machine's files, by a link
+                // or by script. The person can, by typing the address.
+                eprintln!("[NAV] refused: a page on the web may not open {url}");
+                console::push(console::Level::Error, format!("Not allowed to load local resource: {url}"));
+                return;
+            }
+            if !chrome
+                && !tabs::is_internal_url(&active)
+                && (lower.starts_with("zipp:")
+                    || lower.starts_with("zipp-")
+                    || lower.starts_with("about:settings")
+                    || lower.starts_with("about:properties")
+                    || lower.starts_with("about:history"))
+            {
+                eprintln!("[NAV] refused: web page may not navigate to internal URL {url}");
+                return;
+            }
         }
 
         if options.new_tab {
@@ -5023,7 +5250,8 @@ fn build_document(final_html: &str, config: DocumentConfig) -> HtmlDocument {
 fn focus_newtab_address_bar(doc: &mut HtmlDocument, url: &str) {
     if url == tabs::NEW_TAB_URL
         && chrome_shown()
-        && let Ok(Some(input_id)) = doc.as_ref().query_selector("#__zipp_url_input")
+        && let Ok(nodes) = doc.as_ref().query_selector_all("#__zipp_url_input")
+        && let Some(input_id) = nodes.into_iter().next_back()
     {
         doc.as_mut().set_focus_to(input_id);
     }
@@ -5080,6 +5308,23 @@ fn head_has_stylesheet_link(head: &str, abs_href: &str) -> bool {
     false
 }
 
+fn escape_style_close(css: &str) -> String {
+    let lower = css.to_ascii_lowercase();
+    if !lower.contains("</style") {
+        return css.to_string();
+    }
+    let mut out = String::with_capacity(css.len() + 8);
+    let mut pos = 0;
+    while let Some(rel) = lower[pos..].find("</style") {
+        let abs = pos + rel;
+        out.push_str(&css[pos..abs]);
+        out.push_str("<\\/style");
+        pos = abs + 7;
+    }
+    out.push_str(&css[pos..]);
+    out
+}
+
 /// Merge dynamically promoted/injected `<link rel="stylesheet">` and `<style>`
 /// elements reported by `__getHeadExtras()` into the static `<head>` markup.
 pub(crate) fn merge_head_extras(static_head: &str, extras_json: &str, base_url: &str) -> String {
@@ -5089,12 +5334,18 @@ pub(crate) fn merge_head_extras(static_head: &str, extras_json: &str, base_url: 
     if items.is_empty() {
         return static_head.to_string();
     }
+    let base_is_file = base_url.starts_with("file:");
     let mut out = static_head.to_string();
     let mut added_links = std::collections::HashSet::new();
     for (kind, val) in items {
         if kind == "link" {
             let abs = resolve(base_url, val.trim());
-            if abs.is_empty() || !added_links.insert(abs.clone()) {
+            let scheme_ok = abs.starts_with("http://")
+                || abs.starts_with("https://")
+                || abs.starts_with("data:")
+                || abs.starts_with("blob:")
+                || (base_is_file && abs.starts_with("file:"));
+            if abs.is_empty() || !scheme_ok || !added_links.insert(abs.clone()) {
                 continue;
             }
             if !head_has_stylesheet_link(&out, &abs) {
@@ -5103,10 +5354,13 @@ pub(crate) fn merge_head_extras(static_head: &str, extras_json: &str, base_url: 
             }
         } else if kind == "style" {
             let trimmed = val.trim();
-            if !trimmed.is_empty() && !out.contains(trimmed) {
-                out.push_str("<style>");
-                out.push_str(trimmed);
-                out.push_str("</style>");
+            if !trimmed.is_empty() {
+                let safe_css = escape_style_close(trimmed);
+                if !out.contains(&safe_css) {
+                    out.push_str("<style>");
+                    out.push_str(&safe_css);
+                    out.push_str("</style>");
+                }
             }
         }
     }
@@ -5758,15 +6012,16 @@ fn escape_html_attr(s: &str) -> String {
 /// Remove `<noscript>...</noscript>` blocks from HTML.
 /// Our browser supports JS, so noscript fallback content should not render.
 fn strip_noscript(html: &str) -> String {
-    if !html.contains("<noscript") {
+    let lower = html.to_ascii_lowercase();
+    if !lower.contains("<noscript") {
         return html.to_string();
     }
     let mut out = String::with_capacity(html.len());
     let mut pos = 0;
-    while let Some(rel_start) = html[pos..].find("<noscript") {
+    while let Some(rel_start) = lower[pos..].find("<noscript") {
         let start = pos + rel_start;
         out.push_str(&html[pos..start]);
-        if let Some(rel_end) = html[start..].find("</noscript>") {
+        if let Some(rel_end) = lower[start..].find("</noscript>") {
             pos = start + rel_end + 11;
         } else {
             out.push_str(&html[start..]);
@@ -5786,12 +6041,21 @@ fn inline_images(html: &str, base_url: &str) -> String {
     let mut search_pos = 0;
 
     while let Some(idx) = html[search_pos..].find("src=\"") {
-        let abs_idx = search_pos + idx + 5;
+        let attr_start = search_pos + idx;
+        let boundary_ok = attr_start == 0
+            || html.as_bytes()[attr_start - 1].is_ascii_whitespace();
+        let abs_idx = attr_start + 5;
         let Some(end) = html[abs_idx..].find('"') else {
             break;
         };
         let src = &html[abs_idx..abs_idx + end];
-        if !src.is_empty() && !src.starts_with("data:") && !src.starts_with("http") && !src.starts_with("blob:") {
+        if boundary_ok
+            && !src.is_empty()
+            && !src.starts_with("data:")
+            && !src.starts_with("http://")
+            && !src.starts_with("https://")
+            && !src.starts_with("blob:")
+        {
             let full_url = resolve(base_url, src);
             out.push_str(&html[copied..abs_idx]);
             out.push_str(&full_url);
@@ -5944,7 +6208,7 @@ fn normalize_url(s: &str) -> String {
 
 #[inline]
 fn resolve(base: &str, rel: &str) -> String {
-    if rel.starts_with("http") {
+    if rel.starts_with("http://") || rel.starts_with("https://") {
         return rel.to_string();
     }
     url::Url::parse(base)
@@ -6039,29 +6303,73 @@ fn page_title(html: &str) -> String {
     text.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&")
 }
 
-/// `s` inside a single-quoted JS string literal.
+/// `s` safely escaped for either single- or double-quoted JS string literals.
 fn js_quoted(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('\'', "\\'").replace('\n', "\\n").replace('\r', "")
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Replace all `(token, value)` placeholders in a single left-to-right pass so
+/// substituted values are never re-scanned for other placeholder tokens.
+fn replace_placeholders(src: &str, pairs: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(src.len() + 256);
+    let mut pos = 0;
+    while pos < src.len() {
+        let mut best: Option<(usize, usize, &str)> = None;
+        for &(tok, val) in pairs {
+            if let Some(rel) = src[pos..].find(tok)
+                && best.is_none_or(|(b_rel, _, _)| rel < b_rel)
+            {
+                best = Some((rel, tok.len(), val));
+            }
+        }
+        match best {
+            Some((rel, tok_len, val)) => {
+                out.push_str(&src[pos..pos + rel]);
+                out.push_str(val);
+                pos += rel + tok_len;
+            }
+            None => {
+                out.push_str(&src[pos..]);
+                break;
+            }
+        }
+    }
+    out
 }
 
 fn head_content(html: &str) -> String {
-    let s = html
+    let lower = html.to_ascii_lowercase();
+    let s = lower
         .find("<head")
-        .and_then(|i| html[i..].find('>').map(|e| i + e + 1));
-    let e = html.find("</head>");
+        .and_then(|i| lower[i..].find('>').map(|e| i + e + 1));
+    let e = s.and_then(|start| lower[start..].find("</head>").map(|rel| start + rel));
     match (s, e) {
-        (Some(s), Some(e)) => {
+        (Some(s), Some(e)) if e >= s => {
             let head = &html[s..e];
+            let head_lower = &lower[s..e];
             let mut result = String::new();
             let mut p = 0;
             while p < head.len() {
-                if let Some(ss) = head[p..].find("<script") {
+                if let Some(ss) = head_lower[p..].find("<script") {
                     result.push_str(&head[p..p + ss]);
                     p += ss
-                        + head[p + ss..]
+                        + head_lower[p + ss..]
                             .find("</script>")
-                            .map(|e| e + 9)
-                            .unwrap_or(head.len() - p);
+                            .map(|end| end + 9)
+                            .unwrap_or(head.len() - (p + ss));
                 } else {
                     result.push_str(&head[p..]);
                     break;

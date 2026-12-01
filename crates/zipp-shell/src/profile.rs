@@ -39,8 +39,15 @@ fn portable_dir_for_exe(exe_path: &Path, force_portable: bool) -> Option<PathBuf
     }
 }
 
+fn non_empty_env(name: &str) -> Option<std::ffi::OsString> {
+    std::env::var_os(name).filter(|v| !v.is_empty())
+}
+
 /// Whether the browser is using a portable profile folder next to its executable.
 pub fn is_portable() -> bool {
+    if non_empty_env("ZIPP_PROFILE_DIR").is_some() {
+        return false;
+    }
     if PORTABLE.load(Ordering::Acquire) {
         return true;
     }
@@ -60,25 +67,38 @@ pub fn is_portable() -> bool {
 /// 3. `%LOCALAPPDATA%\Zipp` on Windows, `$XDG_DATA_HOME/zipp` or `~/.local/share/zipp` elsewhere
 pub fn persistent_dir() -> Option<PathBuf> {
     static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
-    DIR.get_or_init(|| {
-        let dir = if let Some(dir) = std::env::var_os("ZIPP_PROFILE_DIR") {
-            PathBuf::from(dir)
-        } else if let Some(portable_dir) = std::env::current_exe()
-            .ok()
-            .and_then(|exe| portable_dir_for_exe(&exe, PORTABLE.load(Ordering::Acquire)))
-        {
-            portable_dir
-        } else if cfg!(windows) {
-            PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Zipp")
-        } else if let Some(data) = std::env::var_os("XDG_DATA_HOME") {
-            PathBuf::from(data).join("zipp")
-        } else {
-            PathBuf::from(std::env::var_os("HOME")?).join(".local").join("share").join("zipp")
-        };
-        std::fs::create_dir_all(&dir).ok()?;
-        Some(dir)
-    })
-    .clone()
+    let dir = DIR
+        .get_or_init(|| {
+            let dir = if let Some(dir) = non_empty_env("ZIPP_PROFILE_DIR") {
+                PathBuf::from(dir)
+            } else if let Some(portable_dir) = std::env::current_exe()
+                .ok()
+                .and_then(|exe| portable_dir_for_exe(&exe, PORTABLE.load(Ordering::Acquire)))
+            {
+                portable_dir
+            } else if cfg!(windows) {
+                PathBuf::from(non_empty_env("LOCALAPPDATA")?).join("Zipp")
+            } else if let Some(data) = non_empty_env("XDG_DATA_HOME")
+                .filter(|v| Path::new(v).is_absolute())
+            {
+                PathBuf::from(data).join("zipp")
+            } else {
+                PathBuf::from(non_empty_env("HOME")?).join(".local").join("share").join("zipp")
+            };
+            Some(dir)
+        })
+        .clone()?;
+
+    if is_incognito() {
+        return dir.is_dir().then_some(dir);
+    }
+    std::fs::create_dir_all(&dir).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Some(dir)
 }
 
 /// The active profile folder, made on first use: `ZIPP_PROFILE_DIR` if set

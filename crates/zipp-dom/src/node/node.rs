@@ -12,11 +12,11 @@ use markup5ever::{LocalName, local_name};
 use parley::{BreakReason, Cluster, ClusterSide};
 use selectors::matching::ElementSelectorFlags;
 use slab::Slab;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::fmt::Write;
 use std::ops::Deref;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use style::Atom;
 use style::invalidation::element::restyle_hints::RestyleHint;
 use style::properties::ComputedValues;
@@ -83,6 +83,59 @@ impl NodeFlags {
     }
 }
 
+/// Lock-free `Option<usize>` stored in an [`AtomicUsize`] (`usize::MAX` = `None`).
+///
+/// Safe for concurrent access from Rayon workers during parallel layout construction
+/// while keeping the ergonomic `.get()` / `.set()` API.
+#[derive(Debug)]
+pub struct AtomicOptionUsize(AtomicUsize);
+
+impl AtomicOptionUsize {
+    #[inline]
+    pub const fn new(val: Option<usize>) -> Self {
+        Self(AtomicUsize::new(match val {
+            Some(v) => v,
+            None => usize::MAX,
+        }))
+    }
+
+    #[inline]
+    pub fn get(&self) -> Option<usize> {
+        let v = self.0.load(Ordering::Relaxed);
+        if v == usize::MAX { None } else { Some(v) }
+    }
+
+    #[inline]
+    pub fn set(&self, val: Option<usize>) {
+        debug_assert_ne!(val, Some(usize::MAX));
+        self.0.store(val.unwrap_or(usize::MAX), Ordering::Relaxed);
+    }
+}
+
+/// Lock-free bitmask wrapper around [`ElementSelectorFlags`] backed by [`AtomicUsize`].
+///
+/// Eliminates data-race UB when Stylo's parallel Rayon traversal updates sibling
+/// parents' selector flags simultaneously.
+#[derive(Debug)]
+pub struct AtomicSelectorFlags(AtomicUsize);
+
+impl AtomicSelectorFlags {
+    #[inline]
+    pub const fn empty() -> Self {
+        Self(AtomicUsize::new(0))
+    }
+
+    #[inline]
+    pub fn get(&self) -> ElementSelectorFlags {
+        ElementSelectorFlags::from_bits_retain(self.0.load(Ordering::Relaxed))
+    }
+
+    #[inline]
+    pub fn insert(&self, flags: ElementSelectorFlags) {
+        self.0.fetch_or(flags.bits(), Ordering::Relaxed);
+    }
+}
+
 pub struct Node {
     // The actual tree we belong to. This is unsafe!!
     tree: *mut Slab<Node>,
@@ -94,7 +147,7 @@ pub struct Node {
     // What are our children?
     pub children: Vec<usize>,
     /// Our parent in the layout hierachy: a separate list that includes anonymous collections of inline elements
-    pub layout_parent: Cell<Option<usize>>,
+    pub layout_parent: AtomicOptionUsize,
     /// A separate child list that includes anonymous collections of inline elements
     pub layout_children: RefCell<Option<Vec<usize>>>,
     /// The same as layout_children, but sorted by z-index
@@ -110,7 +163,7 @@ pub struct Node {
     // This little bundle of joy is our style data from stylo and a lock guard that allows access to it
     // TODO: See if guard can be hoisted to a higher level
     pub stylo_element_data: StyloData,
-    pub selector_flags: Cell<ElementSelectorFlags>,
+    pub selector_flags: AtomicSelectorFlags,
     pub guard: SharedRwLock,
     pub element_state: ElementState,
     pub has_snapshot: bool,
@@ -224,7 +277,7 @@ impl Node {
             id,
             parent: None,
             children: vec![],
-            layout_parent: Cell::new(None),
+            layout_parent: AtomicOptionUsize::new(None),
             layout_children: RefCell::new(None),
             paint_children: RefCell::new(None),
             stacking_context: None,
@@ -233,7 +286,7 @@ impl Node {
             data,
 
             stylo_element_data: Default::default(),
-            selector_flags: Cell::new(ElementSelectorFlags::empty()),
+            selector_flags: AtomicSelectorFlags::empty(),
             guard,
             element_state: state,
 

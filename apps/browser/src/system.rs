@@ -96,8 +96,11 @@ pub(crate) fn host_call(ctx: &mut dyn HostCtx, args: &[String]) -> Result<String
         "read" => {
             use std::io::{Read, Seek, SeekFrom};
             let (p, offset, length) = (path(1)?, num(2)?, num(3)? as usize);
+            if length == 0 {
+                return Ok("0".into());
+            }
             let (addr, count, kind) = ctx.typed_array_region("__zippHostBytes")?;
-            if kind != 1 || count < length {
+            if kind != 1 || count < length || addr == 0 {
                 return Err("TypeError: zipp: __zippHostBytes is too small".into());
             }
             // SAFETY: the engine pinned `count` bytes at `addr` for this call.
@@ -136,7 +139,7 @@ pub(crate) fn host_call(ctx: &mut dyn HostCtx, args: &[String]) -> Result<String
                 &[]
             } else {
                 let (addr, count, kind) = ctx.typed_array_region("__zippHostBytes")?;
-                if kind != 1 || count < length {
+                if kind != 1 || count < length || addr == 0 {
                     return Err("TypeError: zipp: __zippHostBytes does not hold the bytes".into());
                 }
                 // SAFETY: the engine pinned `count` bytes at `addr` for the duration of this host call.

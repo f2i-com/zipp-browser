@@ -203,6 +203,10 @@ impl Font {
                 rest = after.trim_start();
                 continue;
             }
+            if !font.size.is_finite() || font.size <= 0.0 {
+                return None;
+            }
+            font.size = font.size.min(10_000.0);
             font.family = after.trim().to_string();
             return Some(font);
         }
@@ -319,7 +323,7 @@ pub(crate) fn host_call(ctx: &mut dyn HostCtx, args: &[String]) -> Result<String
     let len: usize = args.get(2).and_then(|a| a.parse().ok()).unwrap_or(0);
     let payload: &[u8] = if len > 0 {
         let (addr, count, kind) = ctx.typed_array_region("__zippHostBytes")?;
-        if kind != 1 || count < len {
+        if kind != 1 || count < len || addr == 0 {
             return Err("Error: c2d: __zippHostBytes is not the batch's bytes".into());
         }
         // SAFETY: the engine pinned `count` bytes at `addr` for this synchronous call;
@@ -341,9 +345,10 @@ pub(crate) fn host_call(ctx: &mut dyn HostCtx, args: &[String]) -> Result<String
     }
     if let Some(bytes) = reply.bytes {
         let (addr, count, kind) = ctx.typed_array_region("__zippHostBytes")?;
-        if kind == 1 {
+        let copy_len = bytes.len().min(count);
+        if kind == 1 && copy_len > 0 && addr != 0 {
             // SAFETY: as above; never more than the array holds.
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, bytes.len().min(count)) };
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, copy_len) };
         }
     }
     Ok(reply.result)
@@ -439,7 +444,15 @@ fn image(scope: u64, url: &str) -> Result<Arc<Pixmap>, String> {
         #[cfg(not(feature = "svg"))]
         return Err(format!("image {url}: unsupported image format"));
     };
-    IMAGES.with(|i| i.borrow_mut().insert(key, pixmap.clone()));
+    IMAGES.with(|i| {
+        let mut map = i.borrow_mut();
+        if map.len() >= 256
+            && let Some(evict) = map.keys().next().cloned()
+        {
+            map.remove(&evict);
+        }
+        map.insert(key, pixmap.clone());
+    });
     Ok(pixmap)
 }
 
@@ -1036,7 +1049,11 @@ fn run(context: u32, cmd: &Json, payload: &[u8], reply: &mut Reply) -> Result<()
                 let opaque = canvas.opaque;
                 *canvas = Canvas2D::new(canvas.flid, num(1), num(2), opaque);
             }
-            "save" => canvas.stack.push(state.clone()),
+            "save" => {
+                if canvas.stack.len() < 1024 {
+                    canvas.stack.push(state.clone());
+                }
+            }
             "restore" => {
                 if let Some(saved) = canvas.stack.pop() {
                     *state = saved;

@@ -15,6 +15,7 @@ const HDR_VERSION: u32 = 0x10001;
 const EVENT_DISPLAY_CHANGE_REQUEST: u32 = 1 << 2;
 const GUEST_SUPPORTS_GRAPHICS: u32 = 1 << 2;
 const VMMDEVREQ_GET_DISPLAY_CHANGE_REQ2: u32 = 54;
+const VERR_TIMEOUT: i32 = -40;
 
 /// `struct vbg_ioctl_hdr`.
 #[repr(C)]
@@ -54,18 +55,31 @@ fn iowr(nr: u32, size: usize) -> u32 {
     (3 << 30) | ((size as u32) << 16) | ((b'V' as u32) << 8) | nr
 }
 
+enum CallError {
+    Os(std::io::Error),
+    VmmDev(i32),
+}
+
+impl std::fmt::Display for CallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CallError::Os(e) => write!(f, "{e}"),
+            CallError::VmmDev(rc) => write!(f, "VMMDev rc {rc}"),
+        }
+    }
+}
+
 /// A fixed-size vboxguest request, `out` bytes coming back after the header.
-/// Returns `Ok(())` on success, `Err(Some(errno))` on ioctl failure, or `Err(None)` on VMMDev rc < 0.
-fn call(dev: &File, nr: u32, words: &mut TwoWords, out: u32) -> Result<(), Option<i32>> {
+fn call(dev: &File, nr: u32, words: &mut TwoWords, out: u32) -> Result<(), CallError> {
     let size = std::mem::size_of::<TwoWords>();
     words.hdr = Header { size_in: size as u32, version: HDR_VERSION, size_out: 24 + out, ..Header::default() };
     // SAFETY: the request is the size the ioctl number says.
     let rc = unsafe { libc::ioctl(dev.as_raw_fd(), iowr(nr, size) as _, words as *mut TwoWords) };
     if rc != 0 {
-        return Err(std::io::Error::last_os_error().raw_os_error());
+        return Err(CallError::Os(std::io::Error::last_os_error()));
     }
     if words.hdr.rc < 0 {
-        return Err(None);
+        return Err(CallError::VmmDev(words.hdr.rc));
     }
     Ok(())
 }
@@ -98,14 +112,14 @@ pub(crate) fn watch(resize: impl Fn(u32, u32) -> bool + Send + 'static, alive: i
     };
     // VBG_IOCTL_CHANGE_GUEST_CAPABILITIES: this guest resizes its screen.
     let mut caps = TwoWords { a: GUEST_SUPPORTS_GRAPHICS, ..TwoWords::default() };
-    if call(&dev, 14, &mut caps, 8).is_err() {
-        eprintln!("[kms] VirtualBox: cannot say the screen resizes: {}", std::io::Error::last_os_error());
+    if let Err(e) = call(&dev, 14, &mut caps, 8) {
+        eprintln!("[kms] VirtualBox: cannot say the screen resizes: {e}");
         return;
     }
     // VBG_IOCTL_CHANGE_FILTER_MASK: hear of display change requests.
     let mut filter = TwoWords { a: EVENT_DISPLAY_CHANGE_REQUEST, ..TwoWords::default() };
-    if call(&dev, 12, &mut filter, 0).is_err() {
-        eprintln!("[kms] VirtualBox: cannot hear of size changes: {}", std::io::Error::last_os_error());
+    if let Err(e) = call(&dev, 12, &mut filter, 0) {
+        eprintln!("[kms] VirtualBox: cannot hear of size changes: {e}");
         return;
     }
     eprintln!("[kms] VirtualBox: the screen follows the window's size");
@@ -134,7 +148,8 @@ pub(crate) fn watch(resize: impl Fn(u32, u32) -> bool + Send + 'static, alive: i
                         break;
                     }
                 }
-                Err(Some(libc::ETIMEDOUT | libc::EINTR)) => {}
+                Err(CallError::Os(e)) if matches!(e.raw_os_error(), Some(libc::ETIMEDOUT | libc::EINTR)) => {}
+                Err(CallError::VmmDev(VERR_TIMEOUT)) => {}
                 Err(_) => std::thread::sleep(std::time::Duration::from_secs(1)),
             }
         }

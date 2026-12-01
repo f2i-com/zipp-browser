@@ -95,10 +95,16 @@ pub(crate) fn handle_keypress<F: FnMut(DomEvent)>(
             return;
         }
 
-        let node = &mut doc.nodes[node_id];
+        let Some(node) = doc.nodes.get_mut(node_id) else {
+            return;
+        };
         let Some(element_data) = node.element_data_mut() else {
             return;
         };
+        if element_data.attr(local_name!("disabled")).is_some() {
+            return;
+        }
+        let readonly = element_data.attr(local_name!("readonly")).is_some();
         // What a password field holds does not go to the clipboard: it would
         // come out of the next paste, in plain sight.
         let secret = element_data
@@ -113,6 +119,7 @@ pub(crate) fn handle_keypress<F: FnMut(DomEvent)>(
                 &*doc.shell_provider,
                 event,
                 secret,
+                readonly,
             );
 
             if let Some(generated_event) = generated_event {
@@ -152,6 +159,7 @@ fn apply_keypress_event(
     shell_provider: &dyn ShellProvider,
     event: KeyEvent,
     secret: bool,
+    readonly: bool,
 ) -> Option<GeneratedEvent> {
     // Do nothing if it is a keyup event
     if !event.state.is_pressed() {
@@ -166,28 +174,45 @@ fn apply_keypress_event(
     let editor = &mut input_data.editor;
     let mut driver = editor.driver(font_ctx, layout_ctx);
     match event.key {
-        Key::Character(c) if action_mod && matches!(c.as_str(), "c" | "x" | "v") => {
-            match c.to_lowercase().as_str() {
-                "c" | "x" if secret => {}
+        Key::Character(c)
+            if action_mod
+                && (c.eq_ignore_ascii_case("c")
+                    || c.eq_ignore_ascii_case("x")
+                    || c.eq_ignore_ascii_case("v")) =>
+        {
+            match c.to_ascii_lowercase().as_str() {
+                "c" | "x" if secret => return None,
                 "c" => {
                     if let Some(text) = driver.editor.selected_text() {
                         let _ = shell_provider.set_clipboard_text(text.to_owned());
                     }
+                    return None;
                 }
                 "x" => {
                     if let Some(text) = driver.editor.selected_text() {
                         let _ = shell_provider.set_clipboard_text(text.to_owned());
-                        driver.delete_selection()
+                        if !readonly {
+                            driver.delete_selection();
+                            return Some(GeneratedEvent::Input);
+                        }
                     }
+                    return None;
                 }
                 "v" => {
+                    if readonly {
+                        return None;
+                    }
                     let text = shell_provider.get_clipboard_text().unwrap_or_default();
-                    driver.insert_or_replace_selection(&text)
+                    if is_multiline {
+                        driver.insert_or_replace_selection(&text);
+                    } else {
+                        let clean = text.replace(['\r', '\n'], "");
+                        driver.insert_or_replace_selection(&clean);
+                    }
+                    return Some(GeneratedEvent::Input);
                 }
                 _ => unreachable!(),
             }
-
-            return Some(GeneratedEvent::Input);
         }
         Key::Character(c) if action_mod && matches!(c.to_lowercase().as_str(), "a") => {
             if shift {
@@ -270,6 +295,9 @@ fn apply_keypress_event(
             return Some(GeneratedEvent::Select);
         }
         Key::Delete => {
+            if readonly {
+                return None;
+            }
             if action_mod {
                 driver.delete_word()
             } else {
@@ -278,6 +306,9 @@ fn apply_keypress_event(
             return Some(GeneratedEvent::Input);
         }
         Key::Backspace => {
+            if readonly {
+                return None;
+            }
             if action_mod {
                 driver.backdelete_word()
             } else {
@@ -287,6 +318,9 @@ fn apply_keypress_event(
         }
         Key::Character(c) if c == "\n" => {
             if is_multiline {
+                if readonly {
+                    return None;
+                }
                 driver.insert_or_replace_selection("\n");
                 return Some(GeneratedEvent::Input);
             } else {
@@ -295,6 +329,9 @@ fn apply_keypress_event(
         }
         Key::Enter => {
             if is_multiline {
+                if readonly {
+                    return None;
+                }
                 driver.insert_or_replace_selection("\n");
                 return Some(GeneratedEvent::Input);
             } else {
@@ -302,6 +339,13 @@ fn apply_keypress_event(
             }
         }
         Key::Character(s) => {
+            if readonly
+                || mods.contains(Modifiers::CONTROL)
+                || mods.contains(Modifiers::META)
+                || mods.contains(Modifiers::ALT)
+            {
+                return None;
+            }
             driver.insert_or_replace_selection(&s);
             return Some(GeneratedEvent::Input);
         }
@@ -320,7 +364,7 @@ fn implicit_form_submission(doc: &BaseDocument, text_target: usize) {
         .controls_to_form
         .iter()
         .filter(|(_control_id, form_id)| *form_id == form_owner_id)
-        .filter_map(|(control_id, _)| doc.nodes[*control_id].element_data())
+        .filter_map(|(control_id, _)| doc.nodes.get(*control_id).and_then(|n| n.element_data()))
         .filter(|element_data| {
             element_data.name.local == local_name!("input")
                 && matches!(

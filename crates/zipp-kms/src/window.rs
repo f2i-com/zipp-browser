@@ -91,7 +91,7 @@ impl Window for KmsWindow {
     fn set_surface_resize_increments(&self, _increments: Option<Size>) {}
 
     fn set_title(&self, title: &str) {
-        *self.shared.title.lock().unwrap() = title.to_string();
+        *self.shared.title.lock().unwrap_or_else(|e| e.into_inner()) = title.to_string();
     }
 
     fn set_transparent(&self, _transparent: bool) {}
@@ -165,7 +165,7 @@ impl Window for KmsWindow {
     fn set_content_protected(&self, _protected: bool) {}
 
     fn title(&self) -> String {
-        self.shared.title.lock().unwrap().clone()
+        self.shared.title.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn set_cursor(&self, _cursor: Cursor) {}

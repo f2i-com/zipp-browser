@@ -109,10 +109,10 @@ pub struct View<Rend: WindowRenderer> {
     pub ios_request_redraw: std::cell::Cell<bool>,
 }
 
-fn format_window_title(title: &str) -> String {
+pub(crate) fn format_window_title(title: &str) -> String {
     if crate::profile::is_incognito() {
         if title.is_empty() {
-            "[Incognito] ZIPP Browser".to_string()
+            "[Incognito] Zipp Browser".to_string()
         } else {
             format!("[Incognito] {title}")
         }
@@ -299,8 +299,9 @@ where
         self.renderer
             .resume(Arc::new(self.window.clone()), width, height);
         if !self.renderer.is_active() {
-            panic!("Renderer failed to resume");
-        };
+            eprintln!("[shell] Renderer failed to resume");
+            return;
+        }
 
         // Render
         let insets = self.safe_area_insets.to_logical(scale);
@@ -547,6 +548,8 @@ where
                 let color_scheme = theme_to_color_scheme(self.theme_override.unwrap_or(theme));
                 let mut inner = self.doc.inner_mut();
                 inner.viewport_mut().color_scheme = color_scheme;
+                drop(inner);
+                self.request_redraw();
             }
             WindowEvent::Ime(ime_event) => {
                 self.doc.handle_ui_event(UiEvent::Ime(winit_ime_to_dom(ime_event)));
@@ -572,12 +575,12 @@ where
                         // History, reload and cache clear, as in any browser.
                         // Consumed here: the page does not also see them.
                         let command = match key_code {
-                            KeyCode::ArrowLeft if alt => Some("back"),
-                            KeyCode::ArrowRight if alt => Some("forward"),
-                            KeyCode::Home if alt => Some("home"),
-                            KeyCode::BrowserHome => Some("home"),
-                            KeyCode::BrowserBack => Some("back"),
-                            KeyCode::BrowserForward => Some("forward"),
+                            KeyCode::ArrowLeft if browser && alt => Some("back"),
+                            KeyCode::ArrowRight if browser && alt => Some("forward"),
+                            KeyCode::Home if browser && alt => Some("home"),
+                            KeyCode::BrowserHome if browser => Some("home"),
+                            KeyCode::BrowserBack if browser => Some("back"),
+                            KeyCode::BrowserForward if browser => Some("forward"),
                             KeyCode::F5 | KeyCode::BrowserRefresh if browser && (ctrl | meta | shift) => Some("hard-reload"),
                             KeyCode::F5 | KeyCode::BrowserRefresh if browser => Some("reload"),
                             KeyCode::KeyR if browser && (ctrl | meta) && shift => Some("hard-reload"),
@@ -615,10 +618,15 @@ where
                         if browser && ((key_code == KeyCode::KeyL && (ctrl | meta)) || key_code == KeyCode::F6) {
                             let mut inner = self.doc.inner_mut();
                             let address_bar = inner
-                                .query_selector("#__zipp_url_input")
+                                .query_selector_all("input#__zipp_url_input")
                                 .ok()
-                                .flatten()
-                                .or_else(|| inner.query_selector("input[name=__nav_url]").ok().flatten());
+                                .and_then(|v| v.into_iter().next_back())
+                                .or_else(|| {
+                                    inner
+                                        .query_selector_all("input[name=__nav_url]")
+                                        .ok()
+                                        .and_then(|v| v.into_iter().next_back())
+                                });
                             if let Some(address_bar) = address_bar {
                                 inner.focus_and_select_all(address_bar);
                             }
@@ -692,7 +700,7 @@ where
             }
             WindowEvent::PointerButton { button, state, primary, position, .. } => {
                 // The mouse's own back/forward buttons.
-                if state == ElementState::Pressed {
+                if crate::browser_keys() && state == ElementState::Pressed {
                     let command = match &button {
                         ButtonSource::Mouse(MouseButton::Back) => Some("back"),
                         ButtonSource::Mouse(MouseButton::Forward) => Some("forward"),
@@ -764,10 +772,15 @@ where
                 let mut inner = self.doc.inner_mut();
                 let focused = inner.get_focussed_node_id();
                 let address_bar = inner
-                    .query_selector("#__zipp_url_input")
+                    .query_selector_all("input#__zipp_url_input")
                     .ok()
-                    .flatten()
-                    .or_else(|| inner.query_selector("input[name=__nav_url]").ok().flatten());
+                    .and_then(|v| v.into_iter().next_back())
+                    .or_else(|| {
+                        inner
+                            .query_selector_all("input[name=__nav_url]")
+                            .ok()
+                            .and_then(|v| v.into_iter().next_back())
+                    });
                 if focused != focused_before
                     && let Some(node) = focused
                     && address_bar == Some(node)

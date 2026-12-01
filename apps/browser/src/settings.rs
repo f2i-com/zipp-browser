@@ -43,6 +43,21 @@ fn write_path() -> Option<PathBuf> {
     zipp_shell::profile::dir().map(|d| d.join("settings.json"))
 }
 
+fn is_allowed_start_page(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("file://")
+        || matches!(
+            lower.as_str(),
+            "zipp:newtab" | "zipp:settings" | "zipp:properties" | "zipp:history"
+        )
+}
+
 fn parse_settings(raw: &str) -> BrowserSettings {
     let mut s = BrowserSettings::default();
     let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(raw) else {
@@ -50,7 +65,7 @@ fn parse_settings(raw: &str) -> BrowserSettings {
     };
     if let Some(sp) = map.get("start_page").and_then(|v| v.as_str()) {
         let trimmed = sp.trim();
-        if !trimmed.is_empty() {
+        if is_allowed_start_page(trimmed) {
             s.start_page = trimmed.to_string();
         }
     }
@@ -116,8 +131,11 @@ pub fn update(f: impl FnOnce(&mut BrowserSettings)) -> BrowserSettings {
         let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
         f(&mut guard);
         guard.cache_max_disk_mb = guard.cache_max_disk_mb.clamp(16, 2048);
-        if guard.start_page.trim().is_empty() {
+        let trimmed = guard.start_page.trim().to_string();
+        if !is_allowed_start_page(&trimmed) {
             guard.start_page = DEFAULT_START_PAGE.to_string();
+        } else {
+            guard.start_page = trimmed;
         }
         guard.clone()
     };

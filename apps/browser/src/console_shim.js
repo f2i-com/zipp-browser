@@ -72,7 +72,7 @@ function __zippConsoleText(args) {
     }
     return head + rest.map(function (a) { return __zippInspect(a); }).join(" ");
 }
-var __zippCounts = {}, __zippTimes = {};
+var __zippCounts = Object.create(null), __zippTimes = Object.create(null);
 var console = {
     log: function () { env.log("info", __zippConsoleText(arguments)); },
     info: function () { env.log("info", __zippConsoleText(arguments)); },

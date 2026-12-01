@@ -482,25 +482,25 @@ impl Positioner {
         let (w, h) = self.size;
         let px = match self.anchor {
             3 | 5 | 6 => ax,
-            4 | 7 | 8 => ax + aw,
-            _ => ax + aw / 2,
+            4 | 7 | 8 => ax.saturating_add(aw),
+            _ => ax.saturating_add(aw / 2),
         };
         let py = match self.anchor {
             1 | 5 | 7 => ay,
-            2 | 6 | 8 => ay + ah,
-            _ => ay + ah / 2,
+            2 | 6 | 8 => ay.saturating_add(ah),
+            _ => ay.saturating_add(ah / 2),
         };
         let x = match self.gravity {
-            3 | 5 | 6 => px - w,
+            3 | 5 | 6 => px.saturating_sub(w),
             4 | 7 | 8 => px,
-            _ => px - w / 2,
+            _ => px.saturating_sub(w / 2),
         };
         let y = match self.gravity {
-            1 | 5 | 7 => py - h,
+            1 | 5 | 7 => py.saturating_sub(h),
             2 | 6 | 8 => py,
-            _ => py - h / 2,
+            _ => py.saturating_sub(h / 2),
         };
-        (x + self.offset.0, y + self.offset.1, w, h)
+        (x.saturating_add(self.offset.0), y.saturating_add(self.offset.1), w, h)
     }
 }
 
@@ -527,9 +527,11 @@ impl Mapping {
         if size <= 0 || (size as usize) > MAX_POOL_BYTES || (size as usize) < self.len {
             return false;
         }
-        // Verify the fd is seekable/regular enough for pread via fstat.
+        // Verify the fd is a regular file suitable for pread via fstat.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstat(self.fd.as_raw_fd(), &mut st) } != 0 {
+        if unsafe { libc::fstat(self.fd.as_raw_fd(), &mut st) } != 0
+            || (st.st_mode & libc::S_IFMT) != libc::S_IFREG
+        {
             return false;
         }
         self.len = size as usize;
@@ -923,6 +925,10 @@ impl State {
             _ => (0, 0, image.width as i32, image.height as i32),
         };
         let (gw, gh) = (gw.min(8192) as usize, gh.min(8192) as usize);
+        let out_bytes = gw.checked_mul(gh).and_then(|n| n.checked_mul(4))?;
+        if out_bytes > MAX_BUFFER_BYTES {
+            return None;
+        }
         // Fast path: single surface with matching geometry (99% of frames) skips
         // zero-fill + pixel blend, and Xrgb8888 skips unpremultiply completely.
         if s.children.is_empty() && gx == 0 && gy == 0 && gw == image.width && gh == image.height {
@@ -932,10 +938,15 @@ impl State {
             }
             return Some((gw as u32, gh as u32, out, (0, 0)));
         }
-        let mut out = vec![0u8; gw * gh * 4];
+        let mut out = vec![0u8; out_bytes];
         let mut all_opaque = true;
-        self.draw(&mut out, (gw, gh), root, (-gx, -gy), 0, &mut all_opaque);
-        if !all_opaque || gx < 0 || gy < 0 || (gx as usize + gw) > image.width || (gy as usize + gh) > image.height {
+        self.draw(&mut out, (gw, gh), root, (gx.saturating_neg(), gy.saturating_neg()), 0, &mut all_opaque);
+        if !all_opaque
+            || gx < 0
+            || gy < 0
+            || (gx as usize).saturating_add(gw) > image.width
+            || (gy as usize).saturating_add(gh) > image.height
+        {
             unpremultiply(&mut out);
         }
         Some((gw as u32, gh as u32, out, (gx, gy)))
@@ -956,7 +967,14 @@ impl State {
         }
         for child in &s.children {
             if let Some(Role::Sub { x: cx, y: cy, .. }) = self.surfaces.get(child).map(|c| &c.role) {
-                self.draw(out, (ow, oh), child, (x + cx, y + cy), depth + 1, all_opaque);
+                self.draw(
+                    out,
+                    (ow, oh),
+                    child,
+                    (x.saturating_add(*cx), y.saturating_add(*cy)),
+                    depth + 1,
+                    all_opaque,
+                );
             }
         }
     }

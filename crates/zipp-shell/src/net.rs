@@ -8,7 +8,24 @@
 // use zipp_dom::traits_src::net::{Body, Bytes, NetHandler, NetProvider, NetWaker, Request};
 use zipp_dom::traits_src::net::{AbortSignal, Body, Bytes, NetHandler, NetProvider, NetWaker, Request};
 use data_url::DataUrl;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 use std::{marker::PhantomData, pin::Pin, sync::Arc, task::Poll};
+
+/// Maximum single subresource response size (128 MiB) to prevent OOM from unbounded streams.
+const MAX_RESOURCE_BYTES: usize = 128 * 1024 * 1024;
+
+fn accept_invalid_certs() -> bool {
+    std::env::var("ZIPP_ACCEPT_INVALID_CERTS")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+struct ActiveFetchGuard(Arc<AtomicUsize>);
+impl Drop for ActiveFetchGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 #[cfg(feature = "cache")]
 use http_cache_reqwest::{CACacheManager, Cache, CacheMode, HttpCache, HttpCacheOptions};
@@ -58,6 +75,7 @@ pub struct Provider {
     client: Client,
     waker: Arc<dyn NetWaker>,
     user_agent: String,
+    active: Arc<AtomicUsize>,
 }
 impl Provider {
     /// Create a new network provider with the default User-Agent.
@@ -69,9 +87,10 @@ impl Provider {
     pub fn with_user_agent(waker: Option<Arc<dyn NetWaker>>, user_agent: String) -> Self {
         let builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::limited(10))
-            // Certificates are checked. This was on for everyone, for one
-            // proxy on one network, so anyone on the path could be any site.
-            .danger_accept_invalid_certs(std::env::var_os("ZIPP_ACCEPT_INVALID_CERTS").is_some());
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(60))
+            // Certificates are checked unless explicitly opted in via `=1` or `=true`.
+            .danger_accept_invalid_certs(accept_invalid_certs());
         // The browser's one jar, which pages and their scripts share.
         #[cfg(feature = "cookies")]
         let builder = builder.cookie_provider(crate::cookies::jar());
@@ -87,7 +106,12 @@ impl Provider {
             .build();
 
         let waker = waker.unwrap_or(Arc::new(NoOpNetWaker));
-        Self { client, waker, user_agent }
+        Self {
+            client,
+            waker,
+            user_agent,
+            active: Arc::new(AtomicUsize::new(0)),
+        }
     }
 
     /// Returns the current User-Agent string.
@@ -101,11 +125,11 @@ impl Provider {
     }
     #[inline]
     pub fn is_empty(&self) -> bool {
-        Arc::strong_count(&self.waker) == 1
+        self.active.load(Ordering::Acquire) == 0
     }
     #[inline]
     pub fn count(&self) -> usize {
-        Arc::strong_count(&self.waker) - 1
+        self.active.load(Ordering::Acquire)
     }
 }
 /// Who decides whether a local file may be loaded for the page showing: the
@@ -150,8 +174,22 @@ impl Provider {
             }
             "data" => {
                 let url_str = request.url.as_str();
+                if url_str.len() > MAX_RESOURCE_BYTES.saturating_mul(2) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "data URL exceeds size limit",
+                    )
+                    .into());
+                }
                 let data_url = DataUrl::process(url_str)?;
                 let decoded = data_url.decode_to_vec()?;
+                if decoded.0.len() > MAX_RESOURCE_BYTES {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "decoded data URL exceeds size limit",
+                    )
+                    .into());
+                }
                 // The returned string is NOT just for logging: it comes back as
                 // `resolved_url` and is the key the document looks the waiting
                 // nodes up under (`pending_images.remove(url)`), registered
@@ -161,6 +199,19 @@ impl Provider {
                 (url_str.to_string(), Bytes::from(decoded.0))
             }
             "file" => {
+                // Reject remote/UNC hosts (`file://attacker/share/...`) so pages
+                // cannot trigger outbound SMB / NTLM credential leaks on Windows.
+                if request
+                    .url
+                    .host_str()
+                    .is_some_and(|h| !h.is_empty() && !h.eq_ignore_ascii_case("localhost"))
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("remote file host not allowed: {}", request.url),
+                    )
+                    .into());
+                }
                 // `url.path()` is the URL path, not a filesystem path: on Windows
                 // `file:///C:/x` gives `/C:/x`, which the OS rejects, and it stays
                 // percent-encoded. `to_file_path` does the platform-correct
@@ -178,6 +229,14 @@ impl Provider {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::PermissionDenied,
                         format!("{} is not this page's to load", request.url),
+                    )
+                    .into());
+                }
+                let meta = std::fs::metadata(&path)?;
+                if meta.len() > MAX_RESOURCE_BYTES as u64 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("file exceeds size limit: {}", request.url),
                     )
                     .into());
                 }
@@ -205,8 +264,10 @@ impl Provider {
                 let mut req = client
                     .request(request.method, request.url)
                     .headers(request.headers)
-                    .header("Content-Type", request.content_type.as_str())
                     .header("User-Agent", user_agent.as_str());
+                if !request.content_type.is_empty() {
+                    req = req.header("Content-Type", request.content_type.as_str());
+                }
                 if let Some(ref prev) = revalidate {
                     if let Some(ref etag) = prev.etag {
                         req = req.header(reqwest::header::IF_NONE_MATCH, etag.as_str());
@@ -215,7 +276,7 @@ impl Provider {
                         req = req.header(reqwest::header::IF_MODIFIED_SINCE, lm.as_str());
                     }
                 }
-                let response = req
+                let mut response = req
                     .apply_body(request.body, request.content_type.as_str())
                     .await
                     .send()
@@ -228,10 +289,34 @@ impl Provider {
                     let refreshed = cache.revalidate_304("sub", &url_str, prev, response.headers());
                     return Ok((refreshed.url, Bytes::from(refreshed.body.as_ref().clone())));
                 }
+                if !(200..300).contains(&status) {
+                    return Err(ProviderError::HttpStatus(status));
+                }
+                if response
+                    .content_length()
+                    .is_some_and(|len| len > MAX_RESOURCE_BYTES as u64)
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "HTTP response exceeds size limit",
+                    )
+                    .into());
+                }
                 let final_url = response.url().to_string();
                 let resp_headers = response.headers().clone();
-                let bytes = response.bytes().await?;
-                if is_get && !has_auth {
+                let mut buf = Vec::new();
+                while let Some(chunk) = response.chunk().await? {
+                    if buf.len().saturating_add(chunk.len()) > MAX_RESOURCE_BYTES {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "HTTP response stream exceeds size limit",
+                        )
+                        .into());
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
+                let bytes = Bytes::from(buf);
+                if is_get && !has_auth && final_url == url_str {
                     cache.store("sub", &url_str, status, &resp_headers, bytes.to_vec());
                 } else if !is_get {
                     cache.invalidate_url(&url_str);
@@ -297,7 +382,10 @@ impl NetProvider for Provider {
         tracing::info!(url = request.url.as_str(), "Fetching");
 
         let waker = self.waker.clone();
+        self.active.fetch_add(1, Ordering::AcqRel);
+        let active = self.active.clone();
         spawn(async move {
+            let _guard = ActiveFetchGuard(active);
             #[cfg(feature = "tracing")]
             let _url = request.url.to_string();
 
@@ -313,9 +401,6 @@ impl NetProvider for Provider {
                 Self::fetch_inner(client, request, ua).await
             };
 
-            // Call the waker to notify of completed network request
-            waker.wake(doc_id);
-
             match result {
                 Ok((response_url, bytes)) => {
                     eprintln!("[NET] Fetched {} ({} bytes)", response_url, bytes.len());
@@ -323,8 +408,13 @@ impl NetProvider for Provider {
                 }
                 Err(e) => {
                     eprintln!("[NET] Fetch error: {e:?}");
+                    drop(handler);
                 }
-            };
+            }
+
+            // Wake the document AFTER delivering bytes or dropping the handler so
+            // `doc.poll()` observes the completed resource immediately.
+            waker.wake(doc_id);
         });
     }
 }
@@ -372,6 +462,7 @@ where
 #[derive(Debug)]
 pub enum ProviderError {
     Abort,
+    HttpStatus(u16),
     Io(std::io::Error),
     DataUrl(data_url::DataUrlError),
     DataUrlBase64(data_url::forgiving_base64::InvalidBase64),
@@ -429,10 +520,13 @@ impl ReqwestExt for RequestBuilder {
                     for Entry { name, value } in form_data.0.drain(..) {
                         form = match value {
                             EntryValue::String(value) => form.text(name, value),
-                            EntryValue::File(path_buf) => form
-                                .file(name, path_buf)
-                                .await
-                                .expect("Couldn't read form file from disk"),
+                            EntryValue::File(path_buf) => match reqwest::multipart::Part::file(&path_buf).await {
+                                Ok(part) => form.part(name, part),
+                                Err(e) => {
+                                    eprintln!("[NET] Failed to read multipart form file {}: {e}", path_buf.display());
+                                    form
+                                }
+                            },
                             EntryValue::EmptyFile => form.part(
                                 name,
                                 reqwest::multipart::Part::bytes(&[])

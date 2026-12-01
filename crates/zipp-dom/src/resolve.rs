@@ -25,6 +25,8 @@ thread_local! {
 
 #[cfg(feature = "incremental")]
 use style::selector_parser::RestyleDamage;
+#[cfg(feature = "incremental")]
+use crate::layout::damage::LAYOUT_AFFECTING_DAMAGE;
 use style::properties::generated::longhands::position::computed_value::T as Position;
 use taffy::AvailableSpace;
 
@@ -195,13 +197,13 @@ impl BaseDocument {
             ScrollAnimationState::Fling(fling_state) => {
                 let time_ms = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
-                    .unwrap()
-                    .as_millis() as u64 as f64;
+                    .map(|d| d.as_millis() as u64 as f64)
+                    .unwrap_or(fling_state.last_seen_time);
 
-                let time_diff_ms = time_ms - fling_state.last_seen_time;
+                let time_diff_ms = (time_ms - fling_state.last_seen_time).clamp(0.0, 250.0);
 
-                // 0.95 @ 60fps normalized to actual frame times
-                let deceleration = 1.0 - ((0.05 / 16.66666) * time_diff_ms);
+                // 0.95 @ 60fps exponential decay normalized to actual frame times
+                let deceleration = 0.95_f64.powf(time_diff_ms / 16.66666);
 
                 fling_state.x_velocity *= deceleration;
                 fling_state.y_velocity *= deceleration;

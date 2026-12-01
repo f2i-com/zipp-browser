@@ -273,7 +273,12 @@ struct Rewritten {
 fn js_string(s: &str) -> String {
     format!(
         "\"{}\"",
-        s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
+        s.replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n")
+            .replace('\r', "\\r")
+            .replace('\u{2028}', "\\u2028")
+            .replace('\u{2029}', "\\u2029")
     )
 }
 
@@ -614,6 +619,8 @@ fn collect_pattern_names<'a>(kind: &ox::BindingPattern<'a>, out: &mut Vec<String
 
 /// Maximum parallel HTTP fetches per dependency wave when linking an ES module graph.
 const MAX_PARALLEL_FETCHES: usize = 8;
+/// Maximum modules fetched/linked in a single graph pass to prevent unbounded fetch amplification.
+const MAX_LINKED_MODULES: usize = 512;
 
 /// Fetch and link the whole graph reachable from `entries` (including literal
 /// dynamic `import(...)` chunks). Used by Web Workers and tests.
@@ -687,6 +694,10 @@ fn link_impl(
     while !wave.is_empty() {
         let mut to_fetch: Vec<String> = Vec::new();
         for url in std::mem::take(&mut wave) {
+            if modules.len() + to_fetch.len() >= MAX_LINKED_MODULES {
+                failures.push((url, format!("module graph limit ({MAX_LINKED_MODULES}) exceeded")));
+                continue;
+            }
             if !url_like(&url) {
                 failures.push((url, "a bare specifier, which no import map names".into()));
             } else {

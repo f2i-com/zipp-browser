@@ -48,15 +48,8 @@ fn is_recordable_url(url: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    !(trimmed.starts_with("zipp:")
-        || trimmed.starts_with("zipp-nav:")
-        || trimmed.starts_with("zipp-settings:")
-        || trimmed.starts_with("zipp-console:")
-        || trimmed.starts_with("zipp-view:")
-        || trimmed.starts_with("zipp-save:")
-        || trimmed.starts_with("about:")
-        || trimmed.starts_with("data:")
-        || trimmed.starts_with("blob:"))
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("file://")
 }
 
 fn parse_entries(raw: &str) -> Vec<HistoryEntry> {

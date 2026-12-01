@@ -616,7 +616,9 @@ impl BaseDocument {
 
     /// Set the base URL for resolving relative resource links.
     pub fn set_base_url(&mut self, url: &str) {
-        self.url = DocumentUrl::from(Url::parse(url).unwrap());
+        if let Ok(parsed) = Url::parse(url) {
+            self.url = DocumentUrl::from(parsed);
+        }
     }
 
     /// Return the document's current base URL string.
@@ -740,15 +742,36 @@ impl BaseDocument {
     /// Sets the radio button at `target_radio_id` to checked and unchecks all
     /// other radio buttons with the same `name` attribute.
     pub fn toggle_radio(&mut self, radio_set_name: String, target_radio_id: usize) {
-        for (i, node) in self.nodes.iter_mut() {
-            if let Some(node_data) = node.data.downcast_element_mut() {
-                if node_data.attr(local_name!("name")) == Some(&radio_set_name) {
-                    let was_clicked = i == target_radio_id;
-                    let Some(is_checked) = node_data.checkbox_input_checked_mut() else {
-                        continue;
-                    };
-                    *is_checked = was_clicked;
+        let target_form = self.controls_to_form.get(&target_radio_id).copied();
+        let mut to_toggle: Vec<(usize, bool)> = Vec::new();
+        for (i, node) in self.nodes.iter() {
+            if let Some(node_data) = node.data.downcast_element() {
+                if node_data.name.local == local_name!("input")
+                    && node_data
+                        .attr(local_name!("type"))
+                        .is_some_and(|t| t.eq_ignore_ascii_case("radio"))
+                    && node_data.attr(local_name!("name")) == Some(&radio_set_name)
+                    && self.controls_to_form.get(&i).copied() == target_form
+                {
+                    to_toggle.push((i, i == target_radio_id));
                 }
+            }
+        }
+        for (i, checked) in to_toggle {
+            let changed = if let Some(is_checked) = self.nodes[i]
+                .data
+                .downcast_element_mut()
+                .and_then(|e| e.checkbox_input_checked_mut())
+            {
+                let old = *is_checked;
+                *is_checked = checked;
+                old != checked
+            } else {
+                false
+            };
+            if changed {
+                self.snapshot_node(i);
+                self.nodes[i].insert_damage(ALL_DAMAGE);
             }
         }
     }
@@ -883,6 +906,25 @@ impl BaseDocument {
             }
             self.sub_document_nodes.remove(&node_id);
             self.changed_nodes.remove(&node_id);
+            self.controls_to_form.remove(&node_id);
+            self.controls_to_form.retain(|_, form_id| *form_id != node_id);
+            if self.text_selection.anchor.node_or_parent == Some(node_id)
+                || self.text_selection.focus.node_or_parent == Some(node_id)
+            {
+                self.text_selection.clear();
+            }
+            if let Some(id_attr) = node.attr(local_name!("id"))
+                && self.nodes_to_id.get(id_attr) == Some(&node_id)
+            {
+                self.nodes_to_id.remove(id_attr);
+            }
+            if let Some(sheet) = self.nodes_to_stylesheet.remove(&node_id) {
+                let guard = self.guard.read();
+                self.stylist.remove_stylesheet(sheet, &guard);
+                self.stylist
+                    .force_stylesheet_origins_dirty(Origin::Author.into());
+            }
+            self.svg_css_by_node.remove(&node_id);
             if !self.animations.sets.read().is_empty() {
                 self.animations.sets.write().retain(|k, _| k.node.id() != node_id);
             }
@@ -995,14 +1037,10 @@ impl BaseDocument {
     // URL resolution
     // -----------------------------------------------------------------------
 
-    /// Resolve a relative URL against the document's base URL.
-    pub(crate) fn resolve_url(&self, raw: &str) -> url::Url {
-        self.url.resolve_relative(raw).unwrap_or_else(|| {
-            panic!(
-                "to be able to resolve {raw} with the base_url: {:?}",
-                *self.url
-            )
-        })
+    /// Resolve a relative URL against the document's base URL, returning `None`
+    /// for malformed URLs or invalid base schemes instead of panicking.
+    pub(crate) fn try_resolve_url(&self, raw: &str) -> Option<url::Url> {
+        self.url.resolve_relative(raw)
     }
 
     // -----------------------------------------------------------------------
@@ -1016,7 +1054,9 @@ impl BaseDocument {
 
     /// Print a subtree rooted at `node_id` to stdout (debug helper).
     pub fn print_subtree(&self, node_id: usize) {
-        crate::util::walk_tree(0, &self.nodes[node_id]);
+        if let Some(node) = self.nodes.get(node_id) {
+            crate::util::walk_tree(0, node);
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1026,7 +1066,9 @@ impl BaseDocument {
     /// Re-fetch a stylesheet resource by its `href` attribute value.
     pub fn reload_resource_by_href(&mut self, href_to_reload: &str) {
         for &node_id in self.nodes_to_stylesheet.keys() {
-            let node = &self.nodes[node_id];
+            let Some(node) = self.nodes.get(node_id) else {
+                continue;
+            };
             let Some(element) = node.element_data() else {
                 continue;
             };
@@ -1034,7 +1076,9 @@ impl BaseDocument {
             if element.name.local == local_name!("link") {
                 if let Some(href) = element.attr(local_name!("href")) {
                     if href == href_to_reload {
-                        let resolved_href = self.resolve_url(href);
+                        let Some(resolved_href) = self.try_resolve_url(href) else {
+                            continue;
+                        };
                         self.net_provider.fetch(
                             self.id(),
                             Request::get(resolved_href.clone()),
@@ -1091,6 +1135,7 @@ impl BaseDocument {
                 doc_id: self.id,
                 net_provider: self.net_provider.clone(),
                 shell_provider: self.shell_provider.clone(),
+                import_depth: 0,
             }),
             None,
             QuirksMode::NoQuirks,
@@ -1164,8 +1209,10 @@ impl BaseDocument {
             Some(&mut self.requested_fonts),
         );
 
-        // Store data on element
-        let element = &mut self.nodes[node_id].element_data_mut().unwrap();
+        // Store data on element (guard in case the node was removed or reused for a non-element)
+        let Some(element) = self.nodes.get_mut(node_id).and_then(|n| n.element_data_mut()) else {
+            return;
+        };
         element.special_data = SpecialElementData::Stylesheet(stylesheet.clone());
 
         // TODO: Nodes could potentially get reused so ordering by node_id might be wrong.
@@ -1258,10 +1305,14 @@ impl BaseDocument {
     ///
     /// Handles CSS stylesheets, raster images, SVGs, and fonts.
     pub fn load_resource(&mut self, res: ResourceLoadResponse) {
+        const MAX_DOC_IMAGE_CACHE: usize = 256;
+
         self.pending_critical_resources.remove(&res.request_id);
 
         let Ok(resource) = res.result else {
-            // TODO: handle error
+            if let Some(url) = res.resolved_url.as_ref() {
+                self.pending_images.remove(url);
+            }
             return;
         };
 
@@ -1270,11 +1321,20 @@ impl BaseDocument {
                 let Some(node_id) = res.node_id else {
                     return;
                 };
-                if !self.nodes.contains(node_id) {
+                if !self
+                    .nodes
+                    .get(node_id)
+                    .and_then(|n| n.element_data())
+                    .is_some_and(|el| el.name.local == local_name!("link") || el.name.local == local_name!("style"))
+                {
                     return;
                 }
                 self.set_svg_css_for_node(node_id, svg_css);
                 self.add_stylesheet_for_node(css, node_id);
+            }
+            Resource::StylesheetUpdated => {
+                self.stylist
+                    .force_stylesheet_origins_dirty(Origin::Author.into());
             }
             Resource::Image(_kind, width, height, image_data) => {
 
@@ -1288,11 +1348,11 @@ impl BaseDocument {
                 // Try resolved URL first, then fall back to checking all pending entries
                 // (handles redirects where resolved URL differs from original request URL)
                 let waiting_nodes = self.pending_images.remove(url).unwrap_or_else(|| {
-                    // Try to find by matching the path portion (handles www redirect)
+                    // Try to find by matching same-origin (or path+query) for redirects
                     let resolved = url::Url::parse(url).ok();
                     let match_key = self.pending_images.keys().find(|k| {
                         if let (Some(r), Ok(p)) = (&resolved, url::Url::parse(k)) {
-                            r.path() == p.path() && r.query() == p.query()
+                            r.origin() == p.origin() && r.path() == p.path() && r.query() == p.query()
                         } else {
                             false
                         }
@@ -1306,7 +1366,12 @@ impl BaseDocument {
                     waiting_nodes.len()
                 );
 
-                // Cache the image
+                // Cache the image (bounded to prevent unbounded RAM growth on long sessions)
+                if self.image_cache.len() >= MAX_DOC_IMAGE_CACHE && !self.image_cache.contains_key(url) {
+                    if let Some(evict) = self.image_cache.keys().next().cloned() {
+                        self.image_cache.remove(&evict);
+                    }
+                }
                 self.image_cache.insert(url.clone(), image.clone());
 
                 // Apply to all waiting nodes
@@ -1353,7 +1418,7 @@ impl BaseDocument {
                     let resolved = url::Url::parse(url).ok();
                     let match_key = self.pending_images.keys().find(|k| {
                         if let (Some(r), Ok(p)) = (&resolved, url::Url::parse(k)) {
-                            r.path() == p.path() && r.query() == p.query()
+                            r.origin() == p.origin() && r.path() == p.path() && r.query() == p.query()
                         } else {
                             false
                         }
@@ -1368,6 +1433,11 @@ impl BaseDocument {
                 );
 
                 // Cache the image
+                if self.image_cache.len() >= MAX_DOC_IMAGE_CACHE && !self.image_cache.contains_key(url) {
+                    if let Some(evict) = self.image_cache.keys().next().cloned() {
+                        self.image_cache.remove(&evict);
+                    }
+                }
                 self.image_cache.insert(url.clone(), image.clone());
 
                 // Apply to all waiting nodes
@@ -1738,13 +1808,20 @@ impl BaseDocument {
 
     /// Increase the zoom level by `increment`.
     pub fn zoom_by(&mut self, increment: f32) {
-        *self.viewport.zoom_mut() += increment;
+        if !increment.is_finite() {
+            return;
+        }
+        let next = (*self.viewport.zoom_mut() + increment).clamp(0.1, 10.0);
+        *self.viewport.zoom_mut() = next;
         self.set_viewport(self.viewport.clone());
     }
 
     /// Set the zoom level to an absolute value.
     pub fn zoom_to(&mut self, zoom: f32) {
-        *self.viewport.zoom_mut() = zoom;
+        if !zoom.is_finite() {
+            return;
+        }
+        *self.viewport.zoom_mut() = zoom.clamp(0.1, 10.0);
         self.set_viewport(self.viewport.clone());
     }
 
@@ -2146,7 +2223,10 @@ impl BaseDocument {
         // content that overflows it lives in `content_size`. Using `size` made
         // the maximum offset come out as zero, so anything that reached the
         // viewport scroller was silently dropped.
-        let layout = self.root_element().final_layout;
+        let Some(root) = self.try_root_element() else {
+            return false;
+        };
+        let layout = root.final_layout;
         let content_size = taffy::geometry::Size {
             width: layout.size.width.max(layout.content_size.width),
             height: layout.size.height.max(layout.content_size.height),

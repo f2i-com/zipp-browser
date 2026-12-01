@@ -329,7 +329,9 @@ impl TabManager {
             None => self.active_index,
         };
         let removed = self.tabs.remove(idx);
-        if removed.url != NEW_TAB_URL || removed.history.len() > 1 {
+        if !zipp_shell::profile::is_incognito()
+            && (removed.url != NEW_TAB_URL || removed.history.len() > 1)
+        {
             if self.closed.len() >= MAX_CLOSED_TABS {
                 self.closed.remove(0);
             }

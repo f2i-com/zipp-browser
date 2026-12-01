@@ -1067,12 +1067,27 @@ pub trait BlurLayer {
     fn apply_backdrop_blur(&mut self, radius_px: f32, rect: (f32, f32, f32, f32));
 }
 
+/// Upper bound on blur standard deviation (`sigma` in device pixels).
+/// Prevents integer overflow, `Reciprocal::new(0)` divide-by-zero panics, and
+/// CPU/OOM DoS from untrusted CSS `filter: blur(1e9px)` or `box-shadow`.
+const MAX_BLUR_SIGMA: f32 = 256.0;
+
+#[inline]
+fn clamp_blur_sigma(sigma: f32) -> f32 {
+    if sigma.is_finite() && sigma >= 0.5 {
+        sigma.min(MAX_BLUR_SIGMA)
+    } else {
+        0.0
+    }
+}
+
 /// Half-width of the box window used for each of [`box_blur`]'s three passes,
 /// for a Gaussian of standard deviation `sigma`.
 #[inline]
 fn box_blur_half_width(sigma: f32) -> usize {
+    let sigma = clamp_blur_sigma(sigma);
     let box_w = ((sigma * 3.0 * (2.0 * std::f32::consts::PI).sqrt() / 4.0) + 0.5) as usize;
-    (box_w / 2).max(1)
+    (box_w / 2).clamp(1, 1024)
 }
 
 /// How far [`box_blur`] can carry a pixel's colour: three passes of half-width
@@ -1084,6 +1099,7 @@ fn box_blur_half_width(sigma: f32) -> usize {
 /// passes do at the region border clamps transparent onto transparent.
 #[inline]
 fn box_blur_reach(sigma: f32) -> i32 {
+    let sigma = clamp_blur_sigma(sigma);
     if sigma < 0.5 {
         return 0;
     }
@@ -1103,6 +1119,7 @@ fn box_blur_reach(sigma: f32) -> i32 {
 fn box_blur(pixmap: &mut tiny_skia::Pixmap, radius: f32) {
     let w = pixmap.width() as usize;
     let h = pixmap.height() as usize;
+    let radius = clamp_blur_sigma(radius);
     if w == 0 || h == 0 || radius < 0.5 {
         return;
     }
@@ -1358,10 +1375,10 @@ impl BlurLayer for TinySkiaPainter {
         // from transparent, so it is all that has to be touched.
         let pad = box_blur_reach(entry.radius);
         let (w, h) = (self.pixmap.width() as i32, self.pixmap.height() as i32);
-        let x0 = (d[0] - pad).max(0);
-        let y0 = (d[1] - pad).max(0);
-        let x1 = (d[2] + pad).min(w);
-        let y1 = (d[3] + pad).min(h);
+        let x0 = d[0].saturating_sub(pad).max(0);
+        let y0 = d[1].saturating_sub(pad).max(0);
+        let x1 = d[2].saturating_add(pad).min(w);
+        let y1 = d[3].saturating_add(pad).min(h);
         if let (Some(rect), true) = (tiny_skia::IntRect::from_ltrb(x0, y0, x1, y1), x1 > x0 && y1 > y0)
             && let Some(mut region) = layer.clone_rect(rect)
         {
@@ -1969,15 +1986,15 @@ impl PaintScene for TinySkiaPainter {
                 if cached.w == 0 || cached.h == 0 {
                     continue;
                 }
-                let gx = (glyph.x * scale + tx).round() as i32 + cached.ox;
-                let gy = (glyph.y * scale + ty).round() as i32 + cached.oy;
+                let gx = ((glyph.x * scale + tx).round() as i32).saturating_add(cached.ox);
+                let gy = ((glyph.y * scale + ty).round() as i32).saturating_add(cached.oy);
                 let gw = cached.w as i32;
                 let gh = cached.h as i32;
 
                 let dx0 = gx.max(clip_x0);
                 let dy0 = gy.max(clip_y0);
-                let dx1 = (gx + gw).min(clip_x1);
-                let dy1 = (gy + gh).min(clip_y1);
+                let dx1 = gx.saturating_add(gw).min(clip_x1);
+                let dy1 = gy.saturating_add(gh).min(clip_y1);
                 if dx0 >= dx1 || dy0 >= dy1 {
                     continue;
                 }
@@ -2144,8 +2161,8 @@ impl PaintScene for TinySkiaPainter {
         let (mut min_px_x, mut min_px_y, mut max_px_x, mut max_px_y) = (
             dest_x_i.max(0),
             dest_y_i.max(0),
-            (dest_x_i + dest_w_i).min(framebuffer_width),
-            (dest_y_i + dest_h_i).min(framebuffer_height),
+            dest_x_i.saturating_add(dest_w_i).min(framebuffer_width),
+            dest_y_i.saturating_add(dest_h_i).min(framebuffer_height),
         );
         if let Some(ref bbox) = clip_bbox {
             min_px_x = min_px_x.max(bbox.x0.ceil() as i32);
@@ -2311,15 +2328,22 @@ impl PaintScene for TinySkiaPainter {
             return;
         }
 
-        let sigma = (std_dev / 2.0).max(0.0) as f32;
+        let sigma = if std_dev.is_finite() && std_dev > 0.0 {
+            ((std_dev / 2.0) as f32).min(MAX_BLUR_SIGMA)
+        } else {
+            0.0
+        };
         // Three box passes reach ~3 sigma; past that the tail is rounding noise.
         let pad = (sigma * 3.0).ceil() as i32 + 1;
 
         let dev = transform.transform_rect_bbox(rect);
-        let x0 = dev.x0.floor() as i32 - pad;
-        let y0 = dev.y0.floor() as i32 - pad;
-        let w = (dev.width().ceil() as i32 + pad * 2).max(1);
-        let h = (dev.height().ceil() as i32 + pad * 2).max(1);
+        if !dev.x0.is_finite() || !dev.y0.is_finite() || !dev.x1.is_finite() || !dev.y1.is_finite() {
+            return;
+        }
+        let x0 = (dev.x0.floor() as i32).saturating_sub(pad);
+        let y0 = (dev.y0.floor() as i32).saturating_sub(pad);
+        let w = (dev.width().ceil() as i32).saturating_add(pad.saturating_mul(2)).max(1);
+        let h = (dev.height().ceil() as i32).saturating_add(pad.saturating_mul(2)).max(1);
 
         // Refuse absurd allocations rather than trying to blur them.
         if w > 8192 || h > 8192 {
@@ -2535,8 +2559,8 @@ impl TinySkiaPainter {
         let dest_y_i = dest_y as i32;
         let mut min_px_x = dest_x_i.max(0);
         let mut min_px_y = dest_y_i.max(0);
-        let mut max_px_x = (dest_x_i + dest_width as i32).min(framebuffer_width);
-        let mut max_px_y = (dest_y_i + dest_height as i32).min(framebuffer_height);
+        let mut max_px_x = dest_x_i.saturating_add(dest_width as i32).min(framebuffer_width);
+        let mut max_px_y = dest_y_i.saturating_add(dest_height as i32).min(framebuffer_height);
         if let Some(ref bbox) = clip_bbox {
             min_px_x = min_px_x.max(bbox.x0.ceil() as i32);
             min_px_y = min_px_y.max(bbox.y0.ceil() as i32);
@@ -2890,13 +2914,14 @@ impl CachedFramePresenter for TinySkiaWindowRenderer {
         let Ok(mut buffer) = surface.buffer_mut() else {
             return false;
         };
-        let (rotation, buffer_width, _) = screen_transform();
+        let (rotation, _, _) = screen_transform();
+        let (surf_w, _) = surface_size(self.width, self.height);
         blit_rgba_to_bgr0(
             self.painter.pixmap.data(),
             self.width as usize,
             self.height as usize,
             &mut buffer,
-            buffer_width as usize,
+            surf_w.get() as usize,
             rotation,
         );
         let _ = buffer.present();
@@ -2968,13 +2993,14 @@ impl WindowRenderer for TinySkiaWindowRenderer {
             return;
         };
 
-        let (rotation, buffer_width, _) = screen_transform();
+        let (rotation, _, _) = screen_transform();
+        let (surf_w, _) = surface_size(self.width, self.height);
         blit_rgba_to_bgr0(
             self.painter.pixmap.data(),
             self.width as usize,
             self.height as usize,
             &mut buffer,
-            buffer_width as usize,
+            surf_w.get() as usize,
             rotation,
         );
         self.has_cached_frame = true;

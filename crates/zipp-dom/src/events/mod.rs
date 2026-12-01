@@ -40,8 +40,10 @@ pub(crate) fn handle_dom_event<F: FnMut(DomEvent)>(
 ) {
     let target_node_id = event.target;
 
-    // Handle forwarding event sub-document
-    let node = &mut doc.nodes[target_node_id];
+    // Handle forwarding event sub-document (guard against nodes removed by earlier handlers)
+    let Some(node) = doc.nodes.get_mut(target_node_id) else {
+        return;
+    };
     let border_pos = node.absolute_position(0.0, 0.0);
     // Sub-documents are painted at their content box origin (inside border + padding).
     let pos = Point {

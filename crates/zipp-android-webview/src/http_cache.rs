@@ -14,22 +14,47 @@ use url::Url;
 // Shared `blob:` URL store (main VM + VfsNetProvider + Canvas 2D + WebGL)
 // ---------------------------------------------------------------------------
 
+const MAX_BLOB_ENTRIES: usize = 1024;
+const MAX_BLOB_TOTAL_BYTES: usize = 128 * 1024 * 1024;
+const MAX_COOKIES: usize = 1000;
+
 type BlobMap = HashMap<String, (String, Vec<u8>)>;
 static BLOB_STORE: LazyLock<Mutex<BlobMap>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static NEXT_BLOB_ID: AtomicU64 = AtomicU64::new(1);
 
 pub fn store_blob(origin: &str, mime: &str, bytes: Vec<u8>) -> String {
-    let id = NEXT_BLOB_ID.fetch_add(1, Ordering::Relaxed);
+    let mut rand = [0u8; 16];
+    let token = if getrandom::fill(&mut rand).is_ok() {
+        let mut s = String::with_capacity(32);
+        for b in rand {
+            let _ = std::fmt::Write::write_fmt(&mut s, format_args!("{b:02x}"));
+        }
+        s
+    } else {
+        let id = NEXT_BLOB_ID.fetch_add(1, Ordering::Relaxed);
+        format!("{id:016x}")
+    };
     let base = if origin.is_empty() || origin == "null" {
         "null"
     } else {
         origin.trim_end_matches('/')
     };
-    let url = format!("blob:{base}/softn-{id:016x}");
-    BLOB_STORE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(url.clone(), (mime.to_string(), bytes));
+    let url = format!("blob:{base}/softn-{token}");
+    let mut store = BLOB_STORE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut total: usize = store.values().map(|(_, b)| b.len()).sum();
+    while !store.is_empty()
+        && (store.len() >= MAX_BLOB_ENTRIES
+            || total.saturating_add(bytes.len()) > MAX_BLOB_TOTAL_BYTES)
+    {
+        if let Some(victim) = store.keys().next().cloned() {
+            if let Some((_, removed)) = store.remove(&victim) {
+                total = total.saturating_sub(removed.len());
+            }
+        } else {
+            break;
+        }
+    }
+    store.insert(url.clone(), (mime.to_string(), bytes));
     url
 }
 
@@ -136,10 +161,10 @@ impl MobileCookieJar {
             return false;
         };
         let name = name.trim().to_string();
-        if name.is_empty() {
+        let value = value.trim().to_string();
+        if !is_valid_cookie_name(&name) || !is_valid_cookie_value(&value) {
             return false;
         }
-        let value = value.trim().to_string();
 
         let mut domain = host.clone();
         let mut host_only = true;
@@ -147,7 +172,9 @@ impl MobileCookieJar {
         let mut secure = false;
         let mut http_only = false;
         let mut expires_at: Option<u64> = None;
+        let mut has_max_age = false;
         let mut expired_now = false;
+        let now = unix_now();
 
         for attr in parts {
             let attr = attr.trim();
@@ -160,26 +187,40 @@ impl MobileCookieJar {
                 match k_low.as_str() {
                     "domain" => {
                         let d = v.trim_start_matches('.').to_ascii_lowercase();
-                        if !d.is_empty() && domain_matches(&host, &d) {
-                            domain = d;
-                            host_only = false;
+                        if d.is_empty()
+                            || !d.contains('.')
+                            || d.parse::<std::net::IpAddr>().is_ok()
+                            || !domain_matches(&host, &d)
+                        {
+                            return false;
                         }
+                        domain = d;
+                        host_only = false;
                     }
-                    "path" if v.starts_with('/') => {
+                    "path" if v.starts_with('/') && !v.bytes().any(|b| b < 0x20 || b == 0x7f) => {
                         path = v.to_string();
                     }
                     "max-age" => {
                         if let Ok(secs) = v.parse::<i64>() {
+                            has_max_age = true;
                             if secs <= 0 {
                                 expired_now = true;
                             } else {
-                                expires_at = Some(unix_now().saturating_add(secs as u64));
+                                expires_at = Some(now.saturating_add(secs as u64));
                             }
                         }
                     }
                     "expires" => {
-                        if expires_at.is_none() && v.contains("1970") {
-                            expired_now = true;
+                        if !has_max_age {
+                            if let Some(ts) = parse_http_date(v) {
+                                if ts <= now {
+                                    expired_now = true;
+                                } else {
+                                    expires_at = Some(ts);
+                                }
+                            } else if v.contains("1970") {
+                                expired_now = true;
+                            }
                         }
                     }
                     _ => {}
@@ -196,8 +237,17 @@ impl MobileCookieJar {
         if !from_http && http_only {
             return false;
         }
+        let is_https = url.scheme() == "https";
+        if secure && !is_https {
+            return false;
+        }
+        if name.starts_with("__Secure-") && (!secure || !is_https) {
+            return false;
+        }
+        if name.starts_with("__Host-") && (!secure || !is_https || !host_only || path != "/") {
+            return false;
+        }
 
-        let now = unix_now();
         let mut persistent_changed = false;
         list.retain(|c| {
             let keep = c.expires_at.is_none_or(|exp| exp > now);
@@ -226,6 +276,12 @@ impl MobileCookieJar {
             !same
         });
         if !expired_now {
+            if list.len() >= MAX_COOKIES {
+                let evicted = list.remove(0);
+                if evicted.expires_at.is_some() {
+                    persistent_changed = true;
+                }
+            }
             if expires_at.is_some() {
                 persistent_changed = true;
             }
@@ -285,7 +341,8 @@ impl MobileCookieJar {
         let req_path = url.path();
         let now = unix_now();
         let list = self.cookies.lock().unwrap_or_else(|e| e.into_inner());
-        list.iter()
+        let mut matched: Vec<&StoredCookie> = list
+            .iter()
             .filter(|c| {
                 c.expires_at.is_none_or(|exp| exp > now)
                     && (include_http_only || !c.http_only)
@@ -293,6 +350,10 @@ impl MobileCookieJar {
                     && matches_domain(&host, &c.domain, c.host_only)
                     && path_matches(req_path, &c.path)
             })
+            .collect();
+        matched.sort_by(|a, b| b.path.len().cmp(&a.path.len()));
+        matched
+            .into_iter()
             .map(|c| format!("{}={}", c.name, c.value))
             .collect::<Vec<_>>()
             .join("; ")
@@ -500,7 +561,7 @@ impl MobileHttpCache {
     ) {
         if !(url.starts_with("http://") || url.starts_with("https://"))
             || body.len() > MAX_ENTRY_BYTES
-            || !matches!(status, 200 | 203 | 204 | 301)
+            || !matches!(status, 200 | 203 | 204)
         {
             return;
         }
@@ -513,9 +574,7 @@ impl MobileHttpCache {
             k.eq_ignore_ascii_case("vary")
                 && v.split(',').any(|p| {
                     let t = p.trim();
-                    t == "*"
-                        || t.eq_ignore_ascii_case("cookie")
-                        || t.eq_ignore_ascii_case("authorization")
+                    !t.is_empty() && !t.eq_ignore_ascii_case("accept-encoding")
                 })
         }) {
             return;
@@ -526,40 +585,65 @@ impl MobileHttpCache {
         let last_modified = find_hdr(headers, "last-modified");
         let has_validators = etag.is_some() || last_modified.is_some();
         let cc = find_hdr(headers, "cache-control").unwrap_or_default();
+        let age_secs: u64 = find_hdr(headers, "age")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
 
         let mut no_store = false;
+        let mut is_private = false;
         let mut no_cache = false;
         let mut immutable = false;
-        let mut max_age: Option<u64> = None;
+        let mut max_age: Option<i64> = None;
         for token in cc.split(',') {
             let t = token.trim();
             if t.eq_ignore_ascii_case("no-store") {
                 no_store = true;
+            } else if t.eq_ignore_ascii_case("private") {
+                is_private = true;
             } else if t.eq_ignore_ascii_case("no-cache") {
                 no_cache = true;
             } else if t.eq_ignore_ascii_case("immutable") {
                 immutable = true;
             } else if let Some((k, v)) = t.split_once('=') {
                 if k.trim().eq_ignore_ascii_case("max-age") {
-                    if let Ok(s) = v.trim().trim_matches('"').parse::<u64>() {
+                    if let Ok(s) = v.trim().trim_matches('"').parse::<i64>() {
                         max_age = Some(s);
                     }
                 }
             }
         }
-        if no_store {
+        if no_store || is_private {
             self.remove_key(&key);
             return;
         }
 
         let now = unix_now();
-        let expires_at = if no_cache || max_age == Some(0) {
+        let expires_hdr = find_hdr(headers, "expires").and_then(|v| parse_http_date(&v));
+        let expires_at = if no_cache || max_age.is_some_and(|m| m <= 0) {
             if !has_validators {
                 return;
             }
             0
         } else if let Some(ma) = max_age {
-            now.saturating_add(ma)
+            let eff = (ma as u64).saturating_sub(age_secs);
+            if eff == 0 {
+                if !has_validators {
+                    return;
+                }
+                0
+            } else {
+                now.saturating_add(eff)
+            }
+        } else if let Some(exp_ts) = expires_hdr {
+            let eff = exp_ts.saturating_sub(now).saturating_sub(age_secs);
+            if eff == 0 {
+                if !has_validators {
+                    return;
+                }
+                0
+            } else {
+                now.saturating_add(eff)
+            }
         } else if immutable {
             now.saturating_add(IMMUTABLE_DEFAULT_SECS)
         } else if is_static_asset(url, &content_type) {
@@ -778,6 +862,108 @@ fn is_static_asset(url: &str, ct: &str) -> bool {
     .iter()
     .any(|ext| path.ends_with(ext))
         || ct.to_ascii_lowercase().starts_with("image/")
+}
+
+fn is_valid_cookie_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 256
+        && name.bytes().all(|b| {
+            (0x21..0x7f).contains(&b)
+                && !matches!(
+                    b,
+                    b'(' | b')'
+                        | b'<'
+                        | b'>'
+                        | b'@'
+                        | b','
+                        | b';'
+                        | b':'
+                        | b'\\'
+                        | b'"'
+                        | b'/'
+                        | b'['
+                        | b']'
+                        | b'?'
+                        | b'='
+                        | b'{'
+                        | b'}'
+                )
+        })
+}
+
+fn is_valid_cookie_value(val: &str) -> bool {
+    val.len() <= 4096 && val.bytes().all(|b| (0x20..0x7f).contains(&b) && b != b';')
+}
+
+/// Parse an RFC 9110 / RFC 6265 HTTP-date (IMF-fixdate, RFC 850, or asctime) into Unix seconds.
+fn parse_http_date(raw: &str) -> Option<u64> {
+    let cleaned = raw.replace([',', '-'], " ");
+    let parts: Vec<&str> = cleaned.split_whitespace().collect();
+    if parts.len() < 4 {
+        return None;
+    }
+    let month_of = |s: &str| -> Option<u32> {
+        match s.get(..3)?.to_ascii_lowercase().as_str() {
+            "jan" => Some(1),
+            "feb" => Some(2),
+            "mar" => Some(3),
+            "apr" => Some(4),
+            "may" => Some(5),
+            "jun" => Some(6),
+            "jul" => Some(7),
+            "aug" => Some(8),
+            "sep" => Some(9),
+            "oct" => Some(10),
+            "nov" => Some(11),
+            "dec" => Some(12),
+            _ => None,
+        }
+    };
+    let parse_hms = |s: &str| -> Option<(u32, u32, u32)> {
+        let mut it = s.split(':');
+        let h: u32 = it.next()?.parse().ok()?;
+        let m: u32 = it.next()?.parse().ok()?;
+        let sec: u32 = it.next()?.parse().ok()?;
+        if h <= 23 && m <= 59 && sec <= 60 {
+            Some((h, m, sec.min(59)))
+        } else {
+            None
+        }
+    };
+    let (day, month, year, (hh, mm, ss)) = if let Some(mon) = parts.get(2).and_then(|s| month_of(s)) {
+        // IMF-fixdate / RFC 850: "Sun 06 Nov 1994 08:49:37 GMT"
+        let d: u32 = parts.get(1)?.parse().ok()?;
+        let mut y: i64 = parts.get(3)?.parse().ok()?;
+        if y < 70 {
+            y += 2000;
+        } else if y < 100 {
+            y += 1900;
+        }
+        let hms = parse_hms(parts.get(4)?)?;
+        (d, mon, y, hms)
+    } else if let Some(mon) = parts.get(1).and_then(|s| month_of(s)) {
+        // asctime: "Sun Nov 6 08:49:37 1994"
+        let d: u32 = parts.get(2)?.parse().ok()?;
+        let hms = parse_hms(parts.get(3)?)?;
+        let y: i64 = parts.get(4)?.parse().ok()?;
+        (d, mon, y, hms)
+    } else {
+        return None;
+    };
+    if !(1..=31).contains(&day) || year < 1970 {
+        return None;
+    }
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = i64::from(month);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    if days < 0 {
+        return Some(0);
+    }
+    Some((days as u64) * 86_400 + u64::from(hh) * 3600 + u64::from(mm) * 60 + u64::from(ss))
 }
 
 fn unix_now() -> u64 {

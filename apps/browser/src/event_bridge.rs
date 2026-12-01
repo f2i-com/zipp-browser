@@ -138,9 +138,11 @@ pub fn build_flid_map(doc: &BaseDocument) -> HashMap<u32, usize> {
     let mut map = HashMap::new();
     let flid_attr = LocalName::from("data-flid");
     // Recursive tree walk starting from the root node (id 0).
-    walk_node(doc, 0, &flid_attr, &mut map);
+    walk_node(doc, 0, &flid_attr, &mut map, 0);
     map
 }
+
+const MAX_WALK_DEPTH: usize = 512;
 
 /// Recursively visit `node_id` and all descendants, collecting data-flid attrs.
 fn walk_node(
@@ -148,14 +150,18 @@ fn walk_node(
     node_id: usize,
     flid_attr: &LocalName,
     map: &mut HashMap<u32, usize>,
+    depth: usize,
 ) {
+    if depth > MAX_WALK_DEPTH {
+        return;
+    }
     if let Some(node) = doc.get_node(node_id) {
         if let Some(val) = node.attr(flid_attr.clone())
             && let Ok(flid) = val.parse::<u32>() {
                 map.insert(flid, node_id);
             }
         for &child_id in &node.children {
-            walk_node(doc, child_id, flid_attr, map);
+            walk_node(doc, child_id, flid_attr, map, depth + 1);
         }
     }
 }
@@ -617,7 +623,10 @@ impl JsEventBridge {
             return;
         };
         self.next_timer = match state.call_global("__zippNextTimer", &[]) {
-            Ok(JsValue::Number(ms)) if ms >= 0.0 => Some(Instant::now() + std::time::Duration::from_millis(ms as u64)),
+            Ok(JsValue::Number(ms)) if ms.is_finite() && ms >= 0.0 => {
+                let clamped = ms.min(2_147_483_647.0) as u64;
+                Instant::now().checked_add(std::time::Duration::from_millis(clamped))
+            }
             _ => None,
         };
     }
@@ -663,7 +672,7 @@ impl JsEventBridge {
         if self.is_subdocument {
             return;
         }
-        if let Ok(Some(style)) = doc.query_selector("#__zipp_chrome_css") {
+        if let Some(style) = find_chrome_element(doc, "__zipp_chrome_css") {
             doc.mutate().set_inner_html(
                 style,
                 &crate::chrome_css(console::is_open(), crate::is_mobile_view()),
@@ -693,7 +702,7 @@ impl JsEventBridge {
         let badge = console::badge_text();
         let mut changed = false;
         if badge != self.console_badge || force {
-            if let Ok(Some(button)) = doc.query_selector("#__zipp_console_button") {
+            if let Some(button) = find_chrome_element(doc, "__zipp_console_button") {
                 doc.mutate().set_inner_html(button, &crate::console_button_inner(&badge));
             }
             self.console_badge = badge;
@@ -701,11 +710,11 @@ impl JsEventBridge {
         }
         if console::is_open() {
             let copied = self.console_copied_until.is_some();
-            if let Ok(Some(hdr)) = doc.query_selector("#__zipp_dt_header") {
+            if let Some(hdr) = find_chrome_element(doc, "__zipp_dt_header") {
                 doc.mutate()
                     .set_inner_html(hdr, &devtools::header_html(crate::chrome_token(), copied));
             }
-            if let Ok(Some(node)) = doc.query_selector("#__zipp_console_lines") {
+            if let Some(node) = find_chrome_element(doc, "__zipp_console_lines") {
                 let body = devtools::body_html(Some(doc));
                 doc.mutate().set_inner_html(node, &body);
             }
@@ -752,10 +761,20 @@ impl JsEventBridge {
                 LocalName::from(name),
             )
         };
+        const MAX_HEAD_EXTRAS: usize = 2048;
+        let page_is_file = self.page_url.starts_with("file:");
         for (kind, val) in items {
+            if self.head_extras_seen.len() >= MAX_HEAD_EXTRAS {
+                break;
+            }
             if kind == "link" {
                 let abs = crate::resolve(&self.page_url, val.trim());
-                if abs.is_empty() || !self.head_extras_seen.insert(format!("L:{abs}")) {
+                let scheme_ok = abs.starts_with("http://")
+                    || abs.starts_with("https://")
+                    || abs.starts_with("data:")
+                    || abs.starts_with("blob:")
+                    || (page_is_file && abs.starts_with("file:"));
+                if abs.is_empty() || !scheme_ok || !self.head_extras_seen.insert(format!("L:{abs}")) {
                     continue;
                 }
                 let already = doc.query_selector_all("head link").ok().is_some_and(|ids| {
@@ -846,7 +865,7 @@ impl JsEventBridge {
         if !crate::chrome_shown() {
             return;
         }
-        if let Ok(Some(input_id)) = doc.query_selector("#__zipp_url_input") {
+        if let Some(input_id) = find_chrome_element(doc, "__zipp_url_input") {
             // Do not overwrite while the user is actively typing in the address bar.
             if doc.get_focussed_node_id() != Some(input_id) {
                 doc.mutate().set_attribute(
@@ -856,7 +875,7 @@ impl JsEventBridge {
                 );
             }
         }
-        if let Ok(Some(form_id)) = doc.query_selector("#__zipp_navbar") {
+        if let Some(form_id) = find_chrome_element(doc, "__zipp_navbar") {
             doc.mutate().set_attribute(
                 form_id,
                 zipp_dom::QualName::new(None, zipp_dom::ns!(), zipp_dom::local_name!("action")),
@@ -874,7 +893,7 @@ impl JsEventBridge {
             return;
         }
         self.tabbar_shown = generation;
-        if let Ok(Some(tabbar)) = doc.query_selector("#__zipp_tabbar") {
+        if let Some(tabbar) = find_chrome_element(doc, "__zipp_tabbar") {
             doc.mutate()
                 .set_inner_html(tabbar, &crate::tabbar_inner_html(&self.page_url));
             doc.shell_provider.request_redraw();
@@ -1021,6 +1040,7 @@ impl Drop for JsEventBridge {
         self.video_players.clear();
         drop_pending_video_ops_for(self.fetch_scope);
         crate::async_fetch::drop_scope(self.fetch_scope);
+        crate::audio::drop_scope(self.fetch_scope);
         crate::canvas2d::drop_scope(self.fetch_scope);
         #[cfg(any(windows, target_os = "linux"))]
         {
@@ -1043,51 +1063,54 @@ impl EventHandler for JsEventBridge {
     /// live WebGL contexts. Pages with neither return `false` immediately so
     /// idle pages spend zero CPU.
     fn animation_frame(&mut self, doc: &mut BaseDocument) -> bool {
-        let _layout = LayoutScope::enter(doc, &self.flid_to_dom, &self.page_url, self.fetch_scope, self.is_subdocument);
-        let Some(state) = self.js_state.as_mut() else {
-            return false;
-        };
-        let has_raf = matches!(
-            state.call_global("__zippHasAnimationFrame", &[]),
-            Ok(JsValue::Number(n)) if n > 0.0
-        );
-        let has_gl = matches!(
-            state.call_global("__zippWebGLContexts", &[]),
-            Ok(JsValue::Number(n)) if n > 0.0
-        );
-        if !has_raf && !has_gl {
-            return false;
-        }
-        let now = self.started.elapsed().as_secs_f64() * 1000.0;
-        let flags = match state.call_global("__zippAnimationFrame", &[JsValue::Number(now)]) {
-            Ok(JsValue::Number(n)) => n as u32,
-            Ok(_) => 0,
-            Err(e) => {
-                eprintln!("[WEBGL] animation frame failed: {e}");
-                0
-            }
-        };
-        state.run_microtasks();
-        print_console(state);
-        // Re-check rAF and canvas presentation after microtasks (e.g. a Promise
-        // continuation scheduled the next rAF or mutated the DOM/canvas).
-        let more_raf = (flags & 1 != 0)
-            || matches!(
+        let more_raf = {
+            let _layout = LayoutScope::enter(doc, &self.flid_to_dom, &self.page_url, self.fetch_scope, self.is_subdocument);
+            let Some(state) = self.js_state.as_mut() else {
+                return false;
+            };
+            let has_raf = matches!(
                 state.call_global("__zippHasAnimationFrame", &[]),
                 Ok(JsValue::Number(n)) if n > 0.0
             );
-        if has_gl {
-            let _ = state.call_global("__zippPresentCanvases", &[]);
-        }
+            let has_gl = matches!(
+                state.call_global("__zippWebGLContexts", &[]),
+                Ok(JsValue::Number(n)) if n > 0.0
+            );
+            if !has_raf && !has_gl {
+                return false;
+            }
+            let now = self.started.elapsed().as_secs_f64() * 1000.0;
+            let flags = match state.call_global("__zippAnimationFrame", &[JsValue::Number(now)]) {
+                Ok(JsValue::Number(n)) => n as u32,
+                Ok(_) => 0,
+                Err(e) => {
+                    eprintln!("[WEBGL] animation frame failed: {e}");
+                    0
+                }
+            };
+            state.run_microtasks();
+            print_console(state);
+            // Re-check rAF and canvas presentation after microtasks (e.g. a Promise
+            // continuation scheduled the next rAF or mutated the DOM/canvas).
+            let more_raf = (flags & 1 != 0)
+                || matches!(
+                    state.call_global("__zippHasAnimationFrame", &[]),
+                    Ok(JsValue::Number(n)) if n > 0.0
+                );
+            if has_gl {
+                let _ = state.call_global("__zippPresentCanvases", &[]);
+            }
+            // The frame (or its microtasks) changed the DOM as well: lay the page out again.
+            if (flags & 2 != 0) || self.dom_changed() {
+                self.collect_render(false);
+            }
+            self.note_rendered();
+            self.refresh_next_timer();
+            more_raf
+        };
         if crate::apply_canvas_frames_with_map(doc, self.fetch_scope, &self.flid_to_dom) {
             doc.shell_provider.request_paint();
         }
-        // The frame (or its microtasks) changed the DOM as well: lay the page out again.
-        if (flags & 2 != 0) || self.dom_changed() {
-            self.collect_render(false);
-        }
-        self.note_rendered();
-        self.refresh_next_timer();
         more_raf
     }
 
@@ -1108,8 +1131,6 @@ impl EventHandler for JsEventBridge {
         {
             crate::note_user_gesture(self.fetch_scope);
         }
-        let _layout = LayoutScope::enter(&_doc.inner(), &self.flid_to_dom, &self.page_url, self.fetch_scope, self.is_subdocument);
-        self.refresh_listeners(&_doc.inner());
         // Desktop <-> Mobile View toggle (toolbar phone icon or Ctrl+Shift+M).
         let mobile_key = has_chrome
             && matches!(
@@ -1128,7 +1149,7 @@ impl EventHandler for JsEventBridge {
             let (now_mobile, (w, h)) = crate::toggle_mobile_view();
             {
                 let mut inner = _doc.inner_mut();
-                if let Ok(Some(style)) = inner.query_selector("#__zipp_chrome_css") {
+                if let Some(style) = find_chrome_element(&inner, "__zipp_chrome_css") {
                     inner.mutate().set_inner_html(
                         style,
                         &crate::chrome_css(console::is_open(), now_mobile),
@@ -1136,6 +1157,7 @@ impl EventHandler for JsEventBridge {
                 }
                 inner.shell_provider.request_redraw();
             }
+            let _layout = LayoutScope::enter(&_doc.inner(), &self.flid_to_dom, &self.page_url, self.fetch_scope, self.is_subdocument);
             if let Some(state) = self.js_state.as_mut() {
                 let _ = state.call_global("__zippSetMobileMode", &[JsValue::Bool(now_mobile)]);
                 let _ = state.call_global(
@@ -1163,7 +1185,7 @@ impl EventHandler for JsEventBridge {
                 return;
             }
             // Element Picker mode: show crosshair cursor over page content and inspect on click.
-            if devtools::is_picking() && !in_chrome(_doc, chain) {
+            if devtools::is_picking() && !event_in_chrome {
                 if matches!(event.data, DomEventData::PointerMove(_) | DomEventData::MouseMove(_)) {
                     _doc.inner()
                         .shell_provider
@@ -1268,7 +1290,7 @@ impl EventHandler for JsEventBridge {
                     let text = devtools::copy_text();
                     let mut inner = _doc.inner_mut();
                     let _ = inner.shell_provider.set_clipboard_text(text);
-                    if let Ok(Some(btn)) = inner.query_selector("#__zipp_console_copy") {
+                    if let Some(btn) = find_chrome_element(&inner, "__zipp_console_copy") {
                         inner
                             .mutate()
                             .set_inner_html(btn, &crate::console_copy_button_inner(true));
@@ -1281,16 +1303,14 @@ impl EventHandler for JsEventBridge {
 
                 let mut focus_console_input = false;
                 if let Some(script_id) = dynamic_script_click {
-                    if let Ok(idx) = script_id
-                        .trim_start_matches("__zipp_dt_script_")
-                        .parse::<usize>()
+                    if let Some(rest) = script_id.strip_prefix("__zipp_dt_script_")
+                        && let Ok(idx) = rest.parse::<usize>()
                     {
                         devtools::select_script(idx);
                     }
                 } else if let Some(node_dom_id) = dynamic_node_click {
-                    if let Ok(nid) = node_dom_id
-                        .trim_start_matches("__zipp_dt_node_")
-                        .parse::<usize>()
+                    if let Some(rest) = node_dom_id.strip_prefix("__zipp_dt_node_")
+                        && let Ok(nid) = rest.parse::<usize>()
                     {
                         let inner = _doc.inner();
                         devtools::inspect_node(&inner, nid);
@@ -1351,7 +1371,7 @@ impl EventHandler for JsEventBridge {
                 self.show_console(&mut inner);
                 if focus_console_input
                     && devtools::active_tab() == devtools::Tab::Console
-                    && let Ok(Some(input)) = inner.query_selector("#__zipp_console_input")
+                    && let Some(input) = find_chrome_element(&inner, "__zipp_console_input")
                 {
                     inner.set_focus_to(input);
                 }
@@ -1363,182 +1383,141 @@ impl EventHandler for JsEventBridge {
             && is_file_input(_doc, event.target)
         {
             if let Some(&flid) = self.reverse_flid.get(&event.target) {
-                self.files_chosen(flid, &input.value);
+                {
+                    let _layout = LayoutScope::enter(&_doc.inner(), &self.flid_to_dom, &self.page_url, self.fetch_scope, self.is_subdocument);
+                    self.files_chosen(flid, &input.value);
+                }
+                let _ctx = PageContextGuard::enter(&self.page_url, self.fetch_scope, self.is_subdocument);
                 self.apply_focus_request(&mut _doc.inner_mut());
             }
             return;
         }
-        // An element scrolled: its script reads where to before its `scroll`
-        // listeners run -- a code editor moving its highlighting with it.
-        let scrolled = matches!(event.data, DomEventData::Scroll(_));
-        if scrolled {
-            self.tell_scroll_metrics(&_doc.inner(), &[event.target]);
-        }
-        // Typing in a text field: the script's node has the text before its
-        // listeners run, as a browser's `input` event finds it. Before, a code
-        // editor reading `value` back saw nothing typed at all.
-        if let DomEventData::Input(input) = &event.data
-            && is_text_field(_doc, event.target)
-            && let (Some(&flid), Some(state)) = (self.reverse_flid.get(&event.target), self.js_state.as_mut())
-        {
-            let args = [JsValue::Number(f64::from(flid)), JsValue::String(input.value.clone())];
-            if let Err(e) = state.call_global("__zippSetValue", &args) {
-                eprintln!("[EVENT] passing on what was typed failed: {e}");
-            }
-        }
-        let details = event_details(&event.data);
-        let mut ran_listener = false;
-
-        // The element actually under the pointer. `chain` is ordered target
-        // first, so this is the click target regardless of which ancestor ends
-        // up carrying the handler — and with React it is nearly always a
-        // different node, because React delegates every listener to the root.
-        // The nearest node in the chain that the JS side knows about — NOT
-        // simply `chain[0]`.
-        //
-        // Hit-testing lands on whatever is actually under the pointer, which is
-        // often an element the shim never serialised with a `data-flid`: an
-        // anonymous block, a text run, or (the case that broke the hamburger) a
-        // `<path>` inside an inline `<svg>` icon. With no flid the target fell
-        // back to 0, `__nodesById[0]` was undefined, and React — which routes
-        // purely by `event.target` — dropped the click on the floor.
-        //
-        // Walking up to the nearest identified ancestor is also what the DOM
-        // says should happen: an event target is an element, and React expects
-        // the element whose fiber owns the handler to be reachable from it.
-        let target_entry = chain
-            .iter()
-            .enumerate()
-            .find_map(|(idx, id)| self.reverse_flid.get(id).map(|&flid| (idx, flid)));
-        let target_flid = target_entry.map(|(_, flid)| flid).unwrap_or(0);
-
-        // Walk the bubble chain (target first, then ancestors). Non-bubbling
-        // events (`blur`, `focus`, `scroll`, `mouseenter`/`mouseleave`,
-        // `pointerenter`/`pointerleave`) stay on their owning element (resolving
-        // through text/SVG children to `target_entry`) and must never propagate
-        // up to ancestors or `document`/`window` (so an element losing focus
-        // does not trigger `window.addEventListener("blur", ...)`).
-        let bubbles = event.bubbles && !scrolled;
-        let dispatch_chain = if bubbles {
-            chain
-        } else if let Some((idx, _)) = target_entry {
-            &chain[idx..=idx]
-        } else {
-            &chain[..chain.len().min(1)]
-        };
-        for &node_id in dispatch_chain {
-            if let Some(types) = self.handler_map.get(&node_id)
-                && types.iter().any(|t| t == event_name) {
-                    // Look up the JS flid for this blitz-dom node.
-                    let flid = self.reverse_flid.get(&node_id).copied();
-
-                    if std::env::var_os("ZIPP_DEBUG_EVENTS").is_some() {
-                        eprintln!(
-                            "[EVDBG] {event_name}: handler node={node_id} flid={flid:?} target_flid={target_flid} chain={:?}",
-                            &chain[..chain.len().min(6)]
-                        );
-                    }
-                    if let (Some(flid), Some(state)) = (flid, &mut self.js_state) {
-                        // Call the prelude's dispatcher rather than assembling
-                        // JS source per event: `call_global` compiles nothing,
-                        // where an `eval_in_context` would compile a fresh
-                        // program on every click and intern it for the VM's
-                        // lifetime. It also means `event_name` is passed as a
-                        // value, so it cannot escape into the code being run.
-                        let dispatched = state.call_global(
-                            "__zippDispatchEvent",
-                            &[
-                                JsValue::Number(f64::from(flid)),
-                                JsValue::Number(f64::from(target_flid)),
-                                JsValue::String(event_name.to_string()),
-                                JsValue::String(details.clone()),
-                            ],
-                        );
-                        ran_listener = true;
-                        match &dispatched {
-                            Err(e) => {
-                                eprintln!("[EVENT] handler for \"{event_name}\" failed: {e}")
-                            }
-                            // The page called preventDefault() (1). Blitz checks
-                            // its own event state before running an element's
-                            // default action, so this is what stops an <a> the
-                            // page handled itself from also navigating for real.
-                            // Or stopPropagation() (2): the event goes no
-                            // further up, nor to the document.
-                            Ok(JsValue::Number(n)) => {
-                                let asked = *n as u32;
-                                if asked & 1 != 0 {
-                                    event_state.prevent_default();
-                                }
-                                if asked & 2 != 0 {
-                                    event_state.stop_propagation();
-                                }
-                            }
-                            Ok(_) => {}
-                        }
-                        // Flush what the handler scheduled. `call_global` returns
-                        // the moment the listener returns, so anything it queued
-                        // as a microtask is still pending — and React applies
-                        // state updates on a microtask. Without this the first
-                        // interaction appeared to work (its update happened to be
-                        // flushed synchronously) and every later one silently did
-                        // nothing, which is how the menu opened but would not
-                        // close.
-                        state.run_microtasks();
-                        print_console(state);
-
-                    } else {
-                        eprintln!(
-                            "[EVENT] Would call JS handler for \"{event_name}\" on node {node_id} (no live state)"
-                        );
-                    }
-                }
-            if event_state.propagation_is_stopped() {
-                break;
-            }
-        }
-
-        // Then the document's own listeners, and the window's (which the shim
-        // keeps on the document): drag handlers that follow the pointer off
-        // their element listen there, as do a game's keys. Only for bubbling
-        // events and not for the browser toolbar.
-        if self.live_dom && bubbles && !event_state.propagation_is_stopped() && !in_chrome(_doc, chain)
-            && let Some(state) = self.js_state.as_mut() {
-                let result = state.call_global(
-                    "__zippDispatchToDocument",
-                    &[
-                        JsValue::Number(f64::from(target_flid)),
-                        JsValue::String(event_name.to_string()),
-                        JsValue::String(details),
-                    ],
-                );
-                match result {
-                    Ok(JsValue::Number(n)) if n as u32 & 1 != 0 => {
-                        if std::env::var_os("ZIPP_DEBUG_EVENTS").is_some() {
-                            eprintln!("[EVDBG-DOC] {event_name}: target_flid={target_flid} ret={n}");
-                        }
-                        if n as u32 & 2 != 0 {
-                            event_state.prevent_default();
-                        }
-                        ran_listener = true;
-                        state.run_microtasks();
-                        print_console(state);
-                    }
-                    Ok(_) => {}
-                    Err(e) => eprintln!("[EVENT] document handler for \"{event_name}\" failed: {e}"),
-                }
-            }
         let prev_timer = self.next_timer;
-        if ran_listener && event_name == "click" {
-            self.settle_after_click();
-        } else if ran_listener && self.dom_changed() {
-            // A key or move listener that changed the page -- a score, a log
-            // line -- is shown now, not whenever a timer next comes due.
-            self.run_due_work();
-        } else if ran_listener {
-            self.refresh_next_timer();
-        }
+        let ran_listener = {
+            let _layout = LayoutScope::enter(&_doc.inner(), &self.flid_to_dom, &self.page_url, self.fetch_scope, self.is_subdocument);
+            self.refresh_listeners(&_doc.inner());
+            // An element scrolled: its script reads where to before its `scroll`
+            // listeners run -- a code editor moving its highlighting with it.
+            let scrolled = matches!(event.data, DomEventData::Scroll(_));
+            if scrolled {
+                self.tell_scroll_metrics(&_doc.inner(), &[event.target]);
+            }
+            // Typing in a text field: the script's node has the text before its
+            // listeners run, as a browser's `input` event finds it. Before, a code
+            // editor reading `value` back saw nothing typed at all.
+            if let DomEventData::Input(input) = &event.data
+                && is_text_field(_doc, event.target)
+                && let (Some(&flid), Some(state)) = (self.reverse_flid.get(&event.target), self.js_state.as_mut())
+            {
+                let args = [JsValue::Number(f64::from(flid)), JsValue::String(input.value.clone())];
+                if let Err(e) = state.call_global("__zippSetValue", &args) {
+                    eprintln!("[EVENT] passing on what was typed failed: {e}");
+                }
+            }
+            let details = event_details(&event.data);
+            let mut ran_listener = false;
+
+            let target_entry = chain
+                .iter()
+                .enumerate()
+                .find_map(|(idx, id)| self.reverse_flid.get(id).map(|&flid| (idx, flid)));
+            let target_flid = target_entry.map(|(_, flid)| flid).unwrap_or(0);
+
+            let bubbles = event.bubbles && !scrolled;
+            let dispatch_chain = if bubbles {
+                chain
+            } else if let Some((idx, _)) = target_entry {
+                &chain[idx..=idx]
+            } else {
+                &chain[..chain.len().min(1)]
+            };
+            for &node_id in dispatch_chain {
+                if let Some(types) = self.handler_map.get(&node_id)
+                    && types.iter().any(|t| t == event_name) {
+                        let flid = self.reverse_flid.get(&node_id).copied();
+
+                        if std::env::var_os("ZIPP_DEBUG_EVENTS").is_some() {
+                            eprintln!(
+                                "[EVDBG] {event_name}: handler node={node_id} flid={flid:?} target_flid={target_flid} chain={:?}",
+                                &chain[..chain.len().min(6)]
+                            );
+                        }
+                        if let (Some(flid), Some(state)) = (flid, &mut self.js_state) {
+                            let dispatched = state.call_global(
+                                "__zippDispatchEvent",
+                                &[
+                                    JsValue::Number(f64::from(flid)),
+                                    JsValue::Number(f64::from(target_flid)),
+                                    JsValue::String(event_name.to_string()),
+                                    JsValue::String(details.clone()),
+                                ],
+                            );
+                            ran_listener = true;
+                            match &dispatched {
+                                Err(e) => {
+                                    eprintln!("[EVENT] handler for \"{event_name}\" failed: {e}")
+                                }
+                                Ok(JsValue::Number(n)) => {
+                                    let asked = *n as u32;
+                                    if asked & 1 != 0 {
+                                        event_state.prevent_default();
+                                    }
+                                    if asked & 2 != 0 {
+                                        event_state.stop_propagation();
+                                    }
+                                }
+                                Ok(_) => {}
+                            }
+                            state.run_microtasks();
+                            print_console(state);
+                        } else {
+                            eprintln!(
+                                "[EVENT] Would call JS handler for \"{event_name}\" on node {node_id} (no live state)"
+                            );
+                        }
+                    }
+                if event_state.propagation_is_stopped() {
+                    break;
+                }
+            }
+
+            if self.live_dom && bubbles && !event_state.propagation_is_stopped() && !event_in_chrome
+                && let Some(state) = self.js_state.as_mut() {
+                    let result = state.call_global(
+                        "__zippDispatchToDocument",
+                        &[
+                            JsValue::Number(f64::from(target_flid)),
+                            JsValue::String(event_name.to_string()),
+                            JsValue::String(details),
+                        ],
+                    );
+                    match result {
+                        Ok(JsValue::Number(n)) if n as u32 & 1 != 0 => {
+                            if std::env::var_os("ZIPP_DEBUG_EVENTS").is_some() {
+                                eprintln!("[EVDBG-DOC] {event_name}: target_flid={target_flid} ret={n}");
+                            }
+                            if n as u32 & 2 != 0 {
+                                event_state.prevent_default();
+                            }
+                            ran_listener = true;
+                            state.run_microtasks();
+                            print_console(state);
+                        }
+                        Ok(_) => {}
+                        Err(e) => eprintln!("[EVENT] document handler for \"{event_name}\" failed: {e}"),
+                    }
+                }
+            if ran_listener && event_name == "click" {
+                self.settle_after_click();
+            } else if ran_listener && self.dom_changed() {
+                self.run_due_work();
+            } else if ran_listener {
+                self.refresh_next_timer();
+            }
+            ran_listener
+        };
         if ran_listener {
+            let _ctx = PageContextGuard::enter(&self.page_url, self.fetch_scope, self.is_subdocument);
             let mut doc = _doc.inner_mut();
             self.apply_pending_video_ops(&mut doc);
             self.apply_focus_request(&mut doc);
@@ -1564,158 +1543,157 @@ impl EventHandler for JsEventBridge {
     }
 
     fn run_tasks(&mut self, doc: &mut BaseDocument) -> Option<Instant> {
-        let _layout = LayoutScope::enter(doc, &self.flid_to_dom, &self.page_url, self.fetch_scope, self.is_subdocument);
+        let _ctx = PageContextGuard::enter(&self.page_url, self.fetch_scope, self.is_subdocument);
         let now = Instant::now();
-        self.refresh_listeners(doc);
-        // Deliver any background `window.fetch()` responses that arrived for this document.
-        let fetched = self.js_state.as_mut().map_or(0, deliver_async_fetches);
-        if fetched > 0 {
-            self.run_due_work();
-        }
-        // The viewport changed size (the screen's new mode, a resized
-        // window): the script's innerWidth and innerHeight follow, and it
-        // hears `resize`.
-        let viewport = doc.viewport();
-        let size = (
-            (viewport.window_size.0 as f32 / viewport.scale()).round() as u32,
-            (viewport.window_size.1 as f32 / viewport.scale()).round() as u32,
-        );
-        if self.viewport_told.is_some_and(|told| told != size) && size.0 > 0 && size.1 > 0 {
-            if let Some(state) = self.js_state.as_mut() {
-                let args = [JsValue::Number(size.0 as f64), JsValue::Number(size.1 as f64)];
-                if let Err(e) = state.call_global("__zippViewportResized", &args) {
-                    eprintln!("[ZIPP] telling the page its new size failed: {e}");
-                }
-                state.run_microtasks();
+        let mut reset_console_form = false;
+        let mut wake_raf_paint = false;
+        {
+            let _layout = LayoutScope::enter(doc, &self.flid_to_dom, &self.page_url, self.fetch_scope, self.is_subdocument);
+            self.refresh_listeners(doc);
+            // Deliver any background `window.fetch()` responses that arrived for this document.
+            let fetched = self.js_state.as_mut().map_or(0, deliver_async_fetches);
+            if fetched > 0 {
+                self.run_due_work();
             }
-            self.run_due_work();
-        }
-        self.viewport_told = Some(size);
-        // What this document's own workers sent (top-level page OR embedded
-        // iframe): scoped by `fetch_scope` so parents and iframes never steal
-        // each other's worker replies.
-        let messages = crate::worker::take_messages_for(self.fetch_scope);
-        if !messages.is_empty() {
-            if let Some(state) = self.js_state.as_mut() {
-                for (id, message) in messages {
-                    let (kind, payload) = match message {
-                        crate::worker::FromWorker::Message(data) => ("message", data),
-                        crate::worker::FromWorker::Error(error) => ("error", error),
-                    };
-                    let args = [JsValue::Number(f64::from(id)), JsValue::String(kind.into()), JsValue::String(payload)];
-                    if let Err(e) = state.call_global("__zippWorkerDeliver", &args) {
-                        eprintln!("[WORKER] delivering a {kind} failed: {e}");
+            // The viewport changed size (the screen's new mode, a resized
+            // window): the script's innerWidth and innerHeight follow, and it
+            // hears `resize`.
+            let viewport = doc.viewport();
+            let size = (
+                (viewport.window_size.0 as f32 / viewport.scale()).round() as u32,
+                (viewport.window_size.1 as f32 / viewport.scale()).round() as u32,
+            );
+            if self.viewport_told.is_some_and(|told| told != size) && size.0 > 0 && size.1 > 0 {
+                if let Some(state) = self.js_state.as_mut() {
+                    let args = [JsValue::Number(size.0 as f64), JsValue::Number(size.1 as f64)];
+                    if let Err(e) = state.call_global("__zippViewportResized", &args) {
+                        eprintln!("[ZIPP] telling the page its new size failed: {e}");
                     }
                     state.run_microtasks();
                 }
+                self.run_due_work();
             }
-            self.run_due_work();
-        }
-        if !self.is_subdocument {
-            // What programs on the page's terminals printed, and their ends (pty.rs).
-            #[cfg(target_os = "linux")]
-            {
-                let events = crate::pty::take_events();
-                if !events.is_empty() {
-                    if let Some(state) = self.js_state.as_mut() {
-                        for (id, kind, data) in events {
-                            let args = [JsValue::Number(id as f64), JsValue::String(kind.into()), JsValue::String(data)];
-                            if let Err(e) = state.call_global("__zippPtyEvent", &args) {
-                                eprintln!("[ZIPP] delivering a terminal's output failed: {e}");
-                            }
-                            state.run_microtasks();
-                        }
-                    }
-                    self.run_due_work();
-                }
-            }
-            // Linux apps' windows (wayland.rs): what became of them, then their
-            // new frames, into the canvases the page shows them in.
-            #[cfg(target_os = "linux")]
-            {
-                let events = crate::wayland::take_events();
-                if !events.is_empty() {
-                    if let Some(state) = self.js_state.as_mut() {
-                        for (kind, id, json) in events {
-                            let args = [JsValue::String(kind.into()), JsValue::Number(id as f64), JsValue::String(json)];
-                            if let Err(e) = state.call_global("__zippWaylandEvent", &args) {
-                                eprintln!("[ZIPP] delivering a Linux app's window failed: {e}");
-                            }
-                            state.run_microtasks();
-                        }
-                    }
-                    self.run_due_work();
-                }
-                let frames = crate::wayland::take_frames();
-                if !frames.is_empty() {
-                    for frame in frames {
-                        crate::canvas::push_frame(frame);
-                    }
-                    if crate::apply_canvas_frames_with_map(doc, self.fetch_scope, &self.flid_to_dom) {
-                        doc.shell_provider.request_paint();
-                    }
-                }
-            }
-            // Programs a page ran that finished (system.rs): each settles its promise.
-            let done = crate::system::take_completions();
-            if !done.is_empty() {
+            self.viewport_told = Some(size);
+            // What this document's own workers sent (top-level page OR embedded
+            // iframe): scoped by `fetch_scope` so parents and iframes never steal
+            // each other's worker replies.
+            let messages = crate::worker::take_messages_for(self.fetch_scope);
+            if !messages.is_empty() {
                 if let Some(state) = self.js_state.as_mut() {
-                    for (id, result) in done {
-                        let args = [JsValue::Number(id as f64), JsValue::String(result)];
-                        if let Err(e) = state.call_global("__zippSystemComplete", &args) {
-                            eprintln!("[ZIPP] delivering a program's result failed: {e}");
+                    for (id, message) in messages {
+                        let (kind, payload) = match message {
+                            crate::worker::FromWorker::Message(data) => ("message", data),
+                            crate::worker::FromWorker::Error(error) => ("error", error),
+                        };
+                        let args = [JsValue::Number(f64::from(id)), JsValue::String(kind.into()), JsValue::String(payload)];
+                        if let Err(e) = state.call_global("__zippWorkerDeliver", &args) {
+                            eprintln!("[WORKER] delivering a {kind} failed: {e}");
                         }
                         state.run_microtasks();
                     }
                 }
                 self.run_due_work();
             }
-            // USB transfers that finished (usb.rs): each settles its promise.
-            #[cfg(target_os = "linux")]
-            {
-                let done = crate::usb::take_completions();
+            if !self.is_subdocument {
+                // What programs on the page's terminals printed, and their ends (pty.rs).
+                #[cfg(target_os = "linux")]
+                {
+                    let events = crate::pty::take_events();
+                    if !events.is_empty() {
+                        if let Some(state) = self.js_state.as_mut() {
+                            for (id, kind, data) in events {
+                                let args = [JsValue::Number(id as f64), JsValue::String(kind.into()), JsValue::String(data)];
+                                if let Err(e) = state.call_global("__zippPtyEvent", &args) {
+                                    eprintln!("[ZIPP] delivering a terminal's output failed: {e}");
+                                }
+                                state.run_microtasks();
+                            }
+                        }
+                        self.run_due_work();
+                    }
+                }
+                // Linux apps' windows (wayland.rs): what became of them, then their
+                // new frames, into the canvases the page shows them in.
+                #[cfg(target_os = "linux")]
+                {
+                    let events = crate::wayland::take_events();
+                    if !events.is_empty() {
+                        if let Some(state) = self.js_state.as_mut() {
+                            for (kind, id, json) in events {
+                                let args = [JsValue::String(kind.into()), JsValue::Number(id as f64), JsValue::String(json)];
+                                if let Err(e) = state.call_global("__zippWaylandEvent", &args) {
+                                    eprintln!("[ZIPP] delivering a Linux app's window failed: {e}");
+                                }
+                                state.run_microtasks();
+                            }
+                        }
+                        self.run_due_work();
+                    }
+                    for frame in crate::wayland::take_frames() {
+                        crate::canvas::push_frame(frame);
+                    }
+                }
+                // Programs a page ran that finished (system.rs): each settles its promise.
+                let done = crate::system::take_completions();
                 if !done.is_empty() {
                     if let Some(state) = self.js_state.as_mut() {
                         for (id, result) in done {
                             let args = [JsValue::Number(id as f64), JsValue::String(result)];
-                            if let Err(e) = state.call_global("__zippUsbComplete", &args) {
-                                eprintln!("[USB] delivering a transfer failed: {e}");
+                            if let Err(e) = state.call_global("__zippSystemComplete", &args) {
+                                eprintln!("[ZIPP] delivering a program's result failed: {e}");
                             }
                             state.run_microtasks();
                         }
                     }
                     self.run_due_work();
                 }
-            }
-            if console::has_submitted() {
-                self.run_console_input();
-                // An empty line again, still focused, for the next.
-                if let Ok(Some(form)) = doc.query_selector("#__zipp_console_form") {
-                    doc.mutate().set_inner_html(form, &crate::console_input());
-                    if let Ok(Some(input)) = doc.query_selector("#__zipp_console_input") {
-                        doc.set_focus_to(input);
+                // USB transfers that finished (usb.rs): each settles its promise.
+                #[cfg(target_os = "linux")]
+                {
+                    let done = crate::usb::take_completions();
+                    if !done.is_empty() {
+                        if let Some(state) = self.js_state.as_mut() {
+                            for (id, result) in done {
+                                let args = [JsValue::Number(id as f64), JsValue::String(result)];
+                                if let Err(e) = state.call_global("__zippUsbComplete", &args) {
+                                    eprintln!("[USB] delivering a transfer failed: {e}");
+                                }
+                                state.run_microtasks();
+                            }
+                        }
+                        self.run_due_work();
                     }
                 }
+                if console::has_submitted() {
+                    self.run_console_input();
+                    reset_console_form = true;
+                }
+            }
+            if self.next_timer.is_some_and(|due| due <= now) {
+                self.run_due_work();
+            }
+            // What canvases (WebGL, WebGPU, or Canvas 2D) drew in that work,
+            // shown now: no animation frame may follow a timer/worker paint.
+            if let Some(state) = self.js_state.as_mut()
+                && matches!(state.call_global("__zippWebGLContexts", &[]), Ok(JsValue::Number(n)) if n > 0.0)
+            {
+                let _ = state.call_global("__zippPresentCanvases", &[]);
+            }
+            // If a timer, async fetch, or worker callback queued `requestAnimationFrame`
+            // without synchronously mutating the DOM, wake a paint so the animation loop starts.
+            if let Some(state) = self.js_state.as_mut()
+                && matches!(state.call_global("__zippHasAnimationFrame", &[]), Ok(JsValue::Number(n)) if n > 0.0)
+            {
+                wake_raf_paint = true;
             }
         }
-        if self.next_timer.is_some_and(|due| due <= now) {
-            self.run_due_work();
+        if reset_console_form && let Some(form) = find_chrome_element(doc, "__zipp_console_form") {
+            doc.mutate().set_inner_html(form, &crate::console_input());
+            if let Some(input) = find_chrome_element(doc, "__zipp_console_input") {
+                doc.set_focus_to(input);
+            }
         }
-        // What canvases (WebGL, WebGPU, or Canvas 2D) drew in that work,
-        // shown now: no animation frame may follow a timer/worker paint.
-        if let Some(state) = self.js_state.as_mut()
-            && matches!(state.call_global("__zippWebGLContexts", &[]), Ok(JsValue::Number(n)) if n > 0.0)
-        {
-            let _ = state.call_global("__zippPresentCanvases", &[]);
-        }
-        if crate::apply_canvas_frames_with_map(doc, self.fetch_scope, &self.flid_to_dom) {
-            doc.shell_provider.request_paint();
-        }
-        // If a timer, async fetch, or worker callback queued `requestAnimationFrame`
-        // without synchronously mutating the DOM, wake a paint so the animation loop starts.
-        if let Some(state) = self.js_state.as_mut()
-            && matches!(state.call_global("__zippHasAnimationFrame", &[]), Ok(JsValue::Number(n)) if n > 0.0)
-        {
+        if crate::apply_canvas_frames_with_map(doc, self.fetch_scope, &self.flid_to_dom) || wake_raf_paint {
             doc.shell_provider.request_paint();
         }
         self.apply_pending_video_ops(doc);
@@ -1734,7 +1712,7 @@ impl EventHandler for JsEventBridge {
         self.refresh_tabbar(doc);
         if self.console_copied_until.is_some_and(|until| now >= until) {
             self.console_copied_until = None;
-            if let Ok(Some(btn)) = doc.query_selector("#__zipp_console_copy") {
+            if let Some(btn) = find_chrome_element(doc, "__zipp_console_copy") {
                 doc.mutate()
                     .set_inner_html(btn, &crate::console_copy_button_inner(false));
                 doc.shell_provider.request_redraw();
@@ -1788,6 +1766,7 @@ impl EventHandler for JsEventBridge {
     /// The event map is re-read from the VM at the same time: a re-render can
     /// mount new components, and those register their own listeners.
     fn document_rerendered(&mut self, doc: &mut BaseDocument) {
+        let _ctx = PageContextGuard::enter(&self.page_url, self.fetch_scope, self.is_subdocument);
         // The script's tree is showing now, whatever it was before.
         self.live_dom = true;
         // Its scroll containers are new nodes: find them again.
@@ -1945,7 +1924,7 @@ pub(crate) fn video_host_call(args: &[String]) -> Result<String, String> {
             }
         }
         "seek" => {
-            let secs = val.parse::<f64>().unwrap_or(0.0).max(0.0);
+            let secs = val.parse::<f64>().ok().filter(|v| v.is_finite()).unwrap_or(0.0).max(0.0);
             if let Some(player) = existing_player {
                 player.seek(secs);
                 None
@@ -1963,7 +1942,7 @@ pub(crate) fn video_host_call(args: &[String]) -> Result<String, String> {
             }
         }
         "volume" => {
-            let v = val.parse::<f64>().unwrap_or(1.0).clamp(0.0, 1.0);
+            let v = val.parse::<f64>().ok().filter(|v| v.is_finite()).unwrap_or(1.0).clamp(0.0, 1.0);
             if let Some(player) = existing_player {
                 player.set_volume(v);
                 None
@@ -1972,7 +1951,7 @@ pub(crate) fn video_host_call(args: &[String]) -> Result<String, String> {
             }
         }
         "rate" => {
-            let r = val.parse::<f64>().unwrap_or(1.0).clamp(0.25, 4.0);
+            let r = val.parse::<f64>().ok().filter(|v| v.is_finite()).unwrap_or(1.0).clamp(0.25, 4.0);
             if let Some(player) = existing_player {
                 player.set_playback_rate(r);
                 None
@@ -2005,6 +1984,24 @@ fn update_layout_flids(map: &Arc<HashMap<u32, usize>>) {
             *slot = Some(Arc::clone(map));
         }
     });
+}
+
+/// Sets the active document URL, fetch scope, and subdocument flag without
+/// exposing `LAYOUT_DOC`, safe to hold while mutating `&mut BaseDocument`.
+struct PageContextGuard {
+    _page_guard: crate::ThreadPageGuard,
+    _fetch_guard: crate::async_fetch::ScopeGuard,
+    _subdoc_guard: crate::SubdocumentGuard,
+}
+
+impl PageContextGuard {
+    fn enter(page_url: &str, fetch_scope: u64, is_subdocument: bool) -> Self {
+        Self {
+            _page_guard: crate::ThreadPageGuard::enter(page_url),
+            _fetch_guard: crate::async_fetch::ScopeGuard::enter(fetch_scope),
+            _subdoc_guard: crate::SubdocumentGuard::enter(is_subdocument),
+        }
+    }
 }
 
 /// While alive, the page's script can read the document's layout and its host
@@ -2183,18 +2180,66 @@ fn is_file_input(doc: &dyn Document, node: usize) -> bool {
         })
 }
 
-/// Whether an event happened in the browser's toolbar or console rather than the page.
+/// Find the real browser chrome or DevTools root element mounted directly under `<html>`.
+fn mounted_chrome_node(doc: &BaseDocument, want_id: &str) -> Option<usize> {
+    let root = doc.root_element();
+    root.children.iter().rev().copied().find(|&cid| {
+        doc.get_node(cid)
+            .and_then(|n| n.element_data())
+            .and_then(|el| el.id.as_ref())
+            .is_some_and(|id| &**id == want_id)
+    })
+}
+
+fn find_id_in_subtree(doc: &BaseDocument, node_id: usize, want_id: &str, depth: usize) -> Option<usize> {
+    if depth > 64 {
+        return None;
+    }
+    let node = doc.get_node(node_id)?;
+    if node
+        .element_data()
+        .and_then(|el| el.id.as_ref())
+        .is_some_and(|id| &**id == want_id)
+    {
+        return Some(node_id);
+    }
+    for &child in &node.children {
+        if let Some(found) = find_id_in_subtree(doc, child, want_id, depth + 1) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Look up a browser-chrome or DevTools element strictly inside the mounted
+/// `#__zipp_chrome` / `#__zipp_console` subtrees (never page-authored DOM).
+fn find_chrome_element(doc: &BaseDocument, want_id: &str) -> Option<usize> {
+    for root_id in ["__zipp_chrome", "__zipp_console"] {
+        if let Some(root) = mounted_chrome_node(doc, root_id)
+            && let Some(found) = find_id_in_subtree(doc, root, want_id, 0)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Whether an event happened in the browser's mounted toolbar or console rather than the page.
 fn in_chrome(doc: &dyn Document, chain: &[usize]) -> bool {
     let doc = doc.inner();
-    chain.iter().any(|&id| {
-        doc.get_node(id)
-            .and_then(|n| n.element_data())
-            .is_some_and(|el| {
-                el.id
-                    .as_ref()
-                    .is_some_and(|id| &**id == "__zipp_chrome" || &**id == "__zipp_console")
-            })
-    })
+    let chrome = mounted_chrome_node(&doc, "__zipp_chrome");
+    let console = mounted_chrome_node(&doc, "__zipp_console");
+    chain.iter().any(|&id| Some(id) == chrome || Some(id) == console)
+}
+
+#[inline]
+fn finite_f32(v: f32) -> f32 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+#[inline]
+fn finite_f64(v: f64) -> f64 {
+    if v.is_finite() { v } else { 0.0 }
 }
 
 /// What a listener reads off an event besides its type and target, as a JSON
@@ -2205,10 +2250,15 @@ fn event_details(data: &DomEventData) -> String {
     use std::fmt::Write;
     let mut out = String::from("{");
     let coords = |out: &mut String, c: &PointerCoords| {
+        let cx = finite_f32(c.client_x);
+        let cy = finite_f32(c.client_y);
+        let px = finite_f32(c.page_x);
+        let py = finite_f32(c.page_y);
+        let sx = finite_f32(c.screen_x);
+        let sy = finite_f32(c.screen_y);
         let _ = write!(
             out,
-            "\"clientX\":{},\"clientY\":{},\"x\":{},\"y\":{},\"pageX\":{},\"pageY\":{},\"screenX\":{},\"screenY\":{},",
-            c.client_x, c.client_y, c.client_x, c.client_y, c.page_x, c.page_y, c.screen_x, c.screen_y
+            "\"clientX\":{cx},\"clientY\":{cy},\"x\":{cx},\"y\":{cy},\"pageX\":{px},\"pageY\":{py},\"screenX\":{sx},\"screenY\":{sy},"
         );
     };
     let mods = |out: &mut String, m: &Modifiers| {
@@ -2252,7 +2302,7 @@ fn event_details(data: &DomEventData) -> String {
                 p.button as u8,
                 p.buttons.bits(),
                 p.is_primary,
-                p.details.pressure
+                finite_f64(p.details.pressure)
             );
         }
         DomEventData::Wheel(w) => {
@@ -2262,8 +2312,8 @@ fn event_details(data: &DomEventData) -> String {
             // that scrolling up, a negative delta, and Chrome counts a notch
             // as 100 pixels.
             let (dx, dy) = match w.delta {
-                WheelDelta::Lines(x, y) => (-x * 100.0, -y * 100.0),
-                WheelDelta::Pixels(x, y) => (-x, -y),
+                WheelDelta::Lines(x, y) => (finite_f64(-x * 100.0), finite_f64(-y * 100.0)),
+                WheelDelta::Pixels(x, y) => (finite_f64(-x), finite_f64(-y)),
             };
             let _ = write!(out, "\"deltaX\":{dx},\"deltaY\":{dy},\"deltaZ\":0,\"deltaMode\":0,\"buttons\":{}", w.buttons.bits());
         }
@@ -2339,92 +2389,20 @@ fn parse_event_map(
     flid_map: &HashMap<u32, usize>,
     json: &str,
 ) -> HashMap<usize, Vec<String>> {
-    let mut result = HashMap::new();
-    let json = json.trim();
-    if !json.starts_with('{') || !json.ends_with('}') {
+    let mut result: HashMap<usize, Vec<String>> = HashMap::new();
+    let Ok(parsed) = serde_json::from_str::<HashMap<String, Vec<String>>>(json) else {
         return result;
-    }
-    // Strip outer braces
-    let inner = &json[1..json.len() - 1];
-
-    // Walk through key-value pairs: "nid": ["type1","type2"]
-    let mut pos = 0;
-    let bytes = inner.as_bytes();
-    while pos < bytes.len() {
-        // Skip whitespace and commas
-        while pos < bytes.len() && (bytes[pos] == b' ' || bytes[pos] == b',' || bytes[pos] == b'\n' || bytes[pos] == b'\r' || bytes[pos] == b'\t') {
-            pos += 1;
+    };
+    for (key, types) in parsed {
+        if types.is_empty() {
+            continue;
         }
-        if pos >= bytes.len() {
-            break;
-        }
-
-        // Expect a quoted key: "nid"
-        if bytes[pos] != b'"' {
-            break;
-        }
-        pos += 1; // skip opening quote
-        let key_start = pos;
-        while pos < bytes.len() && bytes[pos] != b'"' {
-            pos += 1;
-        }
-        let key = &inner[key_start..pos];
-        pos += 1; // skip closing quote
-
-        // Skip colon and whitespace
-        while pos < bytes.len() && (bytes[pos] == b':' || bytes[pos] == b' ') {
-            pos += 1;
-        }
-
-        // Parse the JS node ID
-        let js_nid: u32 = match key.parse() {
-            Ok(n) => n,
-            Err(_) => {
-                // Skip to next pair
-                if let Some(next_comma) = inner[pos..].find(',') {
-                    pos += next_comma + 1;
-                } else {
-                    break;
-                }
-                continue;
-            }
+        let Ok(js_nid) = key.parse::<u32>() else {
+            continue;
         };
-
-        // Look up the blitz-dom node ID
-        let blitz_id = flid_map.get(&js_nid).copied();
-
-        // Parse the array of event type strings: ["click","mousedown"]
-        if pos >= bytes.len() || bytes[pos] != b'[' {
-            break;
+        if let Some(&bid) = flid_map.get(&js_nid) {
+            result.entry(bid).or_default().extend(types);
         }
-        pos += 1; // skip '['
-        let mut types = Vec::new();
-        loop {
-            // Skip whitespace and commas
-            while pos < bytes.len() && (bytes[pos] == b' ' || bytes[pos] == b',' || bytes[pos] == b'\n') {
-                pos += 1;
-            }
-            if pos >= bytes.len() || bytes[pos] == b']' {
-                pos += 1; // skip ']'
-                break;
-            }
-            if bytes[pos] == b'"' {
-                pos += 1;
-                let str_start = pos;
-                while pos < bytes.len() && bytes[pos] != b'"' {
-                    pos += 1;
-                }
-                types.push(inner[str_start..pos].to_string());
-                pos += 1; // skip closing quote
-            } else {
-                break;
-            }
-        }
-
-        if let Some(bid) = blitz_id
-            && !types.is_empty() {
-                result.entry(bid).or_insert_with(Vec::new).extend(types);
-            }
     }
     result
 }

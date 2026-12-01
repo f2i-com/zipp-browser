@@ -49,3 +49,33 @@ jobs:
           cargo check -p zipp-renderer --no-default-features
       - name: Workspace unit tests
         run: cargo test --workspace
+
+  android-webview:
+    name: Android WebView Host Clippy & Tests
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+          components: clippy
+      - name: Verify zipp-vm tag consistency across manifests
+        run: node tools/release/sync-zipp-release.mjs --check --allow-older-zipp
+      - name: Cache Cargo & Android WebView host build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            crates/zipp-android-webview/target/
+          key: zipp-browser-ci-android-host-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('crates/zipp-android-webview/Cargo.lock') }}
+          restore-keys: |
+            zipp-browser-ci-android-host-${{ env.RUSTUP_TOOLCHAIN }}-
+      - name: Clippy & host tests (zipp-android-webview)
+        run: |
+          cargo clippy --manifest-path crates/zipp-android-webview/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path crates/zipp-android-webview/Cargo.toml

@@ -5,7 +5,7 @@
 //! SQLite 3 storage in the app's private `filesDir`. Zero external binaries,
 //! zero local HTTP sockets, 100% offline-capable.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -208,10 +208,18 @@ impl Drop for RustWorkerHandle {
     }
 }
 
+#[derive(Default)]
+struct RustVfsOverlayState {
+    writes: HashMap<String, String>,
+    deleted: HashSet<String>,
+    dirs: HashSet<String>,
+}
+
 struct RustBackendWorker {
     state: ScriptState,
     dispatch_slot: u32,
     overlay_path: PathBuf,
+    overlay_state: RustVfsOverlayState,
     last_overlay_json: String,
     ws_outbox: Vec<Value>,
     _sql_bridge: Arc<Mutex<RequestSqlBridge>>,
@@ -769,7 +777,8 @@ impl LocalContainerBackend {
             .parent()
             .unwrap_or(&sql_storage.db_dir)
             .join("rust_vfs_overlay.json");
-        let last_overlay_json = restore_rust_vfs_overlay(&overlay_path, &mut rust_vfs);
+        let (mut overlay_state, last_overlay_json) =
+            restore_rust_vfs_overlay(&overlay_path, &mut rust_vfs);
 
         let entry_source = rust_vfs
             .get(&rel_entry)
@@ -835,12 +844,18 @@ impl LocalContainerBackend {
             .ok_or_else(|| "Rust worker did not register __zipp_rs_worker_request".to_string())?;
 
         // Immediately persist any files written during boot (e.g. `.pit.secret`)
-        let saved_overlay = persist_rust_vfs_overlay(&mut st, &overlay_path, &last_overlay_json);
+        let saved_overlay = persist_rust_vfs_overlay(
+            &mut st,
+            &overlay_path,
+            &mut overlay_state,
+            &last_overlay_json,
+        );
 
         Ok(RustBackendWorker {
             state: st,
             dispatch_slot,
             overlay_path,
+            overlay_state,
             last_overlay_json: saved_overlay,
             ws_outbox: Vec::new(),
             _sql_bridge: sql_bridge,
@@ -1018,6 +1033,7 @@ impl RustBackendWorker {
         self.last_overlay_json = persist_rust_vfs_overlay(
             &mut self.state,
             &self.overlay_path,
+            &mut self.overlay_state,
             &self.last_overlay_json,
         );
         resp
@@ -1034,8 +1050,20 @@ impl RustBackendWorker {
             &mut budget,
         ) {
             Ok(HostValue::String(s)) => s,
-            _ => return json!({ "ok": false }),
+            _ => {
+                let _ = self.state.take_rust_output();
+                let _ = self.state.take_rust_stderr();
+                return json!({ "ok": false });
+            }
         };
+        let _ = self.state.take_rust_output();
+        let _ = self.state.take_rust_stderr();
+        self.last_overlay_json = persist_rust_vfs_overlay(
+            &mut self.state,
+            &self.overlay_path,
+            &mut self.overlay_state,
+            &self.last_overlay_json,
+        );
         let mut parsed: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({ "ok": false }));
         if let Some(frames) = parsed.get("wsFrames").and_then(|v| v.as_array()) {
             self.ws_outbox.extend(frames.iter().cloned());
@@ -1053,18 +1081,23 @@ fn is_protected_rust_overlay_path(p: &str) -> bool {
     lower.ends_with(".rs") || lower == "cargo.toml" || lower == "cargo.lock"
 }
 
-fn restore_rust_vfs_overlay(path: &Path, vfs: &mut HashMap<String, Vec<u8>>) -> String {
+fn restore_rust_vfs_overlay(
+    path: &Path,
+    vfs: &mut HashMap<String, Vec<u8>>,
+) -> (RustVfsOverlayState, String) {
+    let mut state = RustVfsOverlayState::default();
     let Ok(raw) = fs::read_to_string(path) else {
-        return String::new();
+        return (state, String::new());
     };
     let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
-        return String::new();
+        return (state, String::new());
     };
     if let Some(deleted) = parsed.get("deleted").and_then(|v| v.as_array()) {
         for d in deleted {
             if let Some(s) = d.as_str() {
                 if !is_protected_rust_overlay_path(s) {
                     vfs.remove(s);
+                    state.deleted.insert(s.to_string());
                 }
             }
         }
@@ -1077,33 +1110,68 @@ fn restore_rust_vfs_overlay(path: &Path, vfs: &mut HashMap<String, Vec<u8>>) -> 
             if let Some(hex_str) = v.as_str() {
                 if let Some(bytes) = decode_hex_bytes(hex_str) {
                     vfs.insert(k.clone(), bytes);
+                    state.deleted.remove(k);
+                    state.writes.insert(k.clone(), hex_str.to_string());
                 }
             }
         }
     }
-    raw
+    if let Some(dirs) = parsed.get("dirs").and_then(|v| v.as_array()) {
+        for d in dirs {
+            if let Some(s) = d.as_str() {
+                if !is_protected_rust_overlay_path(s) {
+                    state.dirs.insert(s.to_string());
+                }
+            }
+        }
+    }
+    (state, raw)
 }
 
-fn persist_rust_vfs_overlay(st: &mut ScriptState, path: &Path, prev_json: &str) -> String {
+fn persist_rust_vfs_overlay(
+    st: &mut ScriptState,
+    path: &Path,
+    overlay: &mut RustVfsOverlayState,
+    prev_json: &str,
+) -> String {
     let (writes, deleted, dirs) = st.snapshot_rust_vfs_overlay();
     if writes.is_empty() && deleted.is_empty() && dirs.is_empty() {
         return prev_json.to_string();
     }
-    let mut writes_map = serde_json::Map::new();
-    for (k, bytes) in writes {
-        if !is_protected_rust_overlay_path(&k) {
-            writes_map.insert(k, Value::String(encode_hex_bytes(&bytes)));
+    for d in deleted {
+        if !is_protected_rust_overlay_path(&d) {
+            overlay.writes.remove(&d);
+            overlay.deleted.insert(d);
         }
     }
-    let del_arr: Vec<Value> = deleted
-        .into_iter()
-        .filter(|d| !is_protected_rust_overlay_path(d))
-        .map(Value::String)
-        .collect();
-    let dirs_arr: Vec<Value> = dirs.into_iter().map(Value::String).collect();
-    if writes_map.is_empty() && del_arr.is_empty() && dirs_arr.is_empty() {
+    for (k, bytes) in writes {
+        if !is_protected_rust_overlay_path(&k) {
+            overlay.deleted.remove(&k);
+            overlay.writes.insert(k, encode_hex_bytes(&bytes));
+        }
+    }
+    for d in dirs {
+        if !is_protected_rust_overlay_path(&d) {
+            overlay.dirs.insert(d);
+        }
+    }
+    if overlay.writes.is_empty() && overlay.deleted.is_empty() && overlay.dirs.is_empty() {
         return prev_json.to_string();
     }
+    let mut write_keys: Vec<&String> = overlay.writes.keys().collect();
+    write_keys.sort();
+    let mut writes_map = serde_json::Map::new();
+    for k in write_keys {
+        if let Some(hex) = overlay.writes.get(k) {
+            writes_map.insert(k.clone(), Value::String(hex.clone()));
+        }
+    }
+    let mut del_keys: Vec<&String> = overlay.deleted.iter().collect();
+    del_keys.sort();
+    let del_arr: Vec<Value> = del_keys.into_iter().cloned().map(Value::String).collect();
+    let mut dir_keys: Vec<&String> = overlay.dirs.iter().collect();
+    dir_keys.sort();
+    let dirs_arr: Vec<Value> = dir_keys.into_iter().cloned().map(Value::String).collect();
     let next_json = json!({
         "writes": writes_map,
         "deleted": del_arr,
@@ -1114,7 +1182,11 @@ fn persist_rust_vfs_overlay(st: &mut ScriptState, path: &Path, prev_json: &str) 
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let _ = fs::write(path, &next_json);
+        let tmp = path.with_extension("json.tmp");
+        if fs::write(&tmp, &next_json).is_ok() && fs::rename(&tmp, path).is_err() {
+            let _ = fs::remove_file(path);
+            let _ = fs::rename(&tmp, path);
+        }
     }
     next_json
 }

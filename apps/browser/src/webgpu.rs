@@ -66,7 +66,7 @@ pub(crate) fn host_call(ctx: &mut dyn HostCtx, args: &[String]) -> Result<String
     let len: usize = args.get(1).and_then(|a| a.parse().ok()).unwrap_or(0);
     let payload = if len > 0 {
         let (addr, count, kind) = ctx.typed_array_region("__zippHostBytes")?;
-        if kind != 1 || count < len {
+        if kind != 1 || count < len || addr == 0 {
             return Err("Error: gpu: __zippHostBytes is not the batch's bytes".into());
         }
         // SAFETY: the engine pinned `count` bytes at `addr` for this call.
@@ -108,9 +108,10 @@ pub(crate) fn host_call(ctx: &mut dyn HostCtx, args: &[String]) -> Result<String
     }
     if let Some(bytes) = reply.bytes {
         let (addr, count, kind) = ctx.typed_array_region("__zippHostBytes")?;
-        if kind == 1 {
+        let copy_len = bytes.len().min(count);
+        if kind == 1 && copy_len > 0 && addr != 0 {
             // SAFETY: as above; never more than the array holds.
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, bytes.len().min(count)) };
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, copy_len) };
         }
     }
     for frame in reply.frames {
@@ -505,7 +506,10 @@ impl Gpu {
         match op {
             "createBuffer" => {
                 // Mapped-at-creation buffers must be a multiple of 4 bytes.
-                let size = (u64_of(a(2), 0) + 3) & !3;
+                let size = u64_of(a(2), 0)
+                    .checked_add(3)
+                    .map(|s| s & !3)
+                    .ok_or("buffer size overflow")?;
                 let usage = wgpu::BufferUsages::from_bits_truncate(u32_of(a(3), 0));
                 let mapped = a(4).and_then(Json::as_bool).unwrap_or(false);
                 let buffer = device.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage, mapped_at_creation: mapped });
@@ -556,6 +560,7 @@ impl Gpu {
                 buffer.unmap();
             }
             "destroy" => {
+                self.mapped.remove(&id(1));
                 if let Some(b) = self.buffers.remove(&id(1)) {
                     b.destroy();
                 }
@@ -1178,7 +1183,9 @@ impl Gpu {
                     let instances = n(1).unwrap_or(1.0) as u32;
                     let first = n(2).unwrap_or(0.0) as u32;
                     let first_instance = n(3).unwrap_or(0.0) as u32;
-                    p.draw(first..first + count, first_instance..first_instance + instances);
+                    let end = first.checked_add(count).ok_or("draw range overflow")?;
+                    let inst_end = first_instance.checked_add(instances).ok_or("draw instance range overflow")?;
+                    p.draw(first..end, first_instance..inst_end);
                 }
                 "drawIndexed" => {
                     let count = n(0).unwrap_or(0.0) as u32;
@@ -1186,7 +1193,9 @@ impl Gpu {
                     let first = n(2).unwrap_or(0.0) as u32;
                     let base = n(3).unwrap_or(0.0) as i32;
                     let first_instance = n(4).unwrap_or(0.0) as u32;
-                    p.draw_indexed(first..first + count, base, first_instance..first_instance + instances);
+                    let end = first.checked_add(count).ok_or("drawIndexed range overflow")?;
+                    let inst_end = first_instance.checked_add(instances).ok_or("drawIndexed instance range overflow")?;
+                    p.draw_indexed(first..end, base, first_instance..inst_end);
                 }
                 _ => {}
             }

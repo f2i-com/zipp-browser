@@ -69,18 +69,41 @@ function crc32(buf) {
  * Uses fixed DOS timestamp so output archives are reproducible.
  */
 export function writeZip(entries, outPath) {
+  if (entries.length > 0xffff) {
+    throw new Error(`ZIP archive exceeds 65535 entry limit (${entries.length})`);
+  }
   const localParts = [];
   const centralParts = [];
+  const seenNames = new Set();
   let offset = 0;
 
   for (const entry of entries) {
-    const nameBuf = Buffer.from(entry.name.replace(/\\/g, '/'), 'utf8');
+    const cleanName = entry.name.replace(/\\/g, '/');
+    if (
+      !cleanName ||
+      cleanName.startsWith('/') ||
+      cleanName.includes('\0') ||
+      cleanName.split('/').some((seg) => seg === '..' || seg === '.')
+    ) {
+      throw new Error(`Invalid ZIP entry path: ${JSON.stringify(entry.name)}`);
+    }
+    if (seenNames.has(cleanName)) {
+      throw new Error(`Duplicate ZIP entry path: ${cleanName}`);
+    }
+    seenNames.add(cleanName);
+    const nameBuf = Buffer.from(cleanName, 'utf8');
     const raw = Buffer.isBuffer(entry.data) ? entry.data : Buffer.from(entry.data);
+    if (raw.length > 0xffffffff) {
+      throw new Error(`ZIP entry ${cleanName} exceeds 4 GiB ZIP32 limit`);
+    }
     const compressed = zlib.deflateRawSync(raw, { level: 6 });
     const useDeflate = compressed.length < raw.length;
     const body = useDeflate ? compressed : raw;
     const method = useDeflate ? 8 : 0;
     const crc = crc32(raw);
+    if (offset > 0xffffffff) {
+      throw new Error(`ZIP archive offset exceeds 4 GiB ZIP32 limit at ${cleanName}`);
+    }
 
     const local = Buffer.alloc(30);
     local.writeUInt32LE(0x04034b50, 0); // local file header sig
@@ -144,8 +167,17 @@ function sha256Buffer(buf) {
 
 function readWorkspaceVersion() {
   const toml = fs.readFileSync(path.join(REPO_ROOT, 'Cargo.toml'), 'utf8');
-  const m = toml.match(/^\s*version\s*=\s*"([^"]+)"/m);
-  return m ? m[1] : '0.1.2';
+  const section = toml.match(/\[workspace\.package\]([\s\S]*?)(?:\n\[|$)/);
+  const m = section?.[1]?.match(/^\s*version\s*=\s*"([^"]+)"/m);
+  if (!m) {
+    throw new Error('Could not find [workspace.package].version in Cargo.toml');
+  }
+  return m[1];
+}
+
+function cargoTargetDir(defaultDir) {
+  const envDir = process.env.CARGO_TARGET_DIR?.trim();
+  return envDir ? path.resolve(REPO_ROOT, envDir) : defaultDir;
 }
 
 function findNdkBin() {
@@ -168,7 +200,11 @@ function findNdkBin() {
     for (const root of sdkRoots) {
       const ndkRoot = path.join(root, 'ndk');
       if (!fs.existsSync(ndkRoot)) continue;
-      const versions = fs.readdirSync(ndkRoot).sort().reverse();
+      const versions = fs
+        .readdirSync(ndkRoot, { withFileTypes: true })
+        .filter((d) => d.isDirectory())
+        .map((d) => d.name)
+        .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
       const chosen = versions.find((v) => v.startsWith('27.')) || versions[0];
       if (chosen) {
         ndkDir = path.join(ndkRoot, chosen);
@@ -226,7 +262,8 @@ function buildAndroidAbi(abi) {
 }
 
 function packageWindowsPortable(tag, outDir) {
-  const exeSrc = path.join(REPO_ROOT, 'target', 'release', 'zipp-browser.exe');
+  const targetDir = cargoTargetDir(path.join(REPO_ROOT, 'target'));
+  const exeSrc = path.join(targetDir, 'release', 'zipp-browser.exe');
   if (!fs.existsSync(exeSrc)) {
     throw new Error(`Windows release binary not found at ${exeSrc}. Run cargo build --release --bin zipp-browser first.`);
   }
@@ -273,7 +310,8 @@ function packageWindowsPortable(tag, outDir) {
 }
 
 function packageLinuxPortable(tag, outDir) {
-  const binSrc = path.join(REPO_ROOT, 'target', 'release', 'zipp-browser');
+  const targetDir = cargoTargetDir(path.join(REPO_ROOT, 'target'));
+  const binSrc = path.join(targetDir, 'release', 'zipp-browser');
   if (!fs.existsSync(binSrc)) {
     throw new Error(`Linux release binary not found at ${binSrc}.`);
   }
@@ -311,9 +349,9 @@ function packageAndroidWebView(tag, version, outDir, abis, buildFirst) {
     if (buildFirst) {
       buildAndroidAbi(abi);
     }
+    const androidTargetDir = cargoTargetDir(path.join(ANDROID_CRATE_DIR, 'target'));
     const soPath = path.join(
-      ANDROID_CRATE_DIR,
-      'target',
+      androidTargetDir,
       spec.rustTarget,
       'release',
       'libsoftn_mobile.so'
@@ -368,22 +406,51 @@ function writeReleaseChecksums(outDir) {
     .readdirSync(outDir)
     .filter((f) => f !== 'SHA256SUMS.txt' && fs.statSync(path.join(outDir, f)).isFile())
     .sort();
+  if (files.length === 0) {
+    throw new Error(`No release artifacts found in ${outDir} to checksum`);
+  }
   const lines = files.map((f) => `${sha256File(path.join(outDir, f))}  ${f}`);
   const outPath = path.join(outDir, 'SHA256SUMS.txt');
   fs.writeFileSync(outPath, `${lines.join('\n')}\n`, 'utf8');
   console.log(`[release] Wrote ${outPath} (${files.length} files)`);
 }
 
+function readFlagValue(args, flag) {
+  const idx = args.indexOf(flag);
+  if (idx < 0) return null;
+  const val = args[idx + 1];
+  if (!val || val.startsWith('-')) {
+    throw new Error(`${flag} requires a value`);
+  }
+  return val;
+}
+
+function isMainEntry() {
+  if (!process.argv[1]) return false;
+  try {
+    const argvReal = fs.realpathSync(path.resolve(process.argv[1]));
+    const selfReal = fs.realpathSync(fileURLToPath(import.meta.url));
+    return process.platform === 'win32'
+      ? argvReal.toLowerCase() === selfReal.toLowerCase()
+      : argvReal === selfReal;
+  } catch {
+    return path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  }
+}
+
 function main() {
   const args = process.argv.slice(2);
   const version = readWorkspaceVersion();
-  const tagIdx = args.indexOf('--tag');
-  const tag = tagIdx >= 0 ? args[tagIdx + 1] : `v${version}`;
-  const outIdx = args.indexOf('--out');
-  const outDir = path.resolve(REPO_ROOT, outIdx >= 0 ? args[outIdx + 1] : 'dist-release');
-  const abiIdx = args.indexOf('--abi');
-  const abiArg = abiIdx >= 0 ? args[abiIdx + 1] : 'all';
+  const tag = readFlagValue(args, '--tag') ?? `v${version}`;
+  if (!/^[A-Za-z0-9._-]+$/.test(tag)) {
+    throw new Error(`Invalid release tag: ${JSON.stringify(tag)}`);
+  }
+  const outDir = path.resolve(REPO_ROOT, readFlagValue(args, '--out') ?? 'dist-release');
+  const abiArg = readFlagValue(args, '--abi') ?? 'all';
   const abis = abiArg === 'all' ? Object.keys(ANDROID_ABIS) : abiArg.split(',').map((s) => s.trim()).filter(Boolean);
+  if (abis.length === 0) {
+    throw new Error('--abi must specify "all" or at least one supported ABI');
+  }
 
   const doWindows = args.includes('--windows');
   const doLinux = args.includes('--linux');
@@ -395,7 +462,8 @@ function main() {
     console.error(
       'Usage: node tools/release/package-release.mjs [--windows] [--linux] [--android [--build-android] [--abi all|arm64-v8a|x86_64]] [--sums] [--tag vX.Y.Z] [--out dir]'
     );
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
 
   if (doWindows) packageWindowsPortable(tag, outDir);
@@ -404,6 +472,6 @@ function main() {
   if (doSums) writeReleaseChecksums(outDir);
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMainEntry()) {
   main();
 }

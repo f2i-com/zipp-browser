@@ -15,7 +15,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::{
     io::Cursor,
-    sync::{Arc, Mutex, OnceLock, atomic::AtomicUsize, mpsc::Sender},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicUsize},
+        mpsc::Sender,
+    },
 };
 use style::{
     font_face::{FontFaceSourceFormat, FontFaceSourceFormatKeyword, Source},
@@ -55,8 +59,9 @@ pub enum Resource {
     /// Raw font bytes (possibly decompressed from WOFF/WOFF2), and the family
     /// name its `@font-face` rule gives it.
     Font(Bytes, Option<String>),
-    /// Placeholder for requests that complete but produce no usable resource
-    /// (e.g. nested `@import` rules whose result is applied in-place).
+    /// A nested `@import` stylesheet was applied in-place; author stylist needs invalidation.
+    StylesheetUpdated,
+    /// Placeholder for requests that complete but produce no usable resource.
     None,
 }
 
@@ -74,6 +79,7 @@ pub(crate) struct ResourceHandler<T: Send + Sync + 'static> {
     node_id: Option<usize>,
     tx: Sender<DocumentEvent>,
     shell_provider: Arc<dyn ShellProvider>,
+    responded: AtomicBool,
     data: T,
 }
 
@@ -93,6 +99,7 @@ impl<T: Send + Sync + 'static> ResourceHandler<T> {
             node_id,
             tx,
             shell_provider,
+            responded: AtomicBool::new(false),
             data,
         }
     }
@@ -118,6 +125,9 @@ impl<T: Send + Sync + 'static> ResourceHandler<T> {
 
     /// Send the resource load result back to the document and request a redraw.
     fn respond(&self, resolved_url: String, result: Result<Resource, String>) {
+        if self.responded.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let response = ResourceLoadResponse {
             request_id: self.request_id,
             node_id: self.node_id,
@@ -126,6 +136,24 @@ impl<T: Send + Sync + 'static> ResourceHandler<T> {
         };
         let _ = self.tx.send(DocumentEvent::ResourceLoad(response));
         self.shell_provider.request_redraw();
+    }
+}
+
+impl<T: Send + Sync + 'static> Drop for ResourceHandler<T> {
+    fn drop(&mut self) {
+        // If the network provider drops this handler without ever delivering bytes
+        // (e.g. 404, DNS failure, timeout, or cancellation), notify the document so
+        // `pending_critical_resources` is cleared instead of blanking the page forever.
+        if !self.responded.swap(true, Ordering::AcqRel) {
+            let response = ResourceLoadResponse {
+                request_id: self.request_id,
+                node_id: self.node_id,
+                resolved_url: None,
+                result: Err(String::from("Resource load aborted or failed")),
+            };
+            let _ = self.tx.send(DocumentEvent::ResourceLoad(response));
+            self.shell_provider.request_redraw();
+        }
     }
 }
 
@@ -177,6 +205,7 @@ impl NetHandler for ResourceHandler<StylesheetHandler> {
                 doc_id: self.doc_id,
                 net_provider: self.data.net_provider.clone(),
                 shell_provider: self.shell_provider.clone(),
+                import_depth: 0,
             }),
             None, // error_reporter
             QuirksMode::NoQuirks,
@@ -199,12 +228,15 @@ impl NetHandler for ResourceHandler<StylesheetHandler> {
 ///
 /// When the parser encounters an `@import`, it calls [`request_stylesheet`] which
 /// fires off a network fetch for the imported stylesheet.
+const MAX_CSS_IMPORT_DEPTH: u8 = 16;
+
 #[derive(Clone)]
 pub(crate) struct StylesheetLoader {
     pub(crate) tx: Sender<DocumentEvent>,
     pub(crate) doc_id: usize,
     pub(crate) net_provider: Arc<dyn NetProvider>,
     pub(crate) shell_provider: Arc<dyn ShellProvider>,
+    pub(crate) import_depth: u8,
 }
 impl ServoStylesheetLoader for StylesheetLoader {
     fn request_stylesheet(
@@ -216,7 +248,7 @@ impl ServoStylesheetLoader for StylesheetLoader {
         supports: Option<ImportSupportsCondition>,
         layer: ImportLayer,
     ) -> ServoArc<Locked<ImportRule>> {
-        if !supports.as_ref().is_none_or(|s| s.enabled) {
+        if !supports.as_ref().is_none_or(|s| s.enabled) || self.import_depth >= MAX_CSS_IMPORT_DEPTH {
             return ServoArc::new(lock.wrap(ImportRule {
                 url,
                 stylesheet: ImportSheet::new_refused(),
@@ -226,6 +258,16 @@ impl ServoStylesheetLoader for StylesheetLoader {
             }));
         }
 
+        let Some(resolved) = url.url().cloned() else {
+            return ServoArc::new(lock.wrap(ImportRule {
+                url,
+                stylesheet: ImportSheet::new_refused(),
+                supports,
+                layer,
+                source_location: location,
+            }));
+        };
+
         let import = ImportRule {
             url,
             stylesheet: ImportSheet::new_pending(),
@@ -234,19 +276,20 @@ impl ServoStylesheetLoader for StylesheetLoader {
             source_location: location,
         };
 
-        let url = import.url.url().unwrap().clone();
+        let mut next_loader = self.clone();
+        next_loader.import_depth = self.import_depth.saturating_add(1);
         let import = ServoArc::new(lock.wrap(import));
         self.net_provider.fetch(
             self.doc_id,
-            Request::get(url.as_ref().clone()),
+            Request::get(resolved.as_ref().clone()),
             ResourceHandler::boxed(
                 self.tx.clone(),
                 self.doc_id,
                 None, // node_id
                 self.shell_provider.clone(),
                 NestedStylesheetHandler {
-                    url: url.clone(),
-                    loader: self.clone(),
+                    url: resolved,
+                    loader: next_loader,
                     lock: lock.clone(),
                     media,
                     import_rule: import.clone(),
@@ -307,7 +350,7 @@ impl NetHandler for ResourceHandler<NestedStylesheetHandler> {
         self.data.import_rule.write_with(&mut guard).stylesheet = ImportSheet::Sheet(sheet);
         drop(guard);
 
-        self.respond(resolved_url, Ok(Resource::None))
+        self.respond(resolved_url, Ok(Resource::StylesheetUpdated))
     }
 }
 
@@ -393,7 +436,7 @@ impl FontFaceHandler {
                 #[cfg(feature = "woff-c")]
                 let decompressed = woff::version1::decompress(&bytes);
 
-                #[cfg(feature = "woff-rust")]
+                #[cfg(all(feature = "woff-rust", not(feature = "woff-c")))]
                 let decompressed = wuff::decompress_woff1(&bytes).ok();
 
                 if let Some(decompressed) = decompressed {
@@ -401,6 +444,7 @@ impl FontFaceHandler {
                 } else {
                     #[cfg(feature = "tracing")]
                     tracing::warn!("Failed to decompress woff1 font");
+                    return Err(String::from("Failed to decompress woff1 font"));
                 }
             }
             #[cfg(any(feature = "woff-c", feature = "woff-rust"))]
@@ -411,7 +455,7 @@ impl FontFaceHandler {
                 #[cfg(feature = "woff-c")]
                 let decompressed = woff::version2::decompress(&bytes);
 
-                #[cfg(feature = "woff-rust")]
+                #[cfg(all(feature = "woff-rust", not(feature = "woff-c")))]
                 let decompressed = wuff::decompress_woff2(&bytes).ok();
 
                 if let Some(decompressed) = decompressed {
@@ -419,6 +463,7 @@ impl FontFaceHandler {
                 } else {
                     #[cfg(feature = "tracing")]
                     tracing::warn!("Failed to decompress woff2 font");
+                    return Err(String::from("Failed to decompress woff2 font"));
                 }
             }
             FontFaceSourceFormatKeyword::None => {
@@ -598,11 +643,12 @@ impl ImageHandler {
             .expect("IO errors impossible with Cursor")
             .decode()
         {
-            let raw_rgba8_data = image.clone().into_rgba8().into_raw();
+            let (width, height) = (image.width(), image.height());
+            let raw_rgba8_data = image.into_rgba8().into_raw();
             return Ok(Resource::Image(
                 self.kind,
-                image.width(),
-                image.height(),
+                width,
+                height,
                 Arc::new(raw_rgba8_data),
             ));
         };

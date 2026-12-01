@@ -105,27 +105,43 @@ pub(crate) fn allow_on_this_thread() {
     ALLOWED.set(true);
 }
 
+/// Maximum concurrent Web Workers per document scope.
+const MAX_WORKERS_PER_SCOPE: usize = 16;
+
 /// `new Worker(url)`: its id.
 pub(crate) fn start(url: &str, module: bool) -> Result<u32, String> {
     // The page that started it, for good: see `page_url`.
     let page = crate::page_url();
-    if let Ok(parsed) = url::Url::parse(url) {
-        match parsed.scheme() {
-            "http" | "https" => {
-                if let Ok(base) = url::Url::parse(&page)
-                    && matches!(base.scheme(), "http" | "https")
-                    && base.origin() != parsed.origin()
-                {
-                    return Err(format!("SecurityError: cannot load cross-origin Worker {url}"));
-                }
+    let parsed = url::Url::parse(url).map_err(|_| format!("SyntaxError: invalid Worker URL {url}"))?;
+    match parsed.scheme() {
+        "http" | "https" => {
+            let same_origin = url::Url::parse(&page)
+                .ok()
+                .filter(|b| matches!(b.scheme(), "http" | "https"))
+                .is_some_and(|b| b.origin() == parsed.origin());
+            if !same_origin {
+                return Err(format!("SecurityError: cannot load cross-origin Worker {url}"));
             }
-            "file" => {
-                if !page.starts_with("file:") {
-                    return Err(format!("SecurityError: cannot load file: Worker {url}"));
-                }
-            }
-            _ => {}
         }
+        "file" => {
+            if !page.starts_with("file:") {
+                return Err(format!("SecurityError: cannot load file: Worker {url}"));
+            }
+        }
+        "blob" | "data" => {}
+        other => {
+            return Err(format!("SecurityError: unsupported Worker scheme {other}:"));
+        }
+    }
+    let scope = crate::async_fetch::current_scope();
+    let active_in_scope = WORKERS.with(|w| {
+        w.borrow()
+            .values()
+            .filter(|h| h.scope == scope)
+            .count()
+    });
+    if active_in_scope >= MAX_WORKERS_PER_SCOPE {
+        return Err("QuotaExceededError: too many active Workers".into());
     }
     let id = NEXT_ID.with(|n| {
         let id = n.get();
@@ -150,7 +166,6 @@ pub(crate) fn start(url: &str, module: bool) -> Result<u32, String> {
             run(&url, module, to_rx, from_tx)
         })
         .map_err(|e| format!("Error: cannot start a worker: {e}"))?;
-    let scope = crate::async_fetch::current_scope();
     WORKERS.with(|w| w.borrow_mut().insert(id, Handle { to: to_tx, from: from_rx, page: PAGE.get(), scope }));
     Ok(id)
 }
@@ -306,7 +321,9 @@ fn run(url: &str, module: bool, inbox: Receiver<ToWorker>, outbox: Sender<FromWo
     eprintln!("[WORKER] {url}: running ({}ms to start)", t0.elapsed().as_millis());
     while !CLOSED.get() {
         let wait = match state.call_global("__zippWorkerNextTimer", &[]) {
-            Ok(JsValue::Number(ms)) if ms >= 0.0 => Duration::from_millis(ms as u64),
+            Ok(JsValue::Number(ms)) if ms.is_finite() && ms >= 0.0 => {
+                Duration::from_millis(ms.min(3_600_000.0) as u64)
+            }
             _ => Duration::from_secs(3600),
         };
         let mut received = None;

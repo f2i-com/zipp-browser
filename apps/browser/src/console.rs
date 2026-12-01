@@ -52,6 +52,7 @@ struct Log {
 }
 
 const LIMIT: usize = 1000;
+const MAX_ENTRY_BYTES: usize = 8192;
 /// The height of the open panel, in CSS pixels.
 pub(crate) const PANEL_HEIGHT: u32 = crate::devtools::PANEL_HEIGHT;
 
@@ -81,10 +82,18 @@ pub(crate) fn push(level: Level, text: impl Into<String>) {
     if !RECORDS.get() {
         return;
     }
-    let text = match LABEL.get() {
+    let mut text = match LABEL.get() {
         "" => text.into(),
         label => format!("[{label}] {}", text.into()),
     };
+    if text.len() > MAX_ENTRY_BYTES {
+        let mut end = MAX_ENTRY_BYTES;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+        text.push('…');
+    }
     static DEBUG_CONSOLE: OnceLock<bool> = OnceLock::new();
     if *DEBUG_CONSOLE.get_or_init(|| std::env::var_os("ZIPP_DEBUG_CONSOLE").is_some()) {
         let tag = match level {
@@ -110,8 +119,14 @@ pub(crate) fn push(level: Level, text: impl Into<String>) {
         last.repeats += 1;
         return;
     }
-    if log.entries.len() == LIMIT {
-        log.entries.pop_front();
+    if log.entries.len() == LIMIT
+        && let Some(evicted) = log.entries.pop_front()
+    {
+        match evicted.level {
+            Level::Error => log.errors = log.errors.saturating_sub(evicted.repeats as usize),
+            Level::Warn => log.warnings = log.warnings.saturating_sub(evicted.repeats as usize),
+            _ => {}
+        }
     }
     log.entries.push_back(Entry { level, text, repeats: 1 });
 }

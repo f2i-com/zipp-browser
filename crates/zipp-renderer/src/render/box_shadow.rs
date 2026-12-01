@@ -53,6 +53,14 @@ impl ElementCx<'_> {
                         let radius = self.frame.border_radii.average();
 
                         let spread = shadow.spread.px() as f64 * self.scale;
+                        // Negative spread exceeding half width/height collapses the shadow to empty
+                        // (without this guard `inflate` produces an inverted rect whose `abs` bbox
+                        // would paint an unintended shadow).
+                        if self.frame.border_box.width() + spread * 2.0 <= 0.0
+                            || self.frame.border_box.height() + spread * 2.0 <= 0.0
+                        {
+                            continue;
+                        }
                         let rect = self.frame.border_box.inflate(spread, spread);
 
                         // Fill the color

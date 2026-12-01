@@ -50,7 +50,9 @@ fn detach(nodes: &mut [Node], id: usize) {
     }
 }
 
-fn clone_subtree(nodes: &mut Vec<Node>, id: usize) -> usize {
+const MAX_DEPTH: usize = 512;
+
+fn clone_subtree(nodes: &mut Vec<Node>, id: usize, depth: usize) -> usize {
     let kind = nodes[id].kind.clone();
     nodes.push(Node {
         kind,
@@ -58,8 +60,11 @@ fn clone_subtree(nodes: &mut Vec<Node>, id: usize) -> usize {
         children: Vec::new(),
     });
     let copy = nodes.len() - 1;
+    if depth >= MAX_DEPTH {
+        return copy;
+    }
     for child in nodes[id].children.clone() {
-        let c = clone_subtree(nodes, child);
+        let c = clone_subtree(nodes, child, depth + 1);
         nodes[c].parent = Some(copy);
         nodes[copy].children.push(c);
     }
@@ -239,7 +244,7 @@ impl TreeSink for Sink {
     }
 
     fn clone_subtree(&self, node: &usize) -> usize {
-        clone_subtree(&mut self.nodes.borrow_mut(), *node)
+        clone_subtree(&mut self.nodes.borrow_mut(), *node, 0)
     }
 }
 
@@ -278,14 +283,14 @@ pub(crate) fn parse_html_json(html: &str) -> Option<String> {
         write_attrs(&mut out, attrs);
     }
     out.push(',');
-    write_children(&mut out, &nodes, body);
+    write_children(&mut out, &nodes, body, 0);
     out.push(',');
     match nodes[html_el]
         .children
         .iter()
         .find(|&&c| is(c, &local_name!("head")))
     {
-        Some(&head) => write_children(&mut out, &nodes, head),
+        Some(&head) => write_children(&mut out, &nodes, head, 0),
         None => out.push_str("[]"),
     }
     out.push(',');
@@ -296,7 +301,11 @@ pub(crate) fn parse_html_json(html: &str) -> Option<String> {
     Some(out)
 }
 
-fn write_children(out: &mut String, nodes: &[Node], id: usize) {
+fn write_children(out: &mut String, nodes: &[Node], id: usize, depth: usize) {
+    if depth >= MAX_DEPTH {
+        out.push_str("[]");
+        return;
+    }
     out.push('[');
     let mut first = true;
     for &child in &nodes[id].children {
@@ -304,7 +313,7 @@ fn write_children(out: &mut String, nodes: &[Node], id: usize) {
         if !first {
             out.push(',');
         }
-        if write_node(out, nodes, child) {
+        if write_node(out, nodes, child, depth + 1) {
             first = false;
         } else {
             out.truncate(start);
@@ -313,7 +322,10 @@ fn write_children(out: &mut String, nodes: &[Node], id: usize) {
     out.push(']');
 }
 
-fn write_node(out: &mut String, nodes: &[Node], id: usize) -> bool {
+fn write_node(out: &mut String, nodes: &[Node], id: usize, depth: usize) -> bool {
+    if depth > MAX_DEPTH {
+        return false;
+    }
     match &nodes[id].kind {
         Kind::Text(text) => {
             write_str(out, text);
@@ -329,7 +341,7 @@ fn write_node(out: &mut String, nodes: &[Node], id: usize) -> bool {
             out.push(',');
             write_attrs(out, attrs);
             out.push(',');
-            write_children(out, nodes, template.unwrap_or(id));
+            write_children(out, nodes, template.unwrap_or(id), depth);
             if name.ns == ns!(svg) {
                 out.push_str(",\"s\"");
             } else if name.ns == ns!(mathml) {

@@ -64,7 +64,32 @@ fn js_string(s: &str) -> String {
             .replace('"', "\\\"")
             .replace('\n', "\\n")
             .replace('\r', "\\r")
+            .replace('\u{2028}', "\\u2028")
+            .replace('\u{2029}', "\\u2029")
     )
+}
+
+fn wrap(
+    edits: &mut Vec<Edit>,
+    outer_start: u32,
+    inner_start: u32,
+    inner_end: u32,
+    outer_end: u32,
+    before: &str,
+    after: &str,
+) {
+    edits.push(Edit {
+        start: outer_start,
+        end: inner_start,
+        text: before.into(),
+    });
+    if inner_end < outer_end || !after.is_empty() {
+        edits.push(Edit {
+            start: inner_end,
+            end: outer_end,
+            text: after.into(),
+        });
+    }
 }
 
 fn source_type_for(path: &str) -> SourceType {
@@ -177,10 +202,12 @@ fn rewrite_module(
                     continue;
                 }
                 let span = d.span();
-                let mut out = String::new();
                 if let Some(src) = &d.source {
                     let abs = add_dep(&src.value, &mut deps);
                     for s in &d.specifiers {
+                        if s.export_kind.is_type() {
+                            continue;
+                        }
                         let local = match &s.local {
                             ox::ModuleExportName::IdentifierName(i) => i.name.to_string(),
                             ox::ModuleExportName::IdentifierReference(i) => i.name.to_string(),
@@ -198,14 +225,35 @@ fn rewrite_module(
                             js_string(&local)
                         ));
                     }
+                    edits.push(Edit {
+                        start: span.start,
+                        end: span.end,
+                        text: String::new(),
+                    });
                 } else if let Some(decl) = &d.declaration {
+                    if matches!(
+                        decl,
+                        ox::Declaration::TSTypeAliasDeclaration(_)
+                            | ox::Declaration::TSInterfaceDeclaration(_)
+                    ) {
+                        edits.push(Edit {
+                            start: span.start,
+                            end: span.end,
+                            text: String::new(),
+                        });
+                        continue;
+                    }
                     let dspan = decl.span();
-                    out.push_str(&source[dspan.start as usize..dspan.end as usize]);
                     for name in declared_names(decl) {
                         export_calls.push(format!("__exp({},()=>{});", js_string(&name), name));
                     }
+                    // Strip only the `export ` prefix so inner `import.meta` / `import()` edits survive!
+                    wrap(&mut edits, span.start, dspan.start, dspan.end, span.end, "", "");
                 } else {
                     for s in &d.specifiers {
+                        if s.export_kind.is_type() {
+                            continue;
+                        }
                         let local = match &s.local {
                             ox::ModuleExportName::IdentifierName(i) => i.name.to_string(),
                             ox::ModuleExportName::IdentifierReference(i) => i.name.to_string(),
@@ -218,61 +266,92 @@ fn rewrite_module(
                         };
                         export_calls.push(format!("__exp({},()=>{});", js_string(&exported), local));
                     }
+                    edits.push(Edit {
+                        start: span.start,
+                        end: span.end,
+                        text: String::new(),
+                    });
                 }
-                edits.push(Edit {
-                    start: span.start,
-                    end: span.end,
-                    text: out,
-                });
             }
             ox::Statement::ExportDefaultDeclaration(d) => {
                 let span = d.span();
-                let out = match &d.declaration {
+                match &d.declaration {
                     ox::ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
                         let fspan = f.span();
-                        let text = &source[fspan.start as usize..fspan.end as usize];
                         match &f.id {
                             Some(id) => {
                                 export_calls.push(format!("__exp(\"default\",()=>{});", id.name));
-                                text.to_string()
+                                wrap(&mut edits, span.start, fspan.start, fspan.end, span.end, "", "");
                             }
                             None => {
                                 export_calls
                                     .push("__exp(\"default\",()=>__zippDefault);".into());
-                                format!("const __zippDefault={text};")
+                                wrap(
+                                    &mut edits,
+                                    span.start,
+                                    fspan.start,
+                                    fspan.end,
+                                    span.end,
+                                    "const __zippDefault=",
+                                    ";",
+                                );
                             }
                         }
                     }
                     ox::ExportDefaultDeclarationKind::ClassDeclaration(c) => {
                         let cspan = c.span();
-                        let text = &source[cspan.start as usize..cspan.end as usize];
                         match &c.id {
                             Some(id) => {
                                 export_calls.push(format!("__exp(\"default\",()=>{});", id.name));
-                                text.to_string()
+                                wrap(&mut edits, span.start, cspan.start, cspan.end, span.end, "", "");
                             }
                             None => {
                                 export_calls
                                     .push("__exp(\"default\",()=>__zippDefault);".into());
-                                format!("const __zippDefault={text};")
+                                wrap(
+                                    &mut edits,
+                                    span.start,
+                                    cspan.start,
+                                    cspan.end,
+                                    span.end,
+                                    "const __zippDefault=",
+                                    ";",
+                                );
                             }
                         }
                     }
+                    ox::ExportDefaultDeclarationKind::TSInterfaceDeclaration(_) => {
+                        edits.push(Edit {
+                            start: span.start,
+                            end: span.end,
+                            text: String::new(),
+                        });
+                    }
                     other => {
                         let ospan = other.span();
-                        let text = &source[ospan.start as usize..ospan.end as usize];
                         export_calls.push("__exp(\"default\",()=>__zippDefault);".into());
-                        format!("const __zippDefault=({text});")
+                        wrap(
+                            &mut edits,
+                            span.start,
+                            ospan.start,
+                            ospan.end,
+                            span.end,
+                            "const __zippDefault=(",
+                            ");",
+                        );
                     }
-                };
-                edits.push(Edit {
-                    start: span.start,
-                    end: span.end,
-                    text: out,
-                });
+                }
             }
             ox::Statement::ExportAllDeclaration(d) => {
                 let span = d.span();
+                if d.export_kind.is_type() {
+                    edits.push(Edit {
+                        start: span.start,
+                        end: span.end,
+                        text: String::new(),
+                    });
+                    continue;
+                }
                 let abs = add_dep(&d.source.value, &mut deps);
                 let out = match &d.exported {
                     Some(name) => {
@@ -304,19 +383,30 @@ fn rewrite_module(
     scan.visit_program(program);
     for (start, end, arg_start, arg_end) in scan.dyn_imports {
         let arg_text = &source[arg_start as usize..arg_end as usize];
-        let replacement = match syn_literal(arg_text) {
+        match syn_literal(arg_text) {
             Some(spec) => {
                 let abs = resolve(url, &spec);
-                deps.push(abs.clone());
-                format!("__dyn({})", js_string(&abs))
+                if !deps.contains(&abs) {
+                    deps.push(abs.clone());
+                }
+                edits.push(Edit {
+                    start,
+                    end,
+                    text: format!("__dyn({})", js_string(&abs)),
+                });
             }
-            None => format!("__dynRel({},{})", js_string(url), arg_text),
-        };
-        edits.push(Edit {
-            start,
-            end,
-            text: replacement,
-        });
+            None => {
+                wrap(
+                    &mut edits,
+                    start,
+                    arg_start,
+                    arg_end,
+                    end,
+                    &format!("__dynRel({},", js_string(url)),
+                    ")",
+                );
+            }
+        }
     }
     for (start, end) in scan.meta_spans {
         edits.push(Edit {
@@ -326,11 +416,22 @@ fn rewrite_module(
         });
     }
 
-    edits.sort_by_key(|e| std::cmp::Reverse(e.start));
-    let mut body = source.to_string();
+    edits.sort_by_key(|e| (e.start, e.end));
+    let mut body = String::with_capacity(
+        source.len() + edits.iter().map(|e| e.text.len()).sum::<usize>(),
+    );
+    let mut cursor = 0usize;
     for e in edits {
-        body.replace_range(e.start as usize..e.end as usize, &e.text);
+        let start = e.start as usize;
+        let end = e.end as usize;
+        if start < cursor || end < start || end > source.len() {
+            continue;
+        }
+        body.push_str(&source[cursor..start]);
+        body.push_str(&e.text);
+        cursor = end;
     }
+    body.push_str(&source[cursor..]);
 
     Ok(Rewritten {
         body,
@@ -377,6 +478,9 @@ fn declared_names<'a>(decl: &ox::Declaration<'a>) -> Vec<String> {
                 out.push(id.name.to_string());
             }
         }
+        ox::Declaration::TSEnumDeclaration(e) => {
+            out.push(e.id.name.to_string());
+        }
         _ => {}
     }
     out
@@ -421,8 +525,13 @@ pub fn link_modules(
     let mut failures: Vec<(String, String)> = Vec::new();
     let mut count = 0usize;
 
+    const MAX_LINKED_MODULES: usize = 512;
     while let Some((url, inline_src)) = queue.pop() {
         if url.starts_with("softn:") {
+            continue;
+        }
+        if count >= MAX_LINKED_MODULES {
+            failures.push((url, format!("module graph limit ({MAX_LINKED_MODULES}) exceeded")));
             continue;
         }
         if !visited.insert(url.clone()) {
@@ -512,7 +621,11 @@ function __zippImp(url) {
     });
   }
   function __dynRel(base, spec) {
-    return __dyn(spec);
+    var target = String(spec || "");
+    if (target.indexOf("softn:") !== 0 && !/^[a-z][a-z0-9+.-]*:/i.test(target)) {
+      try { target = String(new URL(target, base)); } catch (e) {}
+    }
+    return __dyn(target);
   }
   fn(__zippImp, __exp, __expAll, __dyn, __dynRel, { url: url });
   return ns;

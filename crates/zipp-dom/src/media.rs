@@ -33,20 +33,24 @@ impl BaseDocument {
             return Vec::new();
         };
         if let Some(src) = element.attr(local_name!("src")).filter(|s| !s.trim().is_empty()) {
-            return vec![MediaSource {
-                url: self.resolve_url(src).to_string(),
-                mime_type: None,
-            }];
+            return match self.try_resolve_url(src) {
+                Some(url) => vec![MediaSource {
+                    url: url.to_string(),
+                    mime_type: None,
+                }],
+                None => Vec::new(),
+            };
         }
         self.nodes[node_id]
             .children
             .iter()
-            .filter_map(|&child| self.nodes[child].element_data())
+            .filter_map(|&child| self.nodes.get(child).and_then(|n| n.element_data()))
             .filter(|child| child.name.local == local_name!("source"))
             .filter_map(|source| {
                 let src = source.attr(local_name!("src")).filter(|s| !s.trim().is_empty())?;
+                let url = self.try_resolve_url(src)?;
                 Some(MediaSource {
-                    url: self.resolve_url(src).to_string(),
+                    url: url.to_string(),
                     mime_type: source
                         .attr(local_name!("type"))
                         .map(str::to_string)

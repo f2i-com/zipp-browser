@@ -21,11 +21,15 @@ var URLSearchParams = function (init) {
   init = init == null ? "" : String(init);
   if (init.charAt(0) === "?") init = init.slice(1);
   var self_ = this;
+  function safeDecode(s) {
+    var plus = s.replace(/\+/g, " ");
+    try { return decodeURIComponent(plus); } catch (e) { return plus; }
+  }
   init.split("&").forEach(function (pair) {
     if (!pair) return;
     var eq = pair.indexOf("=");
     var k = eq < 0 ? pair : pair.slice(0, eq), v = eq < 0 ? "" : pair.slice(eq + 1);
-    self_._list.push([decodeURIComponent(k.replace(/\+/g, " ")), decodeURIComponent(v.replace(/\+/g, " "))]);
+    self_._list.push([safeDecode(k), safeDecode(v)]);
   });
 };
 URLSearchParams.prototype.get = function (k) { for (var i = 0; i < this._list.length; i++) if (this._list[i][0] === k) return this._list[i][1]; return null; };
@@ -162,6 +166,9 @@ var btoa = function (s) {
   s = String(s); var out = "";
   for (var i = 0; i < s.length; i += 3) {
     var a = s.charCodeAt(i), b = s.charCodeAt(i + 1), c = s.charCodeAt(i + 2);
+    if (a > 255 || (!isNaN(b) && b > 255) || (!isNaN(c) && c > 255)) {
+      throw new Error("InvalidCharacterError: The string to be encoded contains characters outside of the Latin1 range.");
+    }
     out += B64.charAt(a >> 2) + B64.charAt(((a & 3) << 4) | (b >> 4)) +
       (isNaN(b) ? "=" : B64.charAt(((b & 15) << 2) | (c >> 6))) + (isNaN(c) ? "=" : B64.charAt(c & 63));
   }
@@ -224,7 +231,7 @@ function __zippWorkerRunTimers() {
 // ---- fetch --------------------------------------------------------------------
 // The body is fetched once, as bytes; `text()` and `json()` decode them.
 var Headers = function (init) {
-  this._h = {};
+  this._h = Object.create(null);
   if (init) for (var k in init) this._h[k.toLowerCase()] = String(init[k]);
 };
 Headers.prototype.get = function (k) { k = String(k).toLowerCase(); return k in this._h ? this._h[k] : null; };
@@ -279,7 +286,8 @@ var fetch = function (input, init) {
     try {
       if (method !== "GET" || Object.keys(hdrObj).length > 0) {
         var body = init && init.body != null ? String(init.body) : "";
-        var ct = hdrObj["content-type"] || hdrObj["Content-Type"] || "";
+        var ct = "";
+        for (var ck in hdrObj) { if (ck.toLowerCase() === "content-type") { ct = hdrObj[ck]; break; } }
         var r = JSON.parse(__zippHostCall("http", method, url, body, ct, credentials, JSON.stringify(hdrObj)));
         resolve(new Response(new TextEncoder().encode(r.body), r.status, url, r.contentType || "", r.headers));
         return;

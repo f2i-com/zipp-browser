@@ -48,7 +48,16 @@ jobs:
           fetch-depth: 1
       - id: meta
         shell: bash
-        run: echo "tag=${{ inputs.tag || github.ref_name }}" >> "$GITHUB_OUTPUT"
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          TAG="${INPUT_TAG:-$REF_NAME}"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$ ]]; then
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -101,7 +110,9 @@ jobs:
           .\target\release\zipp-browser.exe --test-compat
       - name: Package portable Windows artifacts (no installer)
         shell: pwsh
-        run: node tools/release/package-release.mjs --windows --tag "${{ needs.gate.outputs.tag }}" --out dist-release
+        env:
+          RELEASE_TAG: ${{ needs.gate.outputs.tag }}
+        run: node tools/release/package-release.mjs --windows --tag "$env:RELEASE_TAG" --out dist-release
       - uses: actions/upload-artifact@v4
         with:
           name: release-windows
@@ -125,6 +136,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+          components: clippy
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -140,6 +152,10 @@ jobs:
           restore-keys: |
             zipp-browser-linux-zipp-${{ needs.gate.outputs.zipp-release }}-rust-${{ env.RUSTUP_TOOLCHAIN }}-
             zipp-browser-linux-zipp-${{ needs.gate.outputs.zipp-release }}-
+      - name: Lint & unit tests
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
       - name: Build & verify Linux release binary
         run: |
           cargo build --release --bin zipp-browser
@@ -147,7 +163,9 @@ jobs:
           ./target/release/zipp-browser --test-js
           ./target/release/zipp-browser --test-compat
       - name: Package Linux archive
-        run: node tools/release/package-release.mjs --linux --tag "${{ needs.gate.outputs.tag }}" --out dist-release
+        env:
+          RELEASE_TAG: ${{ needs.gate.outputs.tag }}
+        run: node tools/release/package-release.mjs --linux --tag "$RELEASE_TAG" --out dist-release
       - uses: actions/upload-artifact@v4
         with:
           name: release-linux
@@ -173,7 +191,11 @@ jobs:
         id: ndk
         run: |
           NDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk"
-          VER="$(ls -1 "$NDK_ROOT" | sort -V | grep '^27\.' | tail -n 1 || ls -1 "$NDK_ROOT" | sort -V | tail -n 1)"
+          VER="$(ls -1 "$NDK_ROOT" | sort -V | grep '^27\.' | tail -n 1 || true)"
+          if [ -z "$VER" ]; then
+            VER="$(ls -1 "$NDK_ROOT" | sort -V | tail -n 1)"
+          fi
+          test -n "$VER"
           echo "ANDROID_NDK_HOME=$NDK_ROOT/$VER" >> "$GITHUB_ENV"
           echo "Using Android NDK: $NDK_ROOT/$VER"
       # Reuse compiled zipp-vm + stylo + rusqlite across Android WebView builds for the same ZIPP release.
@@ -192,7 +214,9 @@ jobs:
       - name: Run host unit tests for Android WebView engine
         run: cargo test --manifest-path crates/zipp-android-webview/Cargo.toml
       - name: Cross-compile & package Android WebView bundle
-        run: node tools/release/package-release.mjs --android --build-android --abi all --tag "${{ needs.gate.outputs.tag }}" --out dist-release
+        env:
+          RELEASE_TAG: ${{ needs.gate.outputs.tag }}
+        run: node tools/release/package-release.mjs --android --build-android --abi all --tag "$RELEASE_TAG" --out dist-release
       - uses: actions/upload-artifact@v4
         with:
           name: release-android-webview

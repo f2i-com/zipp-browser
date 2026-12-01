@@ -40,6 +40,8 @@ use zipp_dom::traits_src::shell::ShellProvider;
 
 /// Frames are copied out at no more than this width, whatever the display size.
 const MAX_FRAME_WIDTH: u32 = 1920;
+/// Reject pathological video dimensions before allocating staging/RGBA buffers.
+const MAX_VIDEO_DIMENSION: u32 = 8192;
 /// The most the engine is asked to shrink a frame as it transfers it. GPU video
 /// processors cap their downscale ratio, and past it the engine reports a decode
 /// error rather than a scaled frame: Wikipedia's 2558px original in a 250px
@@ -73,6 +75,8 @@ impl MediaProvider for MediaFoundationProvider {
     ) -> Option<Arc<dyn MediaPlayer>> {
         let force_muted = self.force_muted;
         options.muted |= force_muted || crate::settings::is_media_muted();
+        let page_url = crate::page_url();
+        let scope = crate::async_fetch::current_scope();
         let shared = Arc::new(Shared {
             frame: Mutex::new(None),
             display_size: Mutex::new(None),
@@ -83,7 +87,7 @@ impl MediaProvider for MediaFoundationProvider {
         let worker_shared = shared.clone();
         std::thread::Builder::new()
             .name("zipp-media".into())
-            .spawn(move || worker(sources, options, force_muted, worker_shared, rx))
+            .spawn(move || worker(sources, options, force_muted, page_url, scope, worker_shared, rx))
             .ok()?;
         Some(Arc::new(Player { commands: Mutex::new(tx), shared }))
     }
@@ -133,18 +137,26 @@ impl MediaPlayer for Player {
         self.send(Command::Pause);
     }
     fn seek(&self, seconds: f64) {
-        self.send(Command::Seek(seconds));
+        if seconds.is_finite() {
+            self.send(Command::Seek(seconds.clamp(0.0, 86_400.0 * 365.0)));
+        }
     }
     fn set_muted(&self, muted: bool) {
         self.shared.status.lock().unwrap_or_else(|e| e.into_inner()).muted = muted;
         self.send(Command::Mute(muted));
     }
     fn set_volume(&self, volume: f64) {
+        if !volume.is_finite() {
+            return;
+        }
         let v = volume.clamp(0.0, 1.0);
         self.shared.status.lock().unwrap_or_else(|e| e.into_inner()).volume = v;
         self.send(Command::Volume(v));
     }
     fn set_playback_rate(&self, rate: f64) {
+        if !rate.is_finite() {
+            return;
+        }
         let r = rate.clamp(0.25, 4.0);
         self.shared.status.lock().unwrap_or_else(|e| e.into_inner()).playback_rate = r;
         self.send(Command::PlaybackRate(r));
@@ -190,9 +202,13 @@ fn worker(
     sources: Vec<MediaSource>,
     options: MediaOptions,
     force_muted: bool,
+    page_url: String,
+    scope: u64,
     shared: Arc<Shared>,
     commands: Receiver<Command>,
 ) {
+    let _page_guard = crate::ThreadPageGuard::enter(&page_url);
+    let _scope_guard = crate::async_fetch::ScopeGuard::enter(scope);
     // SAFETY: COM is initialised for this thread alone and torn down below.
     let initialised = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
     if let Err(error) = run(sources, options, force_muted, &shared, &commands) {
@@ -419,7 +435,13 @@ fn create_mf_byte_stream(bytes: &[u8], mime: &str) -> windows::core::Result<(IMF
         let _ = GlobalUnlock(hglobal);
     }
     // `fDeleteOnRelease = true` transfers ownership of `hglobal` to the COM stream.
-    let stream = unsafe { CreateStreamOnHGlobal(hglobal, true)? };
+    let stream = match unsafe { CreateStreamOnHGlobal(hglobal, true) } {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = unsafe { GlobalFree(Some(hglobal)) };
+            return Err(e);
+        }
+    };
     let mf_stream = unsafe { MFCreateMFByteStreamOnStream(&stream)? };
     let (ext, content_type) = if mime.contains("webm") || bytes.starts_with(b"\x1A\x45\xDF\xA3") {
         ("webm", "video/webm")
@@ -456,7 +478,7 @@ fn open_source_reader(source: &MediaSource) -> windows::core::Result<IMFSourceRe
 
     let url = source.url.as_str();
     let in_mem: Option<(String, Vec<u8>)> = if url.starts_with("blob:") {
-        crate::lookup_blob(url)
+        crate::lookup_blob_for_caller(url)
     } else if url.starts_with("data:") {
         crate::decode_data_url(url)
     } else if url.starts_with("http://") || url.starts_with("https://") {
@@ -478,14 +500,25 @@ fn open_source_reader(source: &MediaSource) -> windows::core::Result<IMFSourceRe
     if url.starts_with("blob:") || url.starts_with("data:") {
         return Err(windows::core::Error::new(MF_E_UNSUPPORTED_FORMAT, "media URL unavailable"));
     }
-    let path_or_url = url::Url::parse(url)
-        .ok()
-        .filter(|u| u.scheme() == "file")
-        .and_then(|u| u.to_file_path().ok())
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| url.to_string());
-    eprintln!("[MEDIA] source-reader opening {path_or_url}");
-    unsafe { MFCreateSourceReaderFromURL(&HSTRING::from(path_or_url.as_str()), &attrs) }
+    if url.starts_with("file:") {
+        let Some(path) = crate::parse_local_file_url(url).filter(|p| crate::page_may_read(p)) else {
+            return Err(windows::core::Error::new(MF_E_UNSUPPORTED_FORMAT, "file media URL denied"));
+        };
+        let path_str = path.to_string_lossy().into_owned();
+        eprintln!("[MEDIA] source-reader opening {path_str}");
+        return unsafe { MFCreateSourceReaderFromURL(&HSTRING::from(path_str.as_str()), &attrs) };
+    }
+    if url.starts_with("http://") || url.starts_with("https://") {
+        if zipp_shell::profile::is_incognito() {
+            return Err(windows::core::Error::new(
+                MF_E_UNSUPPORTED_FORMAT,
+                "network media fallback disabled in Incognito mode",
+            ));
+        }
+        eprintln!("[MEDIA] source-reader opening {url}");
+        return unsafe { MFCreateSourceReaderFromURL(&HSTRING::from(url), &attrs) };
+    }
+    Err(windows::core::Error::new(MF_E_UNSUPPORTED_FORMAT, "unsupported media URL scheme"))
 }
 
 /// Decode one RGB32 video frame from `reader`, returning `(timestamp_sec, rgba_image)`.
@@ -600,8 +633,8 @@ fn play_source_reader(
     let packed_size = unsafe { cur_type.GetUINT64(&MF_MT_FRAME_SIZE)? };
     let width = (packed_size >> 32) as u32;
     let height = (packed_size & 0xFFFF_FFFF) as u32;
-    if width == 0 || height == 0 {
-        return Err(windows::core::Error::new(MF_E_UNSUPPORTED_FORMAT, "zero video dimensions"));
+    if width == 0 || height == 0 || width > MAX_VIDEO_DIMENSION || height > MAX_VIDEO_DIMENSION {
+        return Err(windows::core::Error::new(MF_E_UNSUPPORTED_FORMAT, "invalid video dimensions"));
     }
     let stride = unsafe { cur_type.GetUINT32(&MF_MT_DEFAULT_STRIDE) }
         .map(|u| u as i32)
@@ -681,7 +714,10 @@ fn play_source_reader(
                     status_dirty = true;
                 }
                 Ok(Command::Seek(seconds)) => {
-                    let target = seconds.max(0.0);
+                    if !seconds.is_finite() {
+                        continue;
+                    }
+                    let target = seconds.clamp(0.0, 86_400.0 * 365.0);
                     let pv = propvariant_i64((target * 10_000_000.0) as i64);
                     let _ = unsafe { reader.SetCurrentPosition(&GUID::zeroed(), &pv) };
                     pending_frame = None;
@@ -701,14 +737,18 @@ fn play_source_reader(
                     status_dirty = true;
                 }
                 Ok(Command::Volume(v)) => {
-                    volume = v.clamp(0.0, 1.0);
-                    status_dirty = true;
+                    if v.is_finite() {
+                        volume = v.clamp(0.0, 1.0);
+                        status_dirty = true;
+                    }
                 }
                 Ok(Command::PlaybackRate(r)) => {
-                    playback_rate = r.clamp(0.25, 4.0);
-                    clock_origin = Instant::now();
-                    clock_base_pts = position;
-                    status_dirty = true;
+                    if r.is_finite() {
+                        playback_rate = r.clamp(0.25, 4.0);
+                        clock_origin = Instant::now();
+                        clock_base_pts = position;
+                        status_dirty = true;
+                    }
                 }
                 Ok(Command::Loop(l)) => {
                     looping = l;
@@ -767,7 +807,7 @@ fn play_source_reader(
 fn load_source(engine: &IMFMediaEngine, source: &MediaSource) -> windows::core::Result<()> {
     let url = source.url.as_str();
     if url.starts_with("blob:") {
-        if let Some((mime, bytes)) = crate::lookup_blob(url) {
+        if let Some((mime, bytes)) = crate::lookup_blob_for_caller(url) {
             let eff_mime = if !mime.is_empty() {
                 mime
             } else {
@@ -785,20 +825,36 @@ fn load_source(engine: &IMFMediaEngine, source: &MediaSource) -> windows::core::
         }
         return Err(windows::core::Error::new(MF_E_UNSUPPORTED_FORMAT, "invalid data URL"));
     }
-    if (url.starts_with("http://") || url.starts_with("https://"))
-        && let Some((mime, bytes)) = crate::fetch_media_bytes(url)
-    {
-        let eff_mime = if !mime.is_empty() {
-            mime
-        } else {
-            source.mime_type.clone().unwrap_or_default()
+    if url.starts_with("file:") {
+        let Some(path) = crate::parse_local_file_url(url).filter(|p| crate::page_may_read(p)) else {
+            return Err(windows::core::Error::new(MF_E_UNSUPPORTED_FORMAT, "file media URL denied"));
         };
-        eprintln!("[MEDIA] loading fetched HTTP media ({} bytes, {}) from {url}", bytes.len(), eff_mime);
-        return set_source_bytes(engine, &bytes, &eff_mime);
+        let path_str = path.to_string_lossy().into_owned();
+        eprintln!("[MEDIA] loading {path_str}");
+        unsafe { engine.SetSource(&BSTR::from(path_str.as_str()))? };
+        return Ok(());
     }
-    eprintln!("[MEDIA] loading {url}");
-    unsafe { engine.SetSource(&BSTR::from(url))? };
-    Ok(())
+    if url.starts_with("http://") || url.starts_with("https://") {
+        if let Some((mime, bytes)) = crate::fetch_media_bytes(url) {
+            let eff_mime = if !mime.is_empty() {
+                mime
+            } else {
+                source.mime_type.clone().unwrap_or_default()
+            };
+            eprintln!("[MEDIA] loading fetched HTTP media ({} bytes, {}) from {url}", bytes.len(), eff_mime);
+            return set_source_bytes(engine, &bytes, &eff_mime);
+        }
+        if zipp_shell::profile::is_incognito() {
+            return Err(windows::core::Error::new(
+                MF_E_UNSUPPORTED_FORMAT,
+                "network media fallback disabled in Incognito mode",
+            ));
+        }
+        eprintln!("[MEDIA] loading {url}");
+        unsafe { engine.SetSource(&BSTR::from(url))? };
+        return Ok(());
+    }
+    Err(windows::core::Error::new(MF_E_UNSUPPORTED_FORMAT, "unsupported media URL scheme"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -879,17 +935,23 @@ fn play(
                     unsafe { engine.Pause()? };
                 }
                 Ok(Command::Seek(seconds)) => {
-                    let _ = unsafe { engine.SetCurrentTime(seconds.max(0.0)) };
-                    last_pts = None;
+                    if seconds.is_finite() {
+                        let _ = unsafe { engine.SetCurrentTime(seconds.clamp(0.0, 86_400.0 * 365.0)) };
+                        last_pts = None;
+                    }
                 }
                 Ok(Command::Mute(muted)) => {
                     let _ = unsafe { engine.SetMuted(muted) };
                 }
                 Ok(Command::Volume(vol)) => {
-                    let _ = unsafe { engine.SetVolume(vol.clamp(0.0, 1.0)) };
+                    if vol.is_finite() {
+                        let _ = unsafe { engine.SetVolume(vol.clamp(0.0, 1.0)) };
+                    }
                 }
                 Ok(Command::PlaybackRate(rate)) => {
-                    let _ = unsafe { engine.SetPlaybackRate(rate.clamp(0.25, 4.0)) };
+                    if rate.is_finite() {
+                        let _ = unsafe { engine.SetPlaybackRate(rate.clamp(0.25, 4.0)) };
+                    }
                 }
                 Ok(Command::Loop(looping)) => {
                     let _ = unsafe { engine.SetLoop(looping) };
@@ -1050,7 +1112,7 @@ fn read_frame(
 ) -> windows::core::Result<Option<RasterImageData>> {
     let (mut width, mut height) = (0u32, 0u32);
     unsafe { engine.GetNativeVideoSize(Some(&mut width), Some(&mut height))? };
-    if width == 0 || height == 0 {
+    if width == 0 || height == 0 || width > MAX_VIDEO_DIMENSION || height > MAX_VIDEO_DIMENSION {
         return Ok(None);
     }
     // Copy out no more pixels than are painted: the engine scales the frame
@@ -1080,8 +1142,12 @@ fn read_frame(
     }
     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
     unsafe { context.Map(&textures.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))? };
-    let mut rgba = vec![0u8; width as usize * height as usize * 4];
     let row_bytes = width as usize * 4;
+    if mapped.pData.is_null() || (mapped.RowPitch as usize) < row_bytes {
+        unsafe { context.Unmap(&textures.staging, 0) };
+        return Ok(None);
+    }
+    let mut rgba = vec![0u8; width as usize * height as usize * 4];
     for y in 0..height as usize {
         // SAFETY: the mapped staging texture is `height` rows of `RowPitch`
         // bytes, each holding at least `width` BGRA pixels.

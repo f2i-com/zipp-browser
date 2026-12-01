@@ -185,11 +185,12 @@ pub(crate) fn draw_text_runs_faded<'a>(
                     .map(|angle| Affine::skew(angle.to_radians().tan() as f64, 0.0));
 
                 // Styles
-                let styles = doc
+                let Some(styles) = doc
                     .get_node(style.brush.id)
-                    .unwrap()
-                    .primary_styles()
-                    .unwrap();
+                    .and_then(|n| n.primary_styles())
+                else {
+                    continue;
+                };
                 let itext_styles = styles.get_inherited_text();
                 let text_color = itext_styles.color.as_color_color().multiply_alpha(alpha);
 

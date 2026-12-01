@@ -3343,6 +3343,7 @@ dependencies = [
  "bytes",
  "color",
  "data-url",
+ "getrandom 0.4.3",
  "glow",
  "html5ever",
  "image",
@@ -3370,6 +3371,15 @@ dependencies = [
  "zipp-dom",
  "zipp-renderer",
  "zipp-vm",
+]
+
+[[package]]
+name = "zipp-bytecode"
+version = "0.0.44"
+source = "git+https://github.com/f2i-com/zipp.org?tag=v0.0.44#4ad340bcdbb8d75a61954d3c96d3684ddef30318"
+dependencies = [
+ "num-bigint 0.5.1",
+ "rustc-hash",
 ]
 
 [[package]]
@@ -3418,8 +3428,8 @@ dependencies = [
 
 [[package]]
 name = "zipp-numparse"
-version = "0.0.40"
-source = "git+https://github.com/f2i-com/zipp.org?tag=v0.0.40#0cd3eab8bec16d9ac5ea3d1204cd287640143c0b"
+version = "0.0.44"
+source = "git+https://github.com/f2i-com/zipp.org?tag=v0.0.44#4ad340bcdbb8d75a61954d3c96d3684ddef30318"
 dependencies = [
  "num-bigint 0.5.1",
  "num-traits",
@@ -3427,16 +3437,21 @@ dependencies = [
 
 [[package]]
 name = "zipp-phpparse"
-version = "0.0.40"
-source = "git+https://github.com/f2i-com/zipp.org?tag=v0.0.40#0cd3eab8bec16d9ac5ea3d1204cd287640143c0b"
+version = "0.0.44"
+source = "git+https://github.com/f2i-com/zipp.org?tag=v0.0.44#4ad340bcdbb8d75a61954d3c96d3684ddef30318"
 dependencies = [
  "zipp-numparse",
 ]
 
 [[package]]
+name = "zipp-plugin-api"
+version = "0.0.44"
+source = "git+https://github.com/f2i-com/zipp.org?tag=v0.0.44#4ad340bcdbb8d75a61954d3c96d3684ddef30318"
+
+[[package]]
 name = "zipp-pyparse"
-version = "0.0.40"
-source = "git+https://github.com/f2i-com/zipp.org?tag=v0.0.40#0cd3eab8bec16d9ac5ea3d1204cd287640143c0b"
+version = "0.0.44"
+source = "git+https://github.com/f2i-com/zipp.org?tag=v0.0.44#4ad340bcdbb8d75a61954d3c96d3684ddef30318"
 dependencies = [
  "bumpalo",
  "rustc-hash",
@@ -3448,7 +3463,7 @@ dependencies = [
 [[package]]
 name = "zipp-regress"
 version = "0.11.1"
-source = "git+https://github.com/f2i-com/zipp.org?tag=v0.0.40#0cd3eab8bec16d9ac5ea3d1204cd287640143c0b"
+source = "git+https://github.com/f2i-com/zipp.org?tag=v0.0.44#4ad340bcdbb8d75a61954d3c96d3684ddef30318"
 dependencies = [
  "dynasm",
  "dynasmrt",
@@ -3479,16 +3494,16 @@ dependencies = [
 
 [[package]]
 name = "zipp-rsparse"
-version = "0.0.40"
-source = "git+https://github.com/f2i-com/zipp.org?tag=v0.0.40#0cd3eab8bec16d9ac5ea3d1204cd287640143c0b"
+version = "0.0.44"
+source = "git+https://github.com/f2i-com/zipp.org?tag=v0.0.44#4ad340bcdbb8d75a61954d3c96d3684ddef30318"
 dependencies = [
  "zipp-numparse",
 ]
 
 [[package]]
 name = "zipp-vm"
-version = "0.0.40"
-source = "git+https://github.com/f2i-com/zipp.org?tag=v0.0.40#0cd3eab8bec16d9ac5ea3d1204cd287640143c0b"
+version = "0.0.44"
+source = "git+https://github.com/f2i-com/zipp.org?tag=v0.0.44#4ad340bcdbb8d75a61954d3c96d3684ddef30318"
 dependencies = [
  "dynasm",
  "dynasmrt",
@@ -3497,8 +3512,10 @@ dependencies = [
  "num-traits",
  "rustc-hash",
  "self_cell",
+ "zipp-bytecode",
  "zipp-numparse",
  "zipp-phpparse",
+ "zipp-plugin-api",
  "zipp-pyparse",
  "zipp-regress",
  "zipp-rsparse",

@@ -47,8 +47,10 @@ use zipp_vm::embed::HostCtx;
 
 use egl::{Platform, RawContext};
 
-use crate::bundle::{SoftnBundle, VIRTUAL_ORIGIN};
+use crate::bundle::{strip_virtual_origin, SoftnBundle};
 use crate::canvas::Frame;
+
+const MAX_CANVAS_DIM: i32 = 8192;
 
 struct Batch {
     context: u32,
@@ -87,44 +89,54 @@ pub(crate) fn host_call(
     let len: usize = args.get(2).and_then(|a| a.parse().ok()).unwrap_or(0);
     let payload = if len > 0 {
         let (addr, count, kind) = ctx.typed_array_region("__zippHostBytes")?;
-        if kind != 1 || count < len {
+        if kind != 1 || count < len || addr == 0 {
             return Err("Error: gl: __zippHostBytes is not the batch's bytes".into());
         }
-        // SAFETY: the engine pinned `count` bytes at `addr` for this call.
+        // SAFETY: the engine pinned `count` bytes at non-null `addr` for this call.
         unsafe { std::slice::from_raw_parts(addr as *const u8, len) }.to_vec()
     } else {
         Vec::new()
     };
     let sender = GL_THREAD.with(|t| {
-        t.borrow_mut()
-            .get_or_insert_with(|| {
-                let (tx, rx) = mpsc::channel();
-                std::thread::Builder::new()
-                    .name("zipp-webgl".into())
-                    .spawn(move || gl_thread(rx))
-                    .expect("WebGL thread");
-                tx
-            })
-            .clone()
-    });
+        let mut slot = t.borrow_mut();
+        if slot.is_none() {
+            let (tx, rx) = mpsc::channel();
+            let spawned = std::thread::Builder::new()
+                .name("zipp-webgl".into())
+                .spawn(move || gl_thread(rx));
+            match spawned {
+                Ok(_) => *slot = Some(tx),
+                Err(e) => return Err(format!("Error: cannot start WebGL thread: {e}")),
+            }
+        }
+        Ok(slot.as_ref().unwrap().clone())
+    })?;
     let (reply_tx, reply_rx) = mpsc::channel();
-    sender
+    if sender
         .send(Batch { context, cmds, payload, bundle, reply: reply_tx })
-        .map_err(|_| "Error: WebGL is unavailable".to_string())?;
+        .is_err()
+    {
+        GL_THREAD.with(|t| *t.borrow_mut() = None);
+        return Err("Error: WebGL is unavailable".to_string());
+    }
     // A draw the GL thread is still on after half a minute (a hung driver, or
     // a huge one on the CPU) gives the page an error rather than freezing it.
     let reply = reply_rx.recv_timeout(std::time::Duration::from_secs(30)).map_err(|e| match e {
         mpsc::RecvTimeoutError::Timeout => "Error: WebGL did not answer in 30 seconds".to_string(),
-        mpsc::RecvTimeoutError::Disconnected => "Error: WebGL stopped".to_string(),
+        mpsc::RecvTimeoutError::Disconnected => {
+            GL_THREAD.with(|t| *t.borrow_mut() = None);
+            "Error: WebGL stopped".to_string()
+        }
     })?;
     if let Some(error) = reply.error {
         log::warn!("WebGL: {error}");
     }
     if let Some(bytes) = reply.bytes {
         let (addr, count, kind) = ctx.typed_array_region("__zippHostBytes")?;
-        if kind == 1 {
+        let n = bytes.len().min(count);
+        if kind == 1 && n > 0 && addr != 0 {
             // SAFETY: as above; never more than the array holds.
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, bytes.len().min(count)) };
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, n) };
         }
     }
     if let Some(frame) = reply.frame {
@@ -144,7 +156,15 @@ fn gl_thread(batches: Receiver<Batch>) {
     for batch in batches {
         CURRENT_BUNDLE.with(|b| *b.borrow_mut() = Some(batch.bundle));
         let reply = match host.as_mut() {
-            Some(host) => host.run(batch.context, &batch.cmds, &batch.payload),
+            Some(host) => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                host.run(batch.context, &batch.cmds, &batch.payload)
+            })) {
+                Ok(r) => r,
+                Err(_) => Reply {
+                    error: Some("WebGL command panicked".into()),
+                    ..Default::default()
+                },
+            },
             None => Reply { error: Some("OpenGL is unavailable".into()), ..Default::default() },
         };
         let _ = batch.reply.send(reply);
@@ -286,7 +306,9 @@ impl Host {
             let fbo = gl.create_framebuffer()?;
             let color = gl.create_renderbuffer()?;
             let depth = gl.create_renderbuffer()?;
-            let resolve = if antialias { Some((gl.create_framebuffer()?, gl.create_renderbuffer()?)) } else { None };
+            let max_samples = gl.get_parameter_i32(glow::MAX_SAMPLES).clamp(0, 4);
+            let samples = if antialias && max_samples > 1 { max_samples } else { 0 };
+            let resolve = if samples > 0 { Some((gl.create_framebuffer()?, gl.create_renderbuffer()?)) } else { None };
             let es = platform.es();
             if !es {
                 for cap in [0x8861 /* POINT_SPRITE */, glow::PROGRAM_POINT_SIZE, glow::TEXTURE_CUBE_MAP_SEAMLESS, glow::FRAMEBUFFER_SRGB] {
@@ -306,7 +328,7 @@ impl Host {
                 fbo,
                 color,
                 depth,
-                samples: if antialias { 4 } else { 0 },
+                samples,
                 resolve,
                 opaque: !alpha,
                 buffers: HashMap::new(),
@@ -545,21 +567,39 @@ impl Context {
 
     /// Page bytes for a `width`x`height` upload, flipped if UNPACK_FLIP_Y
     /// is set (padded out to whole rows first).
-    fn unpack_bytes(&self, data: &[u8], width: i32, height: i32, format: u32, ty: u32) -> Vec<u8> {
+    fn unpack_bytes(&self, data: &[u8], width: i32, height: i32, format: u32, ty: u32) -> Result<Vec<u8>, String> {
         let mut data = data.to_vec();
         if self.flip_y && height > 1 {
             let stride = self.row_stride(width, format, ty, false);
             let rows = height as usize;
-            if data.len() < stride * rows {
-                data.resize(stride * rows, 0);
+            let total = stride
+                .checked_mul(rows)
+                .filter(|&n| n <= MAX_READ_BYTES)
+                .ok_or_else(|| "RangeError: texture upload size overflow".to_string())?;
+            if data.len() < total {
+                data.resize(total, 0);
             }
             flip_rows(&mut data, stride, rows);
         }
-        data
+        Ok(data)
+    }
+
+    /// Run a client-memory texture upload with `PIXEL_UNPACK_BUFFER` temporarily unbound.
+    unsafe fn with_client_unpack(&self, upload: impl FnOnce(&glow::Context)) {
+        let gl = &self.gl;
+        unsafe {
+            if self.state.unpack_buffer.is_some() {
+                gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
+            }
+            upload(gl);
+            if self.state.unpack_buffer.is_some() {
+                gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, self.state.unpack_buffer);
+            }
+        }
     }
 
     unsafe fn resize(&mut self, width: i32, height: i32) {
-        let (width, height) = (width.max(1), height.max(1));
+        let (width, height) = (width.clamp(1, MAX_CANVAS_DIM), height.clamp(1, MAX_CANVAS_DIM));
         if width == self.width && height == self.height {
             return;
         }
@@ -610,7 +650,14 @@ impl Context {
             gl.bind_renderbuffer(glow::RENDERBUFFER, s.renderbuffer);
             gl.bind_buffer(glow::PIXEL_PACK_BUFFER, s.pack_buffer);
             gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, s.unpack_buffer);
-            for name in [glow::PACK_ALIGNMENT, glow::UNPACK_ALIGNMENT, glow::PACK_ROW_LENGTH, glow::UNPACK_ROW_LENGTH] {
+            for name in [
+                glow::PACK_ALIGNMENT,
+                glow::UNPACK_ALIGNMENT,
+                glow::PACK_ROW_LENGTH,
+                glow::UNPACK_ROW_LENGTH,
+                glow::PACK_SKIP_ROWS,
+                glow::PACK_SKIP_PIXELS,
+            ] {
                 gl.pixel_store_i32(name, s.pixel_store(name));
             }
             if s.scissor_test {
@@ -700,7 +747,7 @@ impl Context {
             let parsed = data_url::DataUrl::process(url).map_err(|e| format!("data url: {e:?}"))?;
             parsed.decode_to_vec().map_err(|e| format!("data decode: {e:?}"))?.0
         } else {
-            let rel = url.strip_prefix(VIRTUAL_ORIGIN).unwrap_or(url);
+            let rel = strip_virtual_origin(url).unwrap_or(url);
             CURRENT_BUNDLE
                 .with(|b| {
                     b.borrow()
@@ -779,7 +826,8 @@ impl Context {
         let nums = |i: usize| -> Vec<f64> { list(i).iter().filter_map(Json::as_f64).collect() };
         let texts = |i: usize| -> Vec<String> { list(i).iter().filter_map(|v| v.as_str().map(String::from)).collect() };
         let bytes = |off: usize, len: usize| -> Result<&[u8], String> {
-            payload.get(off..off + len).ok_or_else(|| "bytes out of range".to_string())
+            let end = off.checked_add(len).ok_or_else(|| "bytes out of range".to_string())?;
+            payload.get(off..end).ok_or_else(|| "bytes out of range".to_string())
         };
         let mut out = String::new();
         unsafe {
@@ -808,7 +856,11 @@ impl Context {
                 "bufferSubData" => self.gl.buffer_sub_data_u8_slice(u(1), int(2), bytes(u(3) as usize, u(4) as usize)?),
                 "copyBufferSubData" => self.gl.copy_buffer_sub_data(u(1), u(2), int(3), int(4), int(5)),
                 "getBufferSubData" => {
-                    let mut buf = vec![0u8; u(3) as usize];
+                    let len = u(3) as usize;
+                    if len > MAX_READ_BYTES {
+                        return Err("RangeError: getBufferSubData size too large".into());
+                    }
+                    let mut buf = vec![0u8; len];
                     if !self.es {
                         self.gl.get_buffer_sub_data(u(1), int(2), &mut buf);
                     } else if !buf.is_empty() {
@@ -816,8 +868,8 @@ impl Context {
                         let mapped = self.gl.map_buffer_range(u(1), int(2), buf.len() as i32, glow::MAP_READ_BIT);
                         if !mapped.is_null() {
                             std::ptr::copy_nonoverlapping(mapped, buf.as_mut_ptr(), buf.len());
+                            self.gl.unmap_buffer(u(1));
                         }
-                        self.gl.unmap_buffer(u(1));
                     }
                     reply.bytes = Some(buf);
                 }
@@ -1040,21 +1092,41 @@ impl Context {
                     let (target, level, internal, w, h, format, ty) = (u(1), int(2), int(3), int(4), int(5), u(6), u(7));
                     let at = num(8);
                     if at < 0.0 {
-                        self.gl.tex_image_2d(target, level, internal, w, h, 0, format, ty, glow::PixelUnpackData::Slice(None));
+                        self.with_client_unpack(|gl| {
+                            gl.tex_image_2d(target, level, internal, w, h, 0, format, ty, glow::PixelUnpackData::Slice(None));
+                        });
                     } else {
                         let page = bytes(at as usize, u(9) as usize)?;
                         self.check_upload(page.len(), w, h, 1, format, ty)?;
-                        let data = self.unpack_bytes(page, w, h, format, ty);
-                        self.gl.tex_image_2d(target, level, internal, w, h, 0, format, ty, glow::PixelUnpackData::Slice(Some(&data)));
+                        let data = self.unpack_bytes(page, w, h, format, ty)?;
+                        self.with_client_unpack(|gl| {
+                            gl.tex_image_2d(target, level, internal, w, h, 0, format, ty, glow::PixelUnpackData::Slice(Some(&data)));
+                        });
                     }
                 }
                 "texImage2DPbo" => {
+                    if self.state.unpack_buffer.is_none() {
+                        return Err("InvalidOperationError: PIXEL_UNPACK_BUFFER is not bound".into());
+                    }
                     let pixels = glow::PixelUnpackData::BufferOffset(u(8));
                     self.gl.tex_image_2d(u(1), int(2), int(3), int(4), int(5), 0, u(6), u(7), pixels);
                 }
                 "texImage2DUrl" => {
-                    let (target, level, internal, url) = (u(1), int(2), int(3), text(6));
+                    let (target, level, raw_internal, url) = (u(1), int(2), int(3), text(6));
                     let (w, h, rgba) = self.decode_image(&url)?;
+                    // OpenGL ES 3.0 requires internalformat to match RGBA/UNSIGNED_BYTE upload format.
+                    let internal = if self.es {
+                        match raw_internal as u32 {
+                            glow::SRGB | glow::SRGB8 | glow::SRGB8_ALPHA8 => glow::SRGB8_ALPHA8 as i32,
+                            glow::RGBA | glow::RGBA8 => glow::RGBA8 as i32,
+                            glow::RGB | glow::RGB8 | glow::LUMINANCE | glow::LUMINANCE_ALPHA | glow::ALPHA => {
+                                glow::RGBA8 as i32
+                            }
+                            _ => raw_internal,
+                        }
+                    } else {
+                        raw_internal
+                    };
                     self.with_tight_unpack(|gl| {
                         let pixels = glow::PixelUnpackData::Slice(Some(&rgba));
                         gl.tex_image_2d(target, level, internal, w, h, 0, glow::RGBA, glow::UNSIGNED_BYTE, pixels);
@@ -1064,10 +1136,15 @@ impl Context {
                     let (target, level, x, y, w, h, format, ty) = (u(1), int(2), int(3), int(4), int(5), int(6), u(7), u(8));
                     let page = bytes(u(9) as usize, u(10) as usize)?;
                     self.check_upload(page.len(), w, h, 1, format, ty)?;
-                    let data = self.unpack_bytes(page, w, h, format, ty);
-                    self.gl.tex_sub_image_2d(target, level, x, y, w, h, format, ty, glow::PixelUnpackData::Slice(Some(&data)));
+                    let data = self.unpack_bytes(page, w, h, format, ty)?;
+                    self.with_client_unpack(|gl| {
+                        gl.tex_sub_image_2d(target, level, x, y, w, h, format, ty, glow::PixelUnpackData::Slice(Some(&data)));
+                    });
                 }
                 "texSubImage2DPbo" => {
+                    if self.state.unpack_buffer.is_none() {
+                        return Err("InvalidOperationError: PIXEL_UNPACK_BUFFER is not bound".into());
+                    }
                     let pixels = glow::PixelUnpackData::BufferOffset(u(9));
                     self.gl.tex_sub_image_2d(u(1), int(2), int(3), int(4), int(5), int(6), u(7), u(8), pixels);
                 }
@@ -1086,9 +1163,14 @@ impl Context {
                     if let Some(data) = data {
                         self.check_upload(data.len(), w, h, d, format, ty)?;
                     }
-                    self.gl.tex_image_3d(target, level, internal, w, h, d, 0, format, ty, glow::PixelUnpackData::Slice(data));
+                    self.with_client_unpack(|gl| {
+                        gl.tex_image_3d(target, level, internal, w, h, d, 0, format, ty, glow::PixelUnpackData::Slice(data));
+                    });
                 }
                 "texImage3DPbo" => {
+                    if self.state.unpack_buffer.is_none() {
+                        return Err("InvalidOperationError: PIXEL_UNPACK_BUFFER is not bound".into());
+                    }
                     let pixels = glow::PixelUnpackData::BufferOffset(u(9));
                     self.gl.tex_image_3d(u(1), int(2), int(3), int(4), int(5), int(6), 0, u(7), u(8), pixels);
                 }
@@ -1096,9 +1178,14 @@ impl Context {
                     let data = bytes(u(11) as usize, u(12) as usize)?;
                     self.check_upload(data.len(), int(6), int(7), int(8), u(9), u(10))?;
                     let pixels = glow::PixelUnpackData::Slice(Some(data));
-                    self.gl.tex_sub_image_3d(u(1), int(2), int(3), int(4), int(5), int(6), int(7), int(8), u(9), u(10), pixels);
+                    self.with_client_unpack(|gl| {
+                        gl.tex_sub_image_3d(u(1), int(2), int(3), int(4), int(5), int(6), int(7), int(8), u(9), u(10), pixels);
+                    });
                 }
                 "texSubImage3DPbo" => {
+                    if self.state.unpack_buffer.is_none() {
+                        return Err("InvalidOperationError: PIXEL_UNPACK_BUFFER is not bound".into());
+                    }
                     let pixels = glow::PixelUnpackData::BufferOffset(u(11));
                     self.gl.tex_sub_image_3d(u(1), int(2), int(3), int(4), int(5), int(6), int(7), int(8), u(9), u(10), pixels);
                 }
@@ -1259,16 +1346,31 @@ impl Context {
                 }
                 "clear" => self.gl.clear(u(1)),
                 "clearBufferfv" => {
+                    let buf = u(1);
+                    let need = if buf == glow::COLOR { 4 } else { 1 };
                     let v: Vec<f32> = nums(3).iter().map(|&x| x as f32).collect();
-                    self.gl.clear_buffer_f32_slice(u(1), u(2), &v);
+                    if v.len() < need {
+                        return Err("InvalidValueError: clearBufferfv requires more values".into());
+                    }
+                    self.gl.clear_buffer_f32_slice(buf, u(2), &v);
                 }
                 "clearBufferiv" => {
+                    let buf = u(1);
+                    let need = if buf == glow::COLOR { 4 } else { 1 };
                     let v: Vec<i32> = nums(3).iter().map(|&x| x as i32).collect();
-                    self.gl.clear_buffer_i32_slice(u(1), u(2), &v);
+                    if v.len() < need {
+                        return Err("InvalidValueError: clearBufferiv requires more values".into());
+                    }
+                    self.gl.clear_buffer_i32_slice(buf, u(2), &v);
                 }
                 "clearBufferuiv" => {
+                    let buf = u(1);
+                    let need = if buf == glow::COLOR { 4 } else { 1 };
                     let v: Vec<u32> = nums(3).iter().map(|&x| x as u32).collect();
-                    self.gl.clear_buffer_u32_slice(u(1), u(2), &v);
+                    if v.len() < need {
+                        return Err("InvalidValueError: clearBufferuiv requires more values".into());
+                    }
+                    self.gl.clear_buffer_u32_slice(buf, u(2), &v);
                 }
                 "clearBufferfi" => self.gl.clear_buffer_depth_stencil(u(1), u(2), f(3), int(4)),
                 "colorMask" => {
@@ -1280,7 +1382,13 @@ impl Context {
                     self.gl.depth_mask(flag(1));
                 }
                 "depthFunc" => self.gl.depth_func(u(1)),
-                "depthRange" => self.gl.depth_range_f64(num(1), num(2)),
+                "depthRange" => {
+                    if self.es {
+                        self.gl.depth_range_f32(f(1), f(2));
+                    } else {
+                        self.gl.depth_range_f64(num(1), num(2));
+                    }
+                }
                 "blendFuncSeparate" => self.gl.blend_func_separate(u(1), u(2), u(3), u(4)),
                 "blendEquationSeparate" => self.gl.blend_equation_separate(u(1), u(2)),
                 "blendColor" => self.gl.blend_color(f(1), f(2), f(3), f(4)),
@@ -1306,23 +1414,28 @@ impl Context {
                 "drawElementsInstanced" => self.gl.draw_elements_instanced(u(1), int(2), u(3), int(4), int(5)),
                 "readPixels" => {
                     let (x, y, w, h, format, ty) = (int(1), int(2), int(3), int(4), u(5), u(6));
-                    let resolved = self.begin_resolved_read();
                     if num(7) >= 0.0 {
+                        if self.state.pack_buffer.is_none() {
+                            return Err("InvalidOperationError: PIXEL_PACK_BUFFER is not bound".into());
+                        }
+                        let resolved = self.begin_resolved_read();
                         let pixels = glow::PixelPackData::BufferOffset(u(7));
                         self.gl.read_pixels(x, y, w, h, format, ty, pixels);
+                        self.end_resolved_read(resolved);
                     } else {
                         let len = self
                             .image_bytes(w, h, 1, format, ty, true)
                             .filter(|&len| len <= MAX_READ_BYTES)
                             .ok_or_else(|| format!("InvalidOperationError: readPixels: format {format:#x}, type {ty:#x}, {w}x{h}"))?;
                         let mut buf = vec![0u8; len];
+                        let resolved = self.begin_resolved_read();
                         self.gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
                         self.gl.read_pixels(x, y, w, h, format, ty, glow::PixelPackData::Slice(Some(&mut buf)));
                         self.gl.bind_buffer(glow::PIXEL_PACK_BUFFER, self.state.pack_buffer);
+                        self.end_resolved_read(resolved);
                         out = len.to_string();
                         reply.bytes = Some(buf);
                     }
-                    self.end_resolved_read(resolved);
                 }
                 "finish" => self.gl.finish(),
                 "getError" => out = self.gl.get_error().to_string(),
@@ -1336,12 +1449,19 @@ impl Context {
                         }
                         None => self.fbo,
                     };
-                    let mut rgba = vec![0u8; (self.width * self.height * 4) as usize];
+                    let byte_len = (self.width as usize)
+                        .checked_mul(self.height as usize)
+                        .and_then(|n| n.checked_mul(4))
+                        .filter(|&n| n <= MAX_READ_BYTES)
+                        .ok_or_else(|| "RangeError: canvas dimensions overflow".to_string())?;
+                    let mut rgba = vec![0u8; byte_len];
                     let gl = &self.gl;
                     gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(source));
                     gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
                     gl.pixel_store_i32(glow::PACK_ALIGNMENT, 1);
                     gl.pixel_store_i32(glow::PACK_ROW_LENGTH, 0);
+                    gl.pixel_store_i32(glow::PACK_SKIP_ROWS, 0);
+                    gl.pixel_store_i32(glow::PACK_SKIP_PIXELS, 0);
                     gl.read_pixels(0, 0, self.width, self.height, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut rgba)));
                     self.restore_state();
                     flip_rows(&mut rgba, self.width as usize * 4, self.height as usize);

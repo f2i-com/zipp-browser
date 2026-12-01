@@ -436,7 +436,7 @@ pub(crate) fn inspect_node(doc: &BaseDocument, mut node_id: usize) {
         }
     }
 
-    let outer_html = node.outer_html();
+    let outer_html = serialize_node_without_chrome(doc, node_id);
     let child_count = node.children.len();
 
     let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -516,6 +516,88 @@ pub(crate) fn copy_button_inner(copied: bool) -> String {
     format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg><span>{label}</span>"##
     )
+}
+
+fn serialize_node_without_chrome(doc: &BaseDocument, root_id: usize) -> String {
+    let mut out = String::new();
+    serialize_node_rec(doc, root_id, 0, &mut out);
+    out
+}
+
+fn serialize_node_rec(doc: &BaseDocument, node_id: usize, depth: usize, out: &mut String) {
+    const MAX_DEPTH: usize = 128;
+    const MAX_OUT: usize = 256 * 1024;
+    if depth > MAX_DEPTH || out.len() >= MAX_OUT {
+        return;
+    }
+    let Some(node) = doc.get_node(node_id) else {
+        return;
+    };
+    match &node.data {
+        zipp_dom::NodeData::Element(el) => {
+            if matches!(
+                el.attr(LocalName::from("id")),
+                Some("__zipp_chrome" | "__zipp_console")
+            ) {
+                return;
+            }
+            let tag = el.name.local.as_ref();
+            out.push('<');
+            out.push_str(tag);
+            for attr in el.attrs.iter() {
+                let name = attr.name.local.as_ref();
+                if name == "data-flid" || name == "data-zsr" {
+                    continue;
+                }
+                out.push(' ');
+                out.push_str(name);
+                out.push_str("=\"");
+                escape_html(&attr.value, out);
+                out.push('"');
+            }
+            out.push('>');
+            let is_void = matches!(
+                tag,
+                "area"
+                    | "base"
+                    | "br"
+                    | "col"
+                    | "embed"
+                    | "hr"
+                    | "img"
+                    | "input"
+                    | "link"
+                    | "meta"
+                    | "param"
+                    | "source"
+                    | "track"
+                    | "wbr"
+            );
+            if !is_void {
+                for &child in &node.children {
+                    if out.len() >= MAX_OUT {
+                        break;
+                    }
+                    serialize_node_rec(doc, child, depth + 1, out);
+                }
+                out.push_str("</");
+                out.push_str(tag);
+                out.push('>');
+            }
+        }
+        zipp_dom::NodeData::Text(t) => {
+            escape_html(&t.content, out);
+        }
+        zipp_dom::NodeData::Comment => {}
+        _ => {
+            for &child in &node.children {
+                if out.len() >= MAX_OUT {
+                    break;
+                }
+                serialize_node_rec(doc, child, depth + 1, out);
+            }
+        }
+    }
 }
 
 fn escape_html(text: &str, out: &mut String) {
@@ -746,7 +828,7 @@ fn render_elements_tab(snap: &Snapshot, doc: Option<&BaseDocument>) -> String {
         let _ = write!(
             out,
             r#"<div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:6px 9px;background:#131b2c;border:1px solid #1e293b;border-radius:6px;margin-bottom:8px"><span style="color:#f472b6;font-weight:700">&lt;{}</span>"#,
-            el.tag
+            escape_inline(&el.tag)
         );
         if !el.id_attr.is_empty() {
             out.push_str(r#"<span style="color:#fbbf24">#"#);
@@ -872,9 +954,10 @@ fn render_dom_outline_node(
     let tag = el.name.local.as_ref();
     let id_attr = el.attr(LocalName::from("id")).unwrap_or("");
     let class_attr = el.attr(LocalName::from("class")).unwrap_or("");
+    let tag_esc = escape_inline(tag);
     let _ = write!(
         out,
-        r##"<div style="padding:2px 6px 2px {indent}px;border-bottom:1px solid rgba(30,41,59,0.35)"><a id="__zipp_dt_node_{node_id}" href="zipp-devtools:node/{node_id}" style="text-decoration:none;display:block"><span style="color:#f472b6">&lt;{tag}</span>"##
+        r##"<div style="padding:2px 6px 2px {indent}px;border-bottom:1px solid rgba(30,41,59,0.35)"><a id="__zipp_dt_node_{node_id}" href="zipp-devtools:node/{node_id}" style="text-decoration:none;display:block"><span style="color:#f472b6">&lt;{tag_esc}</span>"##
     );
     if !id_attr.is_empty() {
         out.push_str(r#" <span style="color:#93c5fd">id</span>=<span style="color:#fbbf24">""#);

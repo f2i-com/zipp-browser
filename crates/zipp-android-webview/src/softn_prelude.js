@@ -139,7 +139,7 @@ var softn = {};
     var credsRaw = opts.credentials || (isReq && input.credentials) || "same-origin";
     var credentials = credsRaw === "omit" ? "omit" : (credsRaw === "include" ? "include" : "same-origin");
     var srcHeaders = opts.headers !== undefined ? opts.headers : (isReq ? input.headers : null);
-    var headersObj = {};
+    var headersObj = Object.create(null);
     if (srcHeaders) {
       if (typeof srcHeaders.forEach === "function") {
         srcHeaders.forEach(function (v, k) { headersObj[k] = String(v); });
@@ -369,12 +369,15 @@ var softn = {};
   if (typeof g.crypto === "undefined") g.crypto = window.crypto;
 
   // ── 2. Persistent localStorage backed by Android app SQLite ────────────
-  var lsData = {};
+  var lsData = Object.create(null);
   try {
     var loadedLs = __zippHostCall("softn.storage", "load_all", "", "");
     if (loadedLs) {
       var parsedLs = JSON.parse(loadedLs);
-      if (parsedLs && typeof parsedLs === "object") lsData = parsedLs;
+      if (parsedLs && typeof parsedLs === "object") {
+        var lks = Object.keys(parsedLs);
+        for (var li = 0; li < lks.length; li++) lsData[lks[li]] = parsedLs[lks[li]];
+      }
     }
   } catch (e) {}
 
@@ -395,7 +398,7 @@ var softn = {};
       try { __zippHostCall("softn.storage", "remove", key, ""); } catch (e) {}
     },
     clear: function () {
-      lsData = {};
+      lsData = Object.create(null);
       try { __zippHostCall("softn.storage", "clear", "", ""); } catch (e) {}
     },
     key: function (i) {
@@ -527,10 +530,16 @@ var softn = {};
   };
 
   // ── 4. Persistent `softn:db` XDB collections ───────────────────────────
-  var xdbData = {};
+  var xdbData = Object.create(null);
   try {
     var rawXdb = __zippHostCall("softn.xdb", "load_all", "", "");
-    if (rawXdb) xdbData = JSON.parse(rawXdb) || {};
+    if (rawXdb) {
+      var parsedXdb = JSON.parse(rawXdb);
+      if (parsedXdb && typeof parsedXdb === "object") {
+        var xks = Object.keys(parsedXdb);
+        for (var xi = 0; xi < xks.length; xi++) xdbData[xks[xi]] = parsedXdb[xks[xi]];
+      }
+    }
   } catch (e) {}
 
   function persistCollection(col) {
@@ -1162,7 +1171,7 @@ var softn = {};
       .replace(/&amp;/g, "&");
   }
 
-  var VOID_TAGS = { area:1, base:1, br:1, col:1, embed:1, hr:1, img:1, input:1, link:1, meta:1, param:1, source:1, track:1, wbr:1 };
+  var VOID_TAGS = Object.assign(Object.create(null), { area:1, base:1, br:1, col:1, embed:1, hr:1, img:1, input:1, link:1, meta:1, param:1, source:1, track:1, wbr:1 });
 
   function parseHtmlInto(parent, html) {
     parent.childNodes = [];

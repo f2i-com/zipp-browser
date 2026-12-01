@@ -260,7 +260,14 @@ pub fn direction(input: stylo::Direction) -> taffy::Direction {
 pub fn aspect_ratio(input: stylo::AspectRatio) -> Option<f32> {
     match input.ratio {
         stylo::PreferredRatio::None => None,
-        stylo::PreferredRatio::Ratio(val) => Some(val.0.0 / val.1.0),
+        stylo::PreferredRatio::Ratio(val) => {
+            if val.0.0 > 0.0 && val.1.0 > 0.0 {
+                let ratio = val.0.0 / val.1.0;
+                ratio.is_finite().then_some(ratio)
+            } else {
+                None
+            }
+        }
     }
 }
 
@@ -414,12 +421,15 @@ pub fn grid_line(input: &stylo::GridLine) -> taffy::GridPlacement<Atom> {
                 input.line_num.clamp(1, u16::MAX as i32) as u16,
             )
         } else {
-            taffy::GridPlacement::Span(input.line_num as u16)
+            taffy::GridPlacement::Span(input.line_num.clamp(1, u16::MAX as i32) as u16)
         }
     } else if input.ident.0 != stylo::atom!("") {
-        taffy::GridPlacement::NamedLine(input.ident.0.clone(), input.line_num as i16)
+        taffy::GridPlacement::NamedLine(
+            input.ident.0.clone(),
+            input.line_num.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+        )
     } else if input.line_num != 0 {
-        taffy::style_helpers::line(input.line_num as i16)
+        taffy::style_helpers::line(input.line_num.clamp(i16::MIN as i32, i16::MAX as i32) as i16)
     } else {
         taffy::GridPlacement::Auto
     }

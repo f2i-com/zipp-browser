@@ -117,6 +117,14 @@ pub fn parse_svg(source: &[u8]) -> Result<usvg::Tree, usvg::Error> {
 /// `stop-color`, etc.) so inline `<svg>` subtrees can receive them via an
 /// injected `<style>` block for `usvg`.
 pub(crate) fn extract_svg_css_rules(css: &str) -> String {
+    extract_svg_css_rules_depth(css, 0)
+}
+
+fn extract_svg_css_rules_depth(css: &str, recursion_depth: u8) -> String {
+    const MAX_LAYER_DEPTH: u8 = 32;
+    if recursion_depth >= MAX_LAYER_DEPTH {
+        return String::new();
+    }
     let bytes = css.as_bytes();
     let n = bytes.len();
     let mut i = 0usize;
@@ -227,7 +235,7 @@ pub(crate) fn extract_svg_css_rules(css: &str) -> String {
         if let Some(at) = prelude.strip_prefix('@') {
             let at_lower = at.trim_start().to_ascii_lowercase();
             if at_lower.starts_with("layer") {
-                out.push_str(&extract_svg_css_rules(inner));
+                out.push_str(&extract_svg_css_rules_depth(inner, recursion_depth + 1));
             }
             continue;
         }

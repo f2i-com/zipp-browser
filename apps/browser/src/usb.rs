@@ -50,6 +50,10 @@ const URB_TYPE_BULK: u8 = 3;
 
 /// Interface classes never taken from the kernel: HID and mass storage.
 const SYSTEM_CLASSES: [u8; 2] = [0x03, 0x08];
+/// Maximum bulk/interrupt USB transfer payload (16 MiB).
+const MAX_USB_TRANSFER: usize = 16 * 1024 * 1024;
+/// Maximum control transfer payload (4 KiB).
+const MAX_USB_CONTROL: usize = 4096;
 
 #[repr(C)]
 struct CtrlTransfer {
@@ -104,11 +108,20 @@ unsafe impl Send for Inflight {}
 type InflightMap = Arc<Mutex<HashMap<usize, Inflight>>>;
 
 struct Device {
-    file: File,
+    file: Option<File>,
     sysfs: PathBuf,
     inflight: InflightMap,
     stop: OwnedFd,
     reaper: Option<JoinHandle<()>>,
+}
+
+impl Device {
+    fn fd(&self) -> Result<RawFd, String> {
+        self.file
+            .as_ref()
+            .map(AsRawFd::as_raw_fd)
+            .ok_or_else(|| "InvalidStateError: the device is closed".into())
+    }
 }
 
 impl Drop for Device {
@@ -119,7 +132,8 @@ impl Drop for Device {
             let _ = reaper.join();
         }
         // Closing the file cancels whatever is still in flight; only then
-        // may the memory it points into go.
+        // may the memory in `self.inflight` that URBs point into be freed.
+        drop(self.file.take());
     }
 }
 
@@ -148,9 +162,10 @@ pub(crate) fn allowed() -> bool {
     match std::env::var("ZIPP_WEBUSB").as_deref() {
         Ok("on") => true,
         Ok("off") => false,
-        // A page of this machine's; not an app (`--app`), whose code came in
-        // a file from anywhere, and which could reset the boot drive.
-        _ => crate::page_url().starts_with("file://"),
+        // Only kiosk local pages (`--kiosk file://`) get WebUSB by default;
+        // ordinary downloaded local HTML files must not be able to reset or
+        // hijack host USB hardware without explicit `ZIPP_WEBUSB=on`.
+        _ => crate::system::KIOSK.load(std::sync::atomic::Ordering::Relaxed) && crate::page_url().starts_with("file://"),
     }
 }
 
@@ -180,9 +195,12 @@ pub(crate) fn host_call(args: &[String]) -> Result<String, String> {
         }
         op => {
             let device = devices.get(id).ok_or("InvalidStateError: the device is not open")?;
-            let fd = device.file.as_raw_fd();
+            let fd = device.fd()?;
             match op {
                 "select_configuration" => {
+                    if device_has_system_interface(&device.sysfs) {
+                        return Err("SecurityError: cannot reconfigure a system USB device".into());
+                    }
                     let mut value = num(2)? as u32;
                     ioctl(fd, USBDEVFS_SETCONFIGURATION, &mut value).map_err(|e| format!("NetworkError: {e}"))?;
                     Ok(String::new())
@@ -198,15 +216,28 @@ pub(crate) fn host_call(args: &[String]) -> Result<String, String> {
                     ioctl(fd, USBDEVFS_SETINTERFACE, setting.as_mut_ptr()).map_err(|e| format!("NetworkError: {e}"))?;
                     Ok(String::new())
                 }
-                "control" => control(fd, args),
+                "control" => {
+                    if device_has_system_interface(&device.sysfs) {
+                        return Err("SecurityError: cannot send control transfers to a system USB device".into());
+                    }
+                    control(fd, args)
+                }
                 "transfer" => {
                     // transfer, device, id, endpoint address, "bulk"|"interrupt", length | base64
                     let endpoint = num(3)? as u8;
                     let kind = if arg(4) == "interrupt" { URB_TYPE_INTERRUPT } else { URB_TYPE_BULK };
                     let buffer = if endpoint & 0x80 != 0 {
-                        vec![0u8; num(5)? as usize]
+                        let len = usize::try_from(num(5)?).map_err(|_| "RangeError: transfer size out of range".to_string())?;
+                        if len > MAX_USB_TRANSFER {
+                            return Err(format!("RangeError: transfer size {len} exceeds {MAX_USB_TRANSFER} bytes"));
+                        }
+                        vec![0u8; len]
                     } else {
-                        B64.decode(arg(5)).map_err(|e| format!("TypeError: {e}"))?
+                        let b = B64.decode(arg(5)).map_err(|e| format!("TypeError: {e}"))?;
+                        if b.len() > MAX_USB_TRANSFER {
+                            return Err(format!("RangeError: transfer size {} exceeds {MAX_USB_TRANSFER} bytes", b.len()));
+                        }
+                        b
                     };
                     submit(device, num(2)?, kind, endpoint, buffer).map(|_| String::new())
                 }
@@ -216,6 +247,9 @@ pub(crate) fn host_call(args: &[String]) -> Result<String, String> {
                     Ok(String::new())
                 }
                 "reset" => {
+                    if device_has_system_interface(&device.sysfs) {
+                        return Err("SecurityError: cannot reset a system USB device".into());
+                    }
                     ioctl(fd, USBDEVFS_RESET, std::ptr::null_mut::<c_void>()).map_err(|e| format!("NetworkError: {e}"))?;
                     Ok(String::new())
                 }
@@ -247,29 +281,54 @@ fn open(id: &str) -> Result<Device, String> {
             .spawn(move || reap(fd, stop, inflight))
             .map_err(|e| format!("Error: {e}"))?
     };
-    Ok(Device { file, sysfs, inflight, stop, reaper: Some(reaper) })
+    Ok(Device { file: Some(file), sysfs, inflight, stop, reaper: Some(reaper) })
+}
+
+fn is_system_interface_dir(dir: &Path) -> bool {
+    let class = std::fs::read_to_string(dir.join("bInterfaceClass"))
+        .ok()
+        .and_then(|s| u8::from_str_radix(s.trim(), 16).ok());
+    if class.is_some_and(|c| SYSTEM_CLASSES.contains(&c)) {
+        return true;
+    }
+    ["net", "ieee80211", "sound"].iter().any(|d| dir.join(d).exists())
+}
+
+fn device_has_system_interface(sysfs: &Path) -> bool {
+    let Some(name) = sysfs.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let prefix = format!("{name}:");
+    let Ok(entries) = std::fs::read_dir(sysfs) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|s| s.starts_with(&prefix))
+            && is_system_interface_dir(&entry.path())
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Claim an interface, taking it from the kernel's driver when it has one
 /// and it is not one the system needs.
 fn claim(device: &Device, iface: u32) -> Result<(), String> {
-    let fd = device.file.as_raw_fd();
+    if let Some(dir) = interface_dir(&device.sysfs, iface)
+        && is_system_interface_dir(&dir)
+    {
+        return Err("SecurityError: the interface is the system's (HID, storage, network, or sound)".into());
+    }
+    let fd = device.fd()?;
     let mut number = iface;
     match ioctl(fd, USBDEVFS_CLAIMINTERFACE, &mut number) {
         Ok(_) => return Ok(()),
         Err(e) if e.raw_os_error() != Some(libc::EBUSY) => return Err(format!("NetworkError: {e}")),
         Err(_) => {}
-    }
-    let class = interface_class(&device.sysfs, iface);
-    if class.is_some_and(|c| SYSTEM_CLASSES.contains(&c)) {
-        return Err("SecurityError: the interface is the system's (HID or storage)".into());
-    }
-    // A network adapter's or a sound card's, in use by the system: taking it
-    // would take the machine's network or sound away.
-    if let Some(dir) = interface_dir(&device.sysfs, iface)
-        && ["net", "ieee80211", "sound"].iter().any(|d| dir.join(d).exists())
-    {
-        return Err("SecurityError: the interface is the system's (its network or sound)".into());
     }
     let mut request = DisconnectClaim { interface: iface, flags: 0, driver: [0; 256] };
     ioctl(fd, USBDEVFS_DISCONNECT_CLAIM, &mut request).map_err(|e| format!("NetworkError: {e}"))?;
@@ -281,12 +340,6 @@ fn interface_dir(sysfs: &Path, iface: u32) -> Option<PathBuf> {
     let name = sysfs.file_name()?.to_str()?.to_string();
     let config = std::fs::read_to_string(sysfs.join("bConfigurationValue")).ok()?;
     Some(sysfs.join(format!("{name}:{}.{iface}", config.trim())))
-}
-
-/// An interface's class, from its sysfs entry.
-fn interface_class(sysfs: &Path, iface: u32) -> Option<u8> {
-    let path = interface_dir(sysfs, iface)?.join("bInterfaceClass");
-    u8::from_str_radix(std::fs::read_to_string(path).ok()?.trim(), 16).ok()
 }
 
 /// control, device, "in"|"out", type, recipient, request, value, index, length | base64
@@ -307,7 +360,19 @@ fn control(fd: RawFd, args: &[String]) -> Result<String, String> {
         "other" => 3,
         other => return Err(format!("TypeError: recipient {other}")),
     };
-    let mut data = if dir_in { vec![0u8; num(8)? as usize] } else { B64.decode(arg(8)).map_err(|e| format!("TypeError: {e}"))? };
+    let mut data = if dir_in {
+        let len = num(8)? as usize;
+        if len > MAX_USB_CONTROL {
+            return Err(format!("RangeError: control transfer size {len} exceeds {MAX_USB_CONTROL} bytes"));
+        }
+        vec![0u8; len]
+    } else {
+        let b = B64.decode(arg(8)).map_err(|e| format!("TypeError: {e}"))?;
+        if b.len() > MAX_USB_CONTROL {
+            return Err(format!("RangeError: control transfer size {} exceeds {MAX_USB_CONTROL} bytes", b.len()));
+        }
+        b
+    };
     let mut transfer = CtrlTransfer {
         request_type: (u8::from(dir_in) << 7) | (kind << 5) | recipient,
         request: num(5)? as u8,
@@ -326,14 +391,16 @@ fn control(fd: RawFd, args: &[String]) -> Result<String, String> {
     Ok(result.to_string())
 }
 
-fn submit(device: &Device, id: u64, kind: u8, endpoint: u8, mut buffer: Vec<u8>) -> Result<(), String> {
-    let mut urb = Box::new(Urb {
+fn submit(device: &Device, id: u64, kind: u8, endpoint: u8, buffer: Vec<u8>) -> Result<(), String> {
+    let buffer_length = i32::try_from(buffer.len()).map_err(|_| "RangeError: transfer size out of range".to_string())?;
+    let fd = device.fd()?;
+    let urb = Box::new(Urb {
         kind,
         endpoint,
         status: 0,
         flags: 0,
-        buffer: buffer.as_mut_ptr().cast(),
-        buffer_length: buffer.len() as i32,
+        buffer: std::ptr::null_mut(),
+        buffer_length,
         actual_length: 0,
         start_frame: 0,
         number_of_packets: 0,
@@ -341,12 +408,16 @@ fn submit(device: &Device, id: u64, kind: u8, endpoint: u8, mut buffer: Vec<u8>)
         signr: 0,
         usercontext: std::ptr::null_mut(),
     });
-    let key = &mut *urb as *mut Urb as usize;
-    // Recorded before the kernel has it, so the reaper always finds it.
+    let key = (&*urb as *const Urb) as usize;
+    // Recorded before the kernel has it, so the reaper always finds it, and
+    // derive the raw pointers after moving `Inflight` into the map so their
+    // provenance remains valid.
     let mut inflight = device.inflight.lock().unwrap_or_else(|e| e.into_inner());
-    let urb_ptr: *mut Urb = &mut *urb;
     inflight.insert(key, Inflight { id, dir_in: endpoint & 0x80 != 0, urb, buffer });
-    if let Err(e) = ioctl(device.file.as_raw_fd(), USBDEVFS_SUBMITURB, urb_ptr) {
+    let entry = inflight.get_mut(&key).unwrap();
+    entry.urb.buffer = entry.buffer.as_mut_ptr().cast();
+    let urb_ptr: *mut Urb = &mut *entry.urb;
+    if let Err(e) = ioctl(fd, USBDEVFS_SUBMITURB, urb_ptr) {
         inflight.remove(&key);
         return Err(format!("NetworkError: {e}"));
     }

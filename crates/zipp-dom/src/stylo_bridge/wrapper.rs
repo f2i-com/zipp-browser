@@ -1,5 +1,5 @@
 use super::convert;
-#[cfg(feature = "grid")]
+#[cfg(any(feature = "block", feature = "grid"))]
 use convert::stylo;
 use std::ops::Deref;
 use style::Atom;

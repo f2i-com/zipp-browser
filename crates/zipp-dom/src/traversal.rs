@@ -246,10 +246,12 @@ impl BaseDocument {
                     continue;
                 }
             }
-            // Continue search from the root
-            else {
+            // Continue search from the root (stop if detached node has no parent and is not root)
+            else if node.id == 0 {
                 look_in_children = true;
                 self.root_node()
+            } else {
+                return None;
             };
 
             if filter(next) {
@@ -321,19 +323,17 @@ impl BaseDocument {
             return Ordering::Greater; // node_b is ancestor of node_a
         }
 
-        // Safety: common_depth must be > 0 here because both chains start from the same
-        // root node (node 0), so they share at least that node. If common_depth were 0,
-        // chain_a[0] != chain_b[0], but both start from root, so this is impossible.
-        debug_assert!(
-            common_depth > 0,
-            "nodes must share a common ancestor (the root)"
-        );
+        if common_depth == 0 {
+            return Ordering::Equal;
+        }
 
         // Compare position among siblings at the divergence point
         let divergent_a = chain_a[common_depth];
         let divergent_b = chain_b[common_depth];
         let parent_id = chain_a[common_depth - 1];
-        let parent = &self.nodes[parent_id];
+        let Some(parent) = self.nodes.get(parent_id) else {
+            return Ordering::Equal;
+        };
 
         for &child_id in &parent.children {
             if child_id == divergent_a {
@@ -353,8 +353,11 @@ impl BaseDocument {
         let mut ancestors = Vec::with_capacity(16);
         let mut current = Some(node_id);
         while let Some(id) = current {
+            let Some(node) = self.nodes.get(id) else {
+                break;
+            };
             ancestors.push(id);
-            current = self.nodes[id].parent;
+            current = node.parent;
         }
         ancestors.reverse();
         ancestors

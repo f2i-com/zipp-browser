@@ -898,14 +898,14 @@ impl ElementCx<'_> {
             let x_offset = -(layout.full_width() / layout.scale() + x_padding);
 
             // Align the marker with the baseline of the first line of text in the list item
-            let y_offset = if let Some(first_text_line) = &self
-                .element
-                .inline_layout_data
-                .as_ref()
-                .and_then(|text_layout| text_layout.layout.lines().next())
-            {
-                (first_text_line.metrics().baseline
-                    - layout.lines().next().unwrap().metrics().baseline)
+            let y_offset = if let (Some(first_text_line), Some(marker_line)) = (
+                self.element
+                    .inline_layout_data
+                    .as_ref()
+                    .and_then(|text_layout| text_layout.layout.lines().next()),
+                layout.lines().next(),
+            ) {
+                (first_text_line.metrics().baseline - marker_line.metrics().baseline)
                     / layout.scale()
             } else {
                 0.0
@@ -1372,7 +1372,8 @@ impl ElementCx<'_> {
             return;
         }
 
-        let Some(grid_info) = &mut *table.computed_grid_info.borrow_mut() else {
+        let grid_info_borrow = table.computed_grid_info.borrow();
+        let Some(grid_info) = grid_info_borrow.as_ref() else {
             return;
         };
         let Some(border_style) = table.border_style.as_deref() else {
@@ -1490,8 +1491,13 @@ impl ElementCx<'_> {
             _ => (thickness * 3.0, thickness),
         };
         let period = dash + gap;
-        // Fit a whole number of periods so both ends land on a dash.
-        let count = ((span + gap) / period).round().max(1.0);
+        if !period.is_finite() || period <= 0.0 || !span.is_finite() || span <= 0.0 {
+            return;
+        }
+        // Fit a whole number of periods so both ends land on a dash (cap to avoid
+        // multi-million-segment BezPath allocations on huge elements).
+        const MAX_DASHES: f64 = 4096.0;
+        let count = ((span + gap) / period).round().clamp(1.0, MAX_DASHES);
         let period = (span + gap) / count;
         let dash = (period - gap).max(thickness * 0.5);
 
@@ -1506,7 +1512,10 @@ impl ElementCx<'_> {
 
         let mut pattern = BezPath::new();
         let mut offset = 0.0;
-        while offset < span - 0.01 {
+        let max_iters = count as usize + 2;
+        let mut iter = 0usize;
+        while offset < span - 0.01 && iter < max_iters {
+            iter += 1;
             let end = (offset + dash).min(span);
             let r = match edge {
                 Edge::Top => Rect::new(bb.x0 + offset, bb.y0, bb.x0 + end, bb.y0 + depth),
@@ -1515,7 +1524,11 @@ impl ElementCx<'_> {
                 Edge::Right => Rect::new(bb.x1 - depth, bb.y0 + offset, bb.x1, bb.y0 + end),
             };
             pattern.extend(kurbo::Shape::path_elements(&r, 0.1));
-            offset += period;
+            let next = offset + period;
+            if next <= offset {
+                break;
+            }
+            offset = next;
         }
 
         let mut clip = self.frame.border_edge_shape(edge);

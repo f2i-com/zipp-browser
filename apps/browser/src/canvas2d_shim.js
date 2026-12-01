@@ -135,6 +135,7 @@ var CanvasRenderingContext2D, CanvasGradient, CanvasPattern, Path2D, ImageData;
   P._pixels = function () {
     this._room(this.canvas.width * this.canvas.height * 4);
     var r = this._ask(["pixels"]);
+    if (!r) return { width: 0, height: 0, data: new Uint8Array(0) };
     return { width: r[0], height: r[1], data: new Uint8Array(__zippHostBytes.subarray(0, r[2])) };
   };
 
@@ -350,6 +351,7 @@ var CanvasRenderingContext2D, CanvasGradient, CanvasPattern, Path2D, ImageData;
     if (h < 0) { y += h; h = -h; }
     this._room(w * h * 4);
     var r = this._ask(["getImageData", x | 0, y | 0, w, h]);
+    if (!r) return new ImageData(w, h);
     return new ImageData(new Uint8ClampedArray(__zippHostBytes.subarray(0, r[2])), r[0], r[1]);
   };
   P.putImageData = function (data, dx, dy, rx, ry, rw, rh) {
@@ -366,11 +368,20 @@ var CanvasRenderingContext2D, CanvasGradient, CanvasPattern, Path2D, ImageData;
     if (!(ctx instanceof CanvasRenderingContext2D)) return "data:,";
     return ctx._ask(["toDataURL"]) || "data:,";
   };
-  Element.prototype.toBlob = function (callback) {
+  Element.prototype.toBlob = function (callback, type) {
+    var mime = type ? String(type) : "image/png";
     var url = this.toDataURL();
-    var blob = new Blob([url]);
+    var comma = url.indexOf(",");
+    var bytes = new Uint8Array(0);
+    if (comma >= 0 && url.slice(0, comma).indexOf(";base64") >= 0) {
+      try {
+        var bin = atob(url.slice(comma + 1));
+        bytes = new Uint8Array(bin.length);
+        for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      } catch (e) {}
+    }
+    var blob = new Blob([bytes], { type: mime });
     blob._url = url;
-    blob.type = "image/png";
     setTimeout(function () { callback(blob); }, 0);
   };
 

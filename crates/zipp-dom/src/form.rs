@@ -68,6 +68,8 @@ impl BaseDocument {
 
         if let Some(final_owner_id) = final_owner_id {
             self.controls_to_form.insert(node_id, final_owner_id);
+        } else {
+            self.controls_to_form.remove(&node_id);
         }
     }
 
@@ -83,7 +85,9 @@ impl BaseDocument {
     ///
     /// <https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#form-submission-algorithm>
     pub fn submit_form(&self, node_id: usize, submitter_id: usize) {
-        let node = &self.nodes[node_id];
+        let Some(node) = self.nodes.get(node_id) else {
+            return;
+        };
         let Some(element) = node.element_data() else {
             return;
         };
@@ -109,7 +113,9 @@ impl BaseDocument {
         )
         .unwrap_or_default();
 
-        let mut parsed_action = self.resolve_url(action);
+        let Some(mut parsed_action) = self.try_resolve_url(action) else {
+            return;
+        };
 
         let scheme = parsed_action.scheme();
 

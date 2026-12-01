@@ -64,12 +64,14 @@ static ROTATION_PANEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8
 type RotationCallback = Box<dyn Fn(u8, (u32, u32)) + Send + Sync>;
 
 extern "C" fn on_exit_signal(_sig: libc::c_int) {
+    let saved_errno = unsafe { *libc::__errno_location() };
     EXIT_REQUESTED.store(true, Ordering::Release);
     let fd = WAKE_FD.load(Ordering::Acquire);
     if fd >= 0 {
         let one: u64 = 1;
         unsafe { libc::write(fd, (&one as *const u64).cast(), 8) };
     }
+    unsafe { *libc::__errno_location() = saved_errno };
 }
 
 fn install_exit_signals() {
@@ -266,7 +268,11 @@ impl EventLoop {
             }
             OwnedFd::from_raw_fd(fd)
         };
-        let scale_factor = std::env::var("ZIPP_KMS_SCALE").ok().and_then(|s| s.parse().ok()).unwrap_or(1.0);
+        let scale_factor = std::env::var("ZIPP_KMS_SCALE")
+            .ok()
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && (0.25..=8.0).contains(v))
+            .unwrap_or(1.0);
         let dark = std::env::var("ZIPP_COLOR_SCHEME").is_ok_and(|s| s.eq_ignore_ascii_case("dark"));
         let shared = Arc::new(Shared {
             display,
@@ -447,10 +453,11 @@ impl EventLoop {
             if asked != 255 && let Some(id) = target.window.get() {
                 let display = &shared.display;
                 let rotation = if asked == 4 { display.panel_rotation() } else { asked };
+                let was_visible = display.pointer_visible();
                 display.set_rotation(rotation);
                 ROTATION_NOW.store(rotation, Ordering::Relaxed);
                 self.input.set_screen(display.visible_size(), display.panel_size(), rotation);
-                if !self.input.touched && display.pointer_visible() {
+                if !self.input.touched && was_visible {
                     display.pointer_moved(self.input.pointer.0 as i32, self.input.pointer.1 as i32);
                 }
                 if let Some(f) = ON_ROTATION.get() {
@@ -465,26 +472,26 @@ impl EventLoop {
 
             // A new size for the screen: its mode, then the window's.
             let wanted = shared.pending_size.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let (Some((w, h)), Some(id)) = (wanted, target.window.get())
-                && shared.display.panel_size() != (w, h)
-            {
-                let (w, h) = (w.clamp(640, 7680), h.clamp(400, 4320));
-                match shared.display.set_size(w, h) {
-                    Ok(()) => {
-                        let display = &shared.display;
-                        self.input.set_screen(display.visible_size(), display.panel_size(), display.rotation());
-                        if !self.input.touched && display.pointer_visible() {
-                            display.pointer_moved(self.input.pointer.0 as i32, self.input.pointer.1 as i32);
+            if let (Some((raw_w, raw_h)), Some(id)) = (wanted, target.window.get()) {
+                let (w, h) = (raw_w.clamp(640, 7680), raw_h.clamp(400, 4320));
+                if shared.display.panel_size() != (w, h) {
+                    match shared.display.set_size(w, h) {
+                        Ok(()) => {
+                            let display = &shared.display;
+                            self.input.set_screen(display.visible_size(), display.panel_size(), display.rotation());
+                            if !self.input.touched && display.pointer_visible() {
+                                display.pointer_moved(self.input.pointer.0 as i32, self.input.pointer.1 as i32);
+                            }
+                            if let Some(f) = ON_ROTATION.get() {
+                                f(display.rotation(), display.buffer_size());
+                            }
+                            let (dw, dh) = shared.display.size();
+                            app.window_event(target, id, WindowEvent::SurfaceResized(dpi::PhysicalSize::new(dw, dh)));
+                            shared.redraw.store(true, Ordering::Release);
+                            flip_due = None;
                         }
-                        if let Some(f) = ON_ROTATION.get() {
-                            f(display.rotation(), display.buffer_size());
-                        }
-                        let (dw, dh) = shared.display.size();
-                        app.window_event(target, id, WindowEvent::SurfaceResized(dpi::PhysicalSize::new(dw, dh)));
-                        shared.redraw.store(true, Ordering::Release);
-                        flip_due = None;
+                        Err(e) => eprintln!("[kms] {w}x{h}: {e}"),
                     }
-                    Err(e) => eprintln!("[kms] {w}x{h}: {e}"),
                 }
             }
 

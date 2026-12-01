@@ -187,10 +187,10 @@
   function value(e) { return C.back((e.r || e).v); }
 
   // --- Databases --------------------------------------------------------------
-  var dbs = {}; // name -> the database's live state, shared by its connections
+  var dbs = Object.create(null); // name -> the database's live state, shared by its connections
 
   function newStore(name, keyPath, autoIncrement) {
-    return { name: name, keyPath: keyPath, autoIncrement: autoIncrement, gen: 1, recs: [], indexes: {} };
+    return { name: name, keyPath: keyPath, autoIncrement: autoIncrement, gen: 1, recs: [], indexes: Object.create(null) };
   }
   // The index keys of a value, for every index of a store: `{name: [keys]}`.
   function indexKeys(index, val) {
@@ -208,7 +208,7 @@
     return out;
   }
   function allIndexKeys(store, val) {
-    var x = {};
+    var x = Object.create(null);
     for (var n in store.indexes) x[n] = indexKeys(store.indexes[n], val);
     return x;
   }
@@ -242,7 +242,7 @@
     for (var i = 0; i < names.length; i++) { var d = s.indexes[names[i]]; ix.push([d.name, d.keyPath, d.unique, d.multiEntry]); }
     var r = new Array(s.recs.length);
     for (var j = 0; j < s.recs.length; j++) {
-      var rec = s.recs[j], x = {};
+      var rec = s.recs[j], x = Object.create(null);
       for (var n in rec.x) x[n] = rec.x[n].map(function (k) { return C.out(k); });
       r[j] = [C.out(rec.k), rec.v, x];
     }
@@ -256,7 +256,7 @@
       s.indexes[d[0]] = { name: d[0], keyPath: d[1], unique: d[2], multiEntry: d[3], ents: [] };
     }
     for (var j = 0; j < o.r.length; j++) {
-      var k = C.back(o.r[j][0]), x = {};
+      var k = C.back(o.r[j][0]), x = Object.create(null);
       for (var n in o.r[j][2]) x[n] = o.r[j][2][n].map(function (t) { return C.back(t); });
       s.recs.push({ k: k, p: k, v: o.r[j][1], x: x });
     }
@@ -273,7 +273,7 @@
   function loadDb(name) {
     var db = dbs[name];
     if (db) return db;
-    db = dbs[name] = { name: name, version: 0, stores: {}, conns: [], saved: { version: 0, stores: {} } };
+    db = dbs[name] = { name: name, version: 0, stores: Object.create(null), conns: [], saved: { version: 0, stores: Object.create(null) } };
     var text = hostRead(name);
     if (text) {
       try {
@@ -305,7 +305,7 @@
   function restoreDb(db, changed, schema) {
     if (schema) {
       db.version = db.saved.version;
-      db.stores = {};
+      db.stores = Object.create(null);
       for (var n in db.saved.stores) db.stores[n] = decodeStore(n, db.saved.stores[n]);
       return;
     }
@@ -324,7 +324,7 @@
   class Target {
     addEventListener(type, fn) {
       if (!fn) return;
-      var m = this.__l || (this.__l = {}), list = m[type] || (m[type] = []);
+      var m = this.__l || (this.__l = Object.create(null)), list = m[type] || (m[type] = []);
       if (list.indexOf(fn) < 0) list.push(fn);
     }
     removeEventListener(type, fn) {
@@ -525,7 +525,7 @@
       this.db = conn; this.mode = mode; this.error = null;
       this.durability = (options && options.durability) || "default";
       this.oncomplete = null; this.onerror = null; this.onabort = null;
-      this._names = storeNames.slice(); this._reqs = []; this._changed = {}; this._stores = {};
+      this._names = storeNames.slice(); this._reqs = []; this._changed = Object.create(null); this._stores = Object.create(null);
       this._done = false; this._timer = 0; this._commitAsked = false; this._open = null;
     }
     get objectStoreNames() { return names(this._names); }
@@ -594,7 +594,7 @@
   }
 
   class IDBObjectStore extends Source {
-    constructor(tx, name) { super(); this.transaction = tx; this._name = name; this._indexes = {}; }
+    constructor(tx, name) { super(); this.transaction = tx; this._name = name; this._indexes = Object.create(null); }
     _s() {
       var s = this.transaction.db._db.stores[this._name];
       if (!s) throw err("InvalidStateError", "The object store has been deleted.");
@@ -840,7 +840,7 @@
       return req;
     }
     databases() {
-      var out = [], seen = {};
+      var out = [], seen = Object.create(null);
       var stored = hostNames();
       for (var i = 0; i < stored.length; i++) seen[stored[i]] = true;
       for (var n in dbs) seen[n] = true;

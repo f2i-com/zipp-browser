@@ -305,7 +305,7 @@ impl<'a> TNode for DomNode<'a> {
 
 #[inline]
     fn owner_doc(&self) -> Self::ConcreteDocument {
-        self.with(1)
+        self.with(0)
     }
 
 #[inline]
@@ -467,27 +467,60 @@ impl selectors::Element for DomNode<'_> {
             AttrSelectorOperation::Exists => true,
             AttrSelectorOperation::WithValue {
                 operator,
-                case_sensitivity: _,
+                case_sensitivity,
                 value,
             } => {
                 let value = value.as_ref();
+                let ascii_ci = matches!(case_sensitivity, selectors::attr::CaseSensitivity::AsciiCaseInsensitive);
+                let eq = |a: &str, b: &str| {
+                    if ascii_ci {
+                        a.eq_ignore_ascii_case(b)
+                    } else {
+                        a == b
+                    }
+                };
 
-                // TODO: case sensitivity
                 match operator {
-                    AttrSelectorOperator::Equal => attr_value == value,
-                    AttrSelectorOperator::Includes => attr_value
-                        .split_ascii_whitespace()
-                        .any(|word| word == value),
+                    AttrSelectorOperator::Equal => eq(attr_value, value),
+                    AttrSelectorOperator::Includes => {
+                        !value.is_empty()
+                            && attr_value.split_ascii_whitespace().any(|word| eq(word, value))
+                    }
                     AttrSelectorOperator::DashMatch => {
                         // Represents elements with an attribute name of attr whose value can be exactly value
                         // or can begin with value immediately followed by a hyphen, - (U+002D)
-                        attr_value.starts_with(value)
+                        attr_value.len() >= value.len()
+                            && attr_value
+                                .get(..value.len())
+                                .is_some_and(|prefix| eq(prefix, value))
                             && (attr_value.len() == value.len()
                                 || attr_value.as_bytes().get(value.len()) == Some(&b'-'))
                     }
-                    AttrSelectorOperator::Prefix => attr_value.starts_with(value),
-                    AttrSelectorOperator::Substring => attr_value.contains(value),
-                    AttrSelectorOperator::Suffix => attr_value.ends_with(value),
+                    AttrSelectorOperator::Prefix => {
+                        !value.is_empty()
+                            && attr_value
+                                .get(..value.len())
+                                .is_some_and(|prefix| eq(prefix, value))
+                    }
+                    AttrSelectorOperator::Substring => {
+                        if value.is_empty() {
+                            false
+                        } else if ascii_ci {
+                            attr_value
+                                .as_bytes()
+                                .windows(value.len())
+                                .any(|w| w.eq_ignore_ascii_case(value.as_bytes()))
+                        } else {
+                            attr_value.contains(value)
+                        }
+                    }
+                    AttrSelectorOperator::Suffix => {
+                        !value.is_empty()
+                            && attr_value.len() >= value.len()
+                            && attr_value
+                                .get(attr_value.len() - value.len()..)
+                                .is_some_and(|suffix| eq(suffix, value))
+                    }
                 }
             }
         }
@@ -576,17 +609,14 @@ impl selectors::Element for DomNode<'_> {
         // Handle flags that apply to the element.
         let self_flags = flags.for_self();
         if !self_flags.is_empty() {
-            self.selector_flags
-                .set(self.selector_flags.get() | self_flags);
+            self.selector_flags.insert(self_flags);
         }
 
         // Handle flags that apply to the parent.
         let parent_flags = flags.for_parent();
         if !parent_flags.is_empty() {
             if let Some(parent) = self.parent_node() {
-                parent
-                    .selector_flags
-                    .set(parent.selector_flags.get() | parent_flags);
+                parent.selector_flags.insert(parent_flags);
             }
         }
     }
@@ -960,15 +990,15 @@ impl<'a> TElement for DomNode<'a> {
         };
 
         fn parse_color_attr(value: &str) -> Option<(u8, u8, u8, f32)> {
-            if !value.starts_with('#') {
+            let value = value.trim().strip_prefix('#')?;
+            if !value.is_ascii() {
                 return None;
             }
 
-            let value = &value[1..];
             if value.len() == 3 {
-                let r = u8::from_str_radix(&value[0..1], 16).ok()?;
-                let g = u8::from_str_radix(&value[1..2], 16).ok()?;
-                let b = u8::from_str_radix(&value[2..3], 16).ok()?;
+                let r = u8::from_str_radix(&value[0..1], 16).ok()? * 17;
+                let g = u8::from_str_radix(&value[1..2], 16).ok()? * 17;
+                let b = u8::from_str_radix(&value[2..3], 16).ok()? * 17;
                 return Some((r, g, b, 1.0));
             }
 
@@ -987,19 +1017,31 @@ impl<'a> TElement for DomNode<'a> {
             filter_fn: impl FnOnce(&f32) -> bool,
         ) -> Option<style::values::specified::LengthPercentage> {
             use style::values::specified::{AbsoluteLength, LengthPercentage, NoCalcLength};
+            let value = value.trim();
             if let Some(value) = value.strip_suffix("px") {
-                let val: f32 = value.parse().ok()?;
+                let val: f32 = value
+                    .trim()
+                    .parse()
+                    .ok()
+                    .filter(|v: &f32| v.is_finite() && *v >= 0.0 && filter_fn(v))?;
                 return Some(LengthPercentage::Length(NoCalcLength::Absolute(
                     AbsoluteLength::Px(val),
                 )));
             }
 
-            if let Some(value) = value.strip_suffix("%") {
-                let val: f32 = value.parse().ok()?;
+            if let Some(value) = value.strip_suffix('%') {
+                let val: f32 = value
+                    .trim()
+                    .parse()
+                    .ok()
+                    .filter(|v: &f32| v.is_finite() && *v >= 0.0 && filter_fn(v))?;
                 return Some(LengthPercentage::Percentage(Percentage(val / 100.0)));
             }
 
-            let val: f32 = value.parse().ok().filter(filter_fn)?;
+            let val: f32 = value
+                .parse()
+                .ok()
+                .filter(|v: &f32| v.is_finite() && *v >= 0.0 && filter_fn(v))?;
             Some(LengthPercentage::Length(NoCalcLength::Absolute(
                 AbsoluteLength::Px(val),
             )))
@@ -1105,7 +1147,7 @@ impl<'a> TElement for DomNode<'a> {
     where
         F: FnMut(&AtomIdent),
     {
-        todo!()
+        // Custom states (`:state(...)`) are not yet populated on elements.
     }
 
 #[inline]

@@ -168,7 +168,7 @@ impl<'m, 'doc> DocumentHtmlParser<'m, 'doc> {
         let fragment_root_id = mutr.last_child_id(0).unwrap();
         let child_ids = mutr.child_ids(fragment_root_id);
         mutr.append_children(element_id, &child_ids);
-        mutr.remove_node(fragment_root_id);
+        mutr.remove_and_drop_node(fragment_root_id);
     }
 }
 

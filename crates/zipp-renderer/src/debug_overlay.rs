@@ -15,7 +15,9 @@ pub(crate) fn render_debug_overlay(
     initial_y: f64,
 ) {
     let viewport_scroll = dom.as_ref().viewport_scroll();
-    let mut node = &dom.as_ref().tree()[node_id];
+    let Some(mut node) = dom.as_ref().get_node(node_id) else {
+        return;
+    };
 
     let taffy::Layout {
         size,
@@ -40,7 +42,10 @@ pub(crate) fn render_debug_overlay(
     let mut abs_x = x;
     let mut abs_y = y;
     while let Some(parent_id) = node.layout_parent.get() {
-        node = &dom.as_ref().tree()[parent_id];
+        let Some(parent) = dom.as_ref().get_node(parent_id) else {
+            break;
+        };
+        node = parent;
         let taffy::Point { x, y } = node.final_layout.location;
         abs_x += x - node.scroll_offset.x as f32;
         abs_y += y - node.scroll_offset.y as f32;

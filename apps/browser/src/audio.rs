@@ -45,36 +45,70 @@ struct Output {
 }
 
 static OUTPUT: OnceLock<Arc<Output>> = OnceLock::new();
-static DECODED: Mutex<Option<HashMap<u32, Decoded>>> = Mutex::new(None);
+static DECODED: Mutex<Option<HashMap<(u64, u32), Decoded>>> = Mutex::new(None);
 static NEXT_DECODED: AtomicU64 = AtomicU64::new(1);
+
+const MAX_DECODED_ENTRIES: usize = 64;
+/// Maximum total planar decoded samples retained across pending `decodeAudioData` buffers (~10 min stereo @ 48 kHz).
+const MAX_DECODED_TOTAL_SAMPLES: usize = 48_000 * 60 * 10 * 2;
 
 struct Decoded {
     rate: u32,
     channels: Vec<Vec<f32>>,
 }
 
+impl Decoded {
+    fn sample_count(&self) -> usize {
+        self.channels.iter().map(Vec::len).sum()
+    }
+}
+
+/// Release any unconsumed decoded audio buffers owned by a departing document scope.
+pub(crate) fn drop_scope(scope: u64) {
+    if scope == 0 {
+        return;
+    }
+    if let Some(map) = DECODED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        map.retain(|(s, _), _| *s != scope);
+    }
+}
+
+#[inline]
+fn sanitize_sample(s: f32) -> f32 {
+    if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 }
+}
+
 /// `__zippHostCall("audio", op, ...)`.
 pub(crate) fn host_call(ctx: &mut dyn HostCtx, args: &[String]) -> Result<String, String> {
     let arg = |i: usize| args.get(i).map(String::as_str).unwrap_or_default();
     let num = |i: usize| arg(i).parse::<usize>().map_err(|_| format!("Error: audio: argument {i} is not a number"));
+    let scope = crate::async_fetch::current_scope();
     match arg(0) {
         "open" => Ok(format!("{{\"sampleRate\":{}}}", output().rate)),
         "write" => {
             let bytes = page_bytes(ctx, num(1)?)?;
             let out = output();
             let mut queue = out.queue.lock().unwrap_or_else(|e| e.into_inner());
-            let incoming = bytes.len() / 4;
-            if queue.len() + incoming > MAX_QUEUE_SAMPLES {
-                let drop_n = ((queue.len() + incoming - MAX_QUEUE_SAMPLES).min(queue.len())) & !1;
+            // Keep interleaved stereo framing even and bound a single write to MAX_QUEUE_SAMPLES.
+            let incoming = (bytes.len() / 4) & !1;
+            let keep = incoming.min(MAX_QUEUE_SAMPLES);
+            let skip_samples = incoming - keep;
+            if queue.len() + keep > MAX_QUEUE_SAMPLES {
+                let drop_n = ((queue.len() + keep - MAX_QUEUE_SAMPLES).min(queue.len())) & !1;
                 queue.drain(..drop_n);
             }
-            queue.extend(bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])));
+            let slice = &bytes[skip_samples * 4..(skip_samples + keep) * 4];
+            queue.extend(slice.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])));
             Ok(String::new())
         }
         "time" => Ok(output().played.load(Ordering::Acquire).to_string()),
         "decode" => {
-            let bytes = page_bytes(ctx, num(1)?)?.to_vec();
+            let bytes = page_bytes(ctx, num(1)?)?;
             let decoded = decode(bytes)?;
+            let new_samples = decoded.sample_count();
+            if new_samples > MAX_DECODED_TOTAL_SAMPLES {
+                return Err("QuotaExceededError: decoded audio exceeds buffer limit".into());
+            }
             let id = NEXT_DECODED.fetch_add(1, Ordering::Relaxed) as u32;
             let info = format!(
                 "{{\"id\":{id},\"sampleRate\":{},\"channels\":{},\"frames\":{}}}",
@@ -82,7 +116,27 @@ pub(crate) fn host_call(ctx: &mut dyn HostCtx, args: &[String]) -> Result<String
                 decoded.channels.len(),
                 decoded.channels.first().map_or(0, Vec::len)
             );
-            DECODED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(id, decoded);
+            let mut guard = DECODED.lock().unwrap_or_else(|e| e.into_inner());
+            let map = guard.get_or_insert_with(HashMap::new);
+            let mut total_samples: usize = map.values().map(Decoded::sample_count).sum();
+            while !map.is_empty()
+                && (map.len() >= MAX_DECODED_ENTRIES
+                    || total_samples.saturating_add(new_samples) > MAX_DECODED_TOTAL_SAMPLES)
+            {
+                let victim = map
+                    .keys()
+                    .find(|(s, _)| *s != scope)
+                    .or_else(|| map.keys().next())
+                    .copied();
+                if let Some(k) = victim {
+                    if let Some(removed) = map.remove(&k) {
+                        total_samples = total_samples.saturating_sub(removed.sample_count());
+                    }
+                } else {
+                    break;
+                }
+            }
+            map.insert((scope, id), decoded);
             Ok(info)
         }
         // The decoded samples, planar, into the page's bytes (sized for them).
@@ -92,11 +146,18 @@ pub(crate) fn host_call(ctx: &mut dyn HostCtx, args: &[String]) -> Result<String
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .as_mut()
-                .and_then(|d| d.remove(&id))
+                .and_then(|d| d.remove(&(scope, id)))
                 .ok_or("Error: audio: no such decoded file")?;
+            let needed: usize = decoded
+                .channels
+                .iter()
+                .try_fold(0usize, |acc, c| c.len().checked_mul(4).and_then(|n| acc.checked_add(n)))
+                .ok_or("Error: audio: sample buffer size overflow")?;
+            if needed == 0 {
+                return Ok(String::new());
+            }
             let (addr, count, kind) = ctx.typed_array_region("__zippHostBytes")?;
-            let needed: usize = decoded.channels.iter().map(|c| c.len() * 4).sum();
-            if kind != 1 || count < needed {
+            if kind != 1 || count < needed || addr == 0 {
                 return Err("Error: audio: __zippHostBytes is too small for the samples".into());
             }
             // SAFETY: the engine pinned `count` bytes at `addr` for this call.
@@ -110,18 +171,17 @@ pub(crate) fn host_call(ctx: &mut dyn HostCtx, args: &[String]) -> Result<String
     }
 }
 
-/// The first `len` bytes of the page's `__zippHostBytes`.
-fn page_bytes(ctx: &mut dyn HostCtx, len: usize) -> Result<&'static [u8], String> {
+/// Copy the first `len` bytes of the page's `__zippHostBytes` into an owned buffer.
+fn page_bytes(ctx: &mut dyn HostCtx, len: usize) -> Result<Vec<u8>, String> {
     if len == 0 {
-        return Ok(&[]);
+        return Ok(Vec::new());
     }
     let (addr, count, kind) = ctx.typed_array_region("__zippHostBytes")?;
-    if kind != 1 || count < len {
+    if kind != 1 || count < len || addr == 0 {
         return Err("Error: audio: __zippHostBytes does not hold the bytes".into());
     }
-    // SAFETY: the engine pinned `count` bytes at `addr` for this call, and
-    // the slice does not outlive it.
-    Ok(unsafe { std::slice::from_raw_parts(addr as *const u8, len) })
+    // SAFETY: the engine pinned `count` bytes at `addr` for this call.
+    Ok(unsafe { std::slice::from_raw_parts(addr as *const u8, len) }.to_vec())
 }
 
 /// The output, opened on first use.
@@ -161,7 +221,7 @@ fn next_period(out: &Output, buf: &mut [f32]) {
     let mut queue = out.queue.lock().unwrap_or_else(|e| e.into_inner());
     for sample in buf.iter_mut() {
         let s = queue.pop_front().unwrap_or(0.0);
-        *sample = if muted { 0.0 } else { s.clamp(-1.0, 1.0) };
+        *sample = if muted { 0.0 } else { sanitize_sample(s) };
     }
 }
 
@@ -503,57 +563,80 @@ mod wasapi_out {
             if avail > 0 {
                 match unsafe { render.GetBuffer(avail) } {
                     Ok(ptr) => {
+                        if ptr.is_null() {
+                            let _ = unsafe { render.ReleaseBuffer(0, 0) };
+                            std::thread::sleep(Duration::from_millis(5));
+                            continue;
+                        }
                         let muted = is_muted();
                         let mut queue = out.queue.lock().unwrap_or_else(|e| e.into_inner());
                         let frames = avail as usize;
                         if is_float && bits_per_sample == 32 {
-                            let dst = unsafe { std::slice::from_raw_parts_mut(ptr as *mut f32, frames * channels) };
+                            let dst = unsafe { std::slice::from_raw_parts_mut(ptr, frames * channels * 4) };
                             for f in 0..frames {
                                 let l = queue.pop_front().unwrap_or(0.0);
                                 let r = queue.pop_front().unwrap_or(0.0);
-                                let (l, r) = if muted { (0.0, 0.0) } else { (l.clamp(-1.0, 1.0), r.clamp(-1.0, 1.0)) };
+                                let (l, r) = if muted {
+                                    (0.0, 0.0)
+                                } else {
+                                    (super::sanitize_sample(l), super::sanitize_sample(r))
+                                };
                                 let base = f * channels;
                                 if channels == 1 {
-                                    dst[base] = (l + r) * 0.5;
+                                    dst[base * 4..base * 4 + 4].copy_from_slice(&((l + r) * 0.5).to_ne_bytes());
                                 } else {
-                                    dst[base] = l;
-                                    dst[base + 1] = r;
+                                    dst[base * 4..base * 4 + 4].copy_from_slice(&l.to_ne_bytes());
+                                    dst[(base + 1) * 4..(base + 1) * 4 + 4].copy_from_slice(&r.to_ne_bytes());
                                     for ch in 2..channels {
-                                        dst[base + ch] = 0.0;
+                                        dst[(base + ch) * 4..(base + ch) * 4 + 4].copy_from_slice(&0.0f32.to_ne_bytes());
                                     }
                                 }
                             }
                         } else if bits_per_sample == 16 {
-                            let dst = unsafe { std::slice::from_raw_parts_mut(ptr as *mut i16, frames * channels) };
+                            let dst = unsafe { std::slice::from_raw_parts_mut(ptr, frames * channels * 2) };
                             for f in 0..frames {
                                 let l = queue.pop_front().unwrap_or(0.0);
                                 let r = queue.pop_front().unwrap_or(0.0);
-                                let (l, r) = if muted { (0.0, 0.0) } else { (l.clamp(-1.0, 1.0), r.clamp(-1.0, 1.0)) };
+                                let (l, r) = if muted {
+                                    (0.0, 0.0)
+                                } else {
+                                    (super::sanitize_sample(l), super::sanitize_sample(r))
+                                };
                                 let base = f * channels;
                                 if channels == 1 {
-                                    dst[base] = (((l + r) * 0.5) * 32767.0) as i16;
+                                    let s = (((l + r) * 0.5) * 32767.0) as i16;
+                                    dst[base * 2..base * 2 + 2].copy_from_slice(&s.to_ne_bytes());
                                 } else {
-                                    dst[base] = (l * 32767.0) as i16;
-                                    dst[base + 1] = (r * 32767.0) as i16;
+                                    let ls = (l * 32767.0) as i16;
+                                    let rs = (r * 32767.0) as i16;
+                                    dst[base * 2..base * 2 + 2].copy_from_slice(&ls.to_ne_bytes());
+                                    dst[(base + 1) * 2..(base + 1) * 2 + 2].copy_from_slice(&rs.to_ne_bytes());
                                     for ch in 2..channels {
-                                        dst[base + ch] = 0;
+                                        dst[(base + ch) * 2..(base + ch) * 2 + 2].copy_from_slice(&0i16.to_ne_bytes());
                                     }
                                 }
                             }
                         } else if bits_per_sample == 32 {
-                            let dst = unsafe { std::slice::from_raw_parts_mut(ptr as *mut i32, frames * channels) };
+                            let dst = unsafe { std::slice::from_raw_parts_mut(ptr, frames * channels * 4) };
                             for f in 0..frames {
                                 let l = queue.pop_front().unwrap_or(0.0);
                                 let r = queue.pop_front().unwrap_or(0.0);
-                                let (l, r) = if muted { (0.0, 0.0) } else { (l.clamp(-1.0, 1.0), r.clamp(-1.0, 1.0)) };
+                                let (l, r) = if muted {
+                                    (0.0, 0.0)
+                                } else {
+                                    (super::sanitize_sample(l), super::sanitize_sample(r))
+                                };
                                 let base = f * channels;
                                 if channels == 1 {
-                                    dst[base] = (((l + r) * 0.5) * 2_147_483_647.0) as i32;
+                                    let s = (((l + r) * 0.5) * 2_147_483_647.0) as i32;
+                                    dst[base * 4..base * 4 + 4].copy_from_slice(&s.to_ne_bytes());
                                 } else {
-                                    dst[base] = (l * 2_147_483_647.0) as i32;
-                                    dst[base + 1] = (r * 2_147_483_647.0) as i32;
+                                    let ls = (l * 2_147_483_647.0) as i32;
+                                    let rs = (r * 2_147_483_647.0) as i32;
+                                    dst[base * 4..base * 4 + 4].copy_from_slice(&ls.to_ne_bytes());
+                                    dst[(base + 1) * 4..(base + 1) * 4 + 4].copy_from_slice(&rs.to_ne_bytes());
                                     for ch in 2..channels {
-                                        dst[base + ch] = 0;
+                                        dst[(base + ch) * 4..(base + ch) * 4 + 4].copy_from_slice(&0i32.to_ne_bytes());
                                     }
                                 }
                             }

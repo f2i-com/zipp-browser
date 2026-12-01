@@ -19,10 +19,158 @@ use zipp_vm::embed::{HostCtx, JsValue, ScriptState};
 use zipp_vm::frontend::{compile_source, Frontend};
 
 use crate::backend::{BackendHttpRequest, LocalContainerBackend};
-use crate::bundle::{resolve_vfs_url, SoftnBundle, VIRTUAL_ORIGIN};
+use crate::bundle::{resolve_vfs_url, strip_virtual_origin, SoftnBundle, VIRTUAL_ORIGIN};
 use crate::http_cache::{CacheLookup, MobileCookieJar, MobileHttpCache};
 use crate::{canvas, canvas2d, esm, html_seed, http_cache};
 use crate::sql::{RequestSqlBridge, SqlStorage};
+
+const MAX_HTTP_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_HTTP_REDIRECTS: usize = 5;
+const MAX_WALK_DEPTH: usize = 512;
+
+static HTTP_AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
+    let cfg = ureq::Agent::config_builder()
+        .timeout_connect(Some(std::time::Duration::from_secs(15)))
+        .timeout_global(Some(std::time::Duration::from_secs(60)))
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .build();
+    ureq::Agent::new_with_config(cfg)
+});
+
+fn clamp_scale(scale: f32) -> f32 {
+    if scale.is_finite() {
+        scale.clamp(0.5, 8.0)
+    } else {
+        1.0
+    }
+}
+
+struct ExternalHttpResponse {
+    final_url: String,
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+/// Perform an external HTTP/HTTPS request with manual redirect handling so
+/// `permission.json` `net.allowed_hosts` / SSRF rules are re-validated on
+/// every redirect hop and cross-origin `Authorization` headers are stripped.
+#[allow(clippy::too_many_arguments)]
+fn execute_external_http(
+    bundle: &SoftnBundle,
+    cookies: &MobileCookieJar,
+    method: &str,
+    initial_url: &str,
+    req_headers: &[(String, String)],
+    req_body: &[u8],
+    send_cookies: bool,
+    etag: Option<&str>,
+    last_modified: Option<&str>,
+) -> Result<ExternalHttpResponse, String> {
+    let mut cur_url = initial_url.to_string();
+    let mut cur_method = method.to_ascii_uppercase();
+    let mut cur_body = req_body.to_vec();
+    let mut cur_headers = req_headers.to_vec();
+    let initial_origin = url::Url::parse(initial_url).ok().map(|u| u.origin());
+
+    for hop in 0..=MAX_HTTP_REDIRECTS {
+        bundle.check_net_url(&cur_url)?;
+        let parsed = url::Url::parse(&cur_url).map_err(|e| format!("Invalid URL: {e}"))?;
+        let cross_origin = initial_origin
+            .as_ref()
+            .is_some_and(|orig| *orig != parsed.origin());
+
+        let cookie_val = if send_cookies {
+            cookies.cookie_header(&parsed)
+        } else {
+            None
+        };
+
+        macro_rules! build_req {
+            ($req:expr) => {{
+                let mut r = $req;
+                for (k, v) in &cur_headers {
+                    if cross_origin && k.eq_ignore_ascii_case("authorization") {
+                        continue;
+                    }
+                    if k.eq_ignore_ascii_case("cookie") {
+                        continue;
+                    }
+                    r = r.header(k.as_str(), v.as_str());
+                }
+                if let Some(ref c) = cookie_val {
+                    r = r.header("Cookie", c.as_str());
+                }
+                if hop == 0 {
+                    if let Some(e) = etag {
+                        r = r.header("If-None-Match", e);
+                    }
+                    if let Some(lm) = last_modified {
+                        r = r.header("If-Modified-Since", lm);
+                    }
+                }
+                r
+            }};
+        }
+
+        let resp_res = match cur_method.as_str() {
+            "POST" => build_req!(HTTP_AGENT.post(&cur_url)).send(&cur_body[..]),
+            "PUT" => build_req!(HTTP_AGENT.put(&cur_url)).send(&cur_body[..]),
+            "PATCH" => build_req!(HTTP_AGENT.patch(&cur_url)).send(&cur_body[..]),
+            "DELETE" => build_req!(HTTP_AGENT.delete(&cur_url)).call(),
+            "HEAD" => build_req!(HTTP_AGENT.head(&cur_url)).call(),
+            _ => build_req!(HTTP_AGENT.get(&cur_url)).call(),
+        };
+        let resp = resp_res.map_err(|e| format!("Network error: {e}"))?;
+        let status = resp.status().as_u16();
+        let resp_hdrs = collect_ureq_headers(&resp);
+        store_set_cookies(cookies, &cur_url, &resp_hdrs);
+
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            let loc = resp_hdrs
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("location"))
+                .map(|(_, v)| v.as_str());
+            if let Some(loc) = loc {
+                if hop >= MAX_HTTP_REDIRECTS {
+                    return Err("Too many HTTP redirects".into());
+                }
+                let next_url = parsed
+                    .join(loc)
+                    .map_err(|e| format!("Invalid redirect URL: {e}"))?
+                    .to_string();
+                if status == 303 || ((status == 301 || status == 302) && cur_method == "POST") {
+                    cur_method = "GET".to_string();
+                    cur_body.clear();
+                    cur_headers.retain(|(k, _)| {
+                        !k.eq_ignore_ascii_case("content-type")
+                            && !k.eq_ignore_ascii_case("content-length")
+                    });
+                }
+                cur_url = next_url;
+                continue;
+            }
+        }
+
+        let body = if cur_method == "HEAD" || status == 304 || status == 204 {
+            Vec::new()
+        } else {
+            resp.into_body()
+                .with_config()
+                .limit(MAX_HTTP_RESPONSE_BYTES as u64)
+                .read_to_vec()
+                .map_err(|e| format!("Response read error: {e}"))?
+        };
+        return Ok(ExternalHttpResponse {
+            final_url: cur_url,
+            status,
+            headers: resp_hdrs,
+            body,
+        });
+    }
+    Err("Too many HTTP redirects".into())
+}
 
 const ZIPP_CONSOLE_SHIM: &str =
     include_str!("../../../apps/browser/src/console_shim.js");
@@ -578,7 +726,7 @@ impl NetProvider for VfsNetProvider {
             }
             return;
         }
-        if let Some(rel) = url_str.strip_prefix(VIRTUAL_ORIGIN) {
+        if let Some(rel) = strip_virtual_origin(url_str) {
             if let Some((_, _, bytes)) = self.bundle.read_public_asset(rel) {
                 handler.bytes(url_str.to_string(), Bytes::from(bytes));
             }
@@ -593,39 +741,36 @@ impl NetProvider for VfsNetProvider {
                 CacheLookup::Revalidate(entry) => Some(entry),
                 CacheLookup::Miss => None,
             };
-            let mut req = ureq::get(url_str);
-            if let Some(cookie) = self.cookies.cookie_header(&request.url) {
-                req = req.header("Cookie", &cookie);
-            }
-            if let Some(ref prev) = revalidate {
-                if let Some(ref etag) = prev.etag {
-                    req = req.header("If-None-Match", etag);
-                }
-                if let Some(ref lm) = prev.last_modified {
-                    req = req.header("If-Modified-Since", lm);
-                }
-            }
-            if let Ok(mut resp) = req.call() {
-                let status = resp.status().as_u16();
-                let resp_hdrs = collect_ureq_headers(&resp);
-                let set_cookies: Vec<String> = resp_hdrs
-                    .iter()
-                    .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
-                    .map(|(_, v)| v.clone())
-                    .collect();
-                if !set_cookies.is_empty() {
-                    self.cookies.set_from_response(&request.url, &set_cookies);
-                }
-                if status == 304 {
+            let etag = revalidate.as_ref().and_then(|p| p.etag.as_deref());
+            let lm = revalidate.as_ref().and_then(|p| p.last_modified.as_deref());
+            if let Ok(resp) = execute_external_http(
+                &self.bundle,
+                &self.cookies,
+                "GET",
+                url_str,
+                &[],
+                &[],
+                true,
+                etag,
+                lm,
+            ) {
+                if resp.status == 304 {
                     if let Some(prev) = revalidate {
-                        let refreshed = self.http_cache.revalidate_304(url_str, prev, &resp_hdrs);
-                        handler.bytes(url_str.to_string(), Bytes::from(refreshed.body.as_ref().clone()));
+                        let refreshed =
+                            self.http_cache.revalidate_304(url_str, prev, &resp.headers);
+                        handler.bytes(
+                            url_str.to_string(),
+                            Bytes::from(refreshed.body.as_ref().clone()),
+                        );
                         return;
                     }
                 }
-                if let Ok(bytes) = resp.body_mut().read_to_vec() {
-                    self.http_cache.store(url_str, status, &resp_hdrs, bytes.clone());
-                    handler.bytes(url_str.to_string(), Bytes::from(bytes));
+                if (200..300).contains(&resp.status) {
+                    if resp.final_url == url_str {
+                        self.http_cache
+                            .store(url_str, resp.status, &resp.headers, resp.body.clone());
+                    }
+                    handler.bytes(url_str.to_string(), Bytes::from(resp.body));
                 }
             }
         }
@@ -720,8 +865,9 @@ impl SoftnMobileEngine {
             .collect::<Vec<_>>()
             .join(" ");
 
-        let logical_w = ((width.max(1) as f32) / scale.max(1.0)).round().max(320.0) as u32;
-        let logical_h = ((height.max(1) as f32) / scale.max(1.0)).round().max(480.0) as u32;
+        let scale = clamp_scale(scale);
+        let logical_w = ((width.max(1) as f32) / scale).round().max(320.0) as u32;
+        let logical_h = ((height.max(1) as f32) / scale).round().max(480.0) as u32;
         let js_abort = Arc::new(AtomicBool::new(false));
 
         // Boot frontend JavaScript/TypeScript inside `zipp-vm`
@@ -770,7 +916,7 @@ impl SoftnMobileEngine {
             head_css,
             width: width.max(1),
             height: height.max(1),
-            scale: scale.max(1.0),
+            scale,
             scroll_x: 0.0,
             scroll_y: 0.0,
             focused_flid: None,
@@ -807,9 +953,9 @@ impl SoftnMobileEngine {
     }
 
     pub fn resize(&mut self, width: u32, height: u32, scale: f32) {
-        let w = width.max(1);
-        let h = height.max(1);
-        let s = scale.max(1.0);
+        let w = width.clamp(1, 8192);
+        let h = height.clamp(1, 8192);
+        let s = clamp_scale(scale);
         if self.width == w && self.height == h && (self.scale - s).abs() < 0.001 {
             return;
         }
@@ -1612,6 +1758,7 @@ impl SoftnMobileEngine {
             sess.clear();
         }
         self.storage.clear_local_storage();
+        self.storage.clear_xdb_collections();
         let _ = std::fs::remove_dir_all(self.app_data_dir.join("idb"));
         http_cache::clear_blobs();
         json!({ "ok": true, "entries": entries, "bytes": bytes, "cookies": cookies }).to_string()
@@ -1912,7 +2059,7 @@ fn build_html_document(
         doc.as_mut().set_viewport(Viewport::new(
             width.max(1),
             height.max(1),
-            scale.max(1.0),
+            clamp_scale(scale),
             color_scheme,
         ));
         // Drain synchronous VfsNetProvider image/stylesheet loads and resolve layout once;
@@ -1927,14 +2074,33 @@ fn build_html_document(
     })
 }
 
+fn escape_style_text(css: &str) -> String {
+    let lower = css.to_ascii_lowercase();
+    if !lower.contains("</style") {
+        return css.to_string();
+    }
+    let mut out = String::with_capacity(css.len() + 16);
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find("</style") {
+        let abs = pos + rel;
+        out.push_str(&css[pos..abs]);
+        out.push_str("<\\/");
+        out.push_str(&css[abs + 2..abs + 7]);
+        pos = abs + 7;
+    }
+    out.push_str(&css[pos..]);
+    out
+}
+
 fn compose_document_html(head_css: &str, body_html: &str, html_attrs: &str) -> String {
     let attrs = if html_attrs.trim().is_empty() {
         String::new()
     } else {
         format!(" {html_attrs}")
     };
+    let safe_css = escape_style_text(head_css);
     format!(
-        "<!DOCTYPE html><html{attrs}><head><meta charset=\"utf-8\"><style>\n*{{box-sizing:border-box;}}html,body{{margin:0;padding:0;min-height:100%;}}\n{head_css}\n</style></head><body>{body_html}</body></html>"
+        "<!DOCTYPE html><html{attrs}><head><meta charset=\"utf-8\"><style>\n*{{box-sizing:border-box;}}html,body{{margin:0;padding:0;min-height:100%;}}\n{safe_css}\n</style></head><body>{body_html}</body></html>"
     )
 }
 
@@ -1942,7 +2108,7 @@ fn build_flid_and_canvas_maps(doc: &BaseDocument) -> (HashMap<u32, usize>, Vec<u
     let mut map = HashMap::new();
     let mut canvases = Vec::new();
     let flid_attr = LocalName::from("data-flid");
-    walk_flid(doc, 0, &flid_attr, &mut map, &mut canvases);
+    walk_flid(doc, 0, &flid_attr, &mut map, &mut canvases, 0);
     (map, canvases)
 }
 
@@ -1952,7 +2118,11 @@ fn walk_flid(
     flid_attr: &LocalName,
     map: &mut HashMap<u32, usize>,
     canvases: &mut Vec<u32>,
+    depth: usize,
 ) {
+    if depth >= MAX_WALK_DEPTH {
+        return;
+    }
     if let Some(node) = doc.get_node(node_id) {
         if let Some(val) = node.attr(flid_attr.clone()) {
             if let Ok(flid) = val.parse::<u32>() {
@@ -1966,9 +2136,48 @@ fn walk_flid(
             }
         }
         for &kid in &node.children {
-            walk_flid(doc, kid, flid_attr, map, canvases);
+            walk_flid(doc, kid, flid_attr, map, canvases, depth + 1);
         }
     }
+}
+
+fn js_escape_string_contents(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\'' => out.push_str("\\'"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn replace_placeholders(template: &str, pairs: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len() + 256);
+    let mut i = 0usize;
+    let bytes = template.as_bytes();
+    while i < bytes.len() {
+        if bytes[i] == b'_' && bytes.get(i + 1) == Some(&b'_') {
+            if let Some(&(needle, val)) = pairs
+                .iter()
+                .find(|(k, _)| template[i..].starts_with(*k))
+            {
+                out.push_str(val);
+                i += needle.len();
+                continue;
+            }
+        }
+        let ch = template[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1997,39 +2206,36 @@ fn boot_frontend_vm(
         return Ok(None);
     }
 
-    let escaped_body = initial_body
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\'', "\\'")
-        .replace('\n', "\\n")
-        .replace('\r', "");
+    let escaped_body = js_escape_string_contents(initial_body);
 
     let html_attrs_map: serde_json::Map<String, Value> = initial_html_attrs
         .iter()
         .map(|(k, v)| (k.clone(), Value::String(v.clone())))
         .collect();
-    let escaped_html_attrs = Value::Object(html_attrs_map)
-        .to_string()
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"");
+    let escaped_html_attrs = js_escape_string_contents(&Value::Object(html_attrs_map).to_string());
 
     let prefers_dark = !matches!(bundle.manifest.theme.as_deref(), Some("light"));
-    let escaped_title = bundle
-        .name
-        .replace('\\', "\\\\")
-        .replace('\'', "\\'");
+    let escaped_title = js_escape_string_contents(&bundle.name);
+    let page_url = format!("{VIRTUAL_ORIGIN}/");
+    let vw_str = logical_w.to_string();
+    let vh_str = logical_h.to_string();
 
-    let shim = format!(
+    let template = format!(
         "{HOST_PRELUDE_JS}\n{ZIPP_CONSOLE_SHIM}\n{ZIPP_CLONE_JS}\n{ZIPP_DOM_SHIM}\n{ZIPP_IDB_SHIM}\n{ZIPP_WEBGL_SHIM}\n{ZIPP_CANVAS2D_SHIM}\n{SOFTN_PRELUDE_JS}"
-    )
-    .replace("__PAGE_URL__", &format!("{VIRTUAL_ORIGIN}/"))
-    .replace("__PAGE_TITLE__", &escaped_title)
-    .replace("__PREFERS_DARK__", if prefers_dark { "true" } else { "false" })
-    .replace("__VIEWPORT_W__", &logical_w.to_string())
-    .replace("__VIEWPORT_H__", &logical_h.to_string())
-    .replace("__BODY_HTML__", &escaped_body)
-    .replace("__SOFTN_BODY_HTML__", &escaped_body)
-    .replace("__SOFTN_HTML_ATTRS_JSON__", &escaped_html_attrs);
+    );
+    let shim = replace_placeholders(
+        &template,
+        &[
+            ("__PAGE_URL__", &page_url),
+            ("__PAGE_TITLE__", &escaped_title),
+            ("__PREFERS_DARK__", if prefers_dark { "true" } else { "false" }),
+            ("__VIEWPORT_W__", &vw_str),
+            ("__VIEWPORT_H__", &vh_str),
+            ("__SOFTN_HTML_ATTRS_JSON__", &escaped_html_attrs),
+            ("__SOFTN_BODY_HTML__", &escaped_body),
+            ("__BODY_HTML__", &escaped_body),
+        ],
+    );
 
     let mut full = shim;
     full.push_str(&format!("\nwindow.devicePixelRatio = {scale}; devicePixelRatio = {scale};\n"));
@@ -2124,7 +2330,21 @@ fn boot_frontend_vm(
             "url_set" => url_set(arg(0), arg(1), arg(2)),
             "random" => {
                 let n: usize = arg(0).parse().unwrap_or(0).min(65536);
-                Ok(random_hex(n))
+                random_hex(n)
+            }
+            "crypto_digest" => {
+                let alg = arg(0);
+                let len: usize = arg(1).parse().unwrap_or(0);
+                if len == 0 {
+                    crypto_digest_hex(alg, &[])
+                } else {
+                    let (addr, count, ty) = ctx.typed_array_region("__zippHostBytes")?;
+                    if ty != 1 || len > count || addr == 0 {
+                        return Err("RangeError: crypto_digest buffer mismatch".into());
+                    }
+                    let slice = unsafe { std::slice::from_raw_parts(addr as *const u8, len) };
+                    crypto_digest_hex(alg, slice)
+                }
             }
             "parse_html" => Ok(html_seed::parse_html_json(arg(0))
                 .unwrap_or_else(|| "[[],[],[],[]]".to_string())),
@@ -2140,7 +2360,7 @@ fn boot_frontend_vm(
                         Vec::new()
                     } else {
                         let (addr, count, ty) = ctx.typed_array_region("__zippHostBytes")?;
-                        if ty != 1 || len > count {
+                        if ty != 1 || len > count || addr == 0 {
                             return Err("RangeError: blob_create buffer mismatch".into());
                         }
                         unsafe { std::slice::from_raw_parts(addr as *const u8, len).to_vec() }
@@ -2194,8 +2414,13 @@ fn boot_frontend_vm(
                 if bytes.len() > count {
                     return Err("RangeError: __zippHostBytes is too small".into());
                 }
-                unsafe {
-                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, bytes.len());
+                if !bytes.is_empty() {
+                    if addr == 0 {
+                        return Err("RangeError: __zippHostBytes pointer is null".into());
+                    }
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, bytes.len());
+                    }
                 }
                 Ok(bytes.len().to_string())
             }
@@ -2270,18 +2495,13 @@ fn boot_frontend_vm(
                 }
             }
             "cookie_get" => {
-                let target = url::Url::parse(arg(0))
-                    .ok()
-                    .or_else(|| url::Url::parse(&format!("{VIRTUAL_ORIGIN}/")).ok());
-                Ok(target
+                let doc_url = pin_to_virtual_origin(arg(0));
+                Ok(doc_url
                     .map(|u| cookies_hc.document_cookie(&u))
                     .unwrap_or_default())
             }
             "cookie_set" => {
-                let target = url::Url::parse(arg(0))
-                    .ok()
-                    .or_else(|| url::Url::parse(&format!("{VIRTUAL_ORIGIN}/")).ok());
-                if let Some(u) = target {
+                if let Some(u) = pin_to_virtual_origin(arg(0)) {
                     cookies_hc.set_document_cookie(&u, arg(1));
                 }
                 Ok(String::new())
@@ -2465,7 +2685,7 @@ fn probe_image_info(bundle: &SoftnBundle, url: &str) -> String {
             .and_then(|p| p.decode_to_vec().ok())
             .map(|(b, _)| b)
     } else {
-        let rel = url.strip_prefix(VIRTUAL_ORIGIN).unwrap_or(url);
+        let rel = strip_virtual_origin(url).unwrap_or(url);
         bundle.read_public_asset(rel).map(|(_, _, b)| b)
     };
     if let Some(bytes) = raw {
@@ -2536,33 +2756,38 @@ fn url_set(href: &str, part: &str, value: &str) -> Result<String, String> {
     Ok(url_parts_json(&u))
 }
 
-fn random_hex(n: usize) -> String {
-    use sha2::{Digest, Sha256};
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let mut out = String::with_capacity(n * 2);
+fn pin_to_virtual_origin(claimed: &str) -> Option<url::Url> {
+    let base = url::Url::parse(&format!("{VIRTUAL_ORIGIN}/")).ok()?;
+    match url::Url::parse(claimed).ok() {
+        Some(u) if u.origin() == base.origin() => Some(u),
+        _ => Some(base),
+    }
+}
+
+fn encode_hex_lower(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut produced = 0usize;
-    while produced < n {
-        let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let mut h = Sha256::new();
-        h.update(seq.to_le_bytes());
-        h.update(nanos.to_le_bytes());
-        h.update(std::process::id().to_le_bytes());
-        let digest = h.finalize();
-        for &b in digest.iter() {
-            if produced >= n {
-                break;
-            }
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 15) as usize] as char);
-            produced += 1;
-        }
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 15) as usize] as char);
     }
     out
+}
+
+fn random_hex(n: usize) -> Result<String, String> {
+    let mut bytes = vec![0u8; n];
+    getrandom::fill(&mut bytes).map_err(|e| format!("OperationError: CSPRNG unavailable: {e}"))?;
+    Ok(encode_hex_lower(&bytes))
+}
+
+fn crypto_digest_hex(alg: &str, data: &[u8]) -> Result<String, String> {
+    use sha2::{Digest, Sha256, Sha384, Sha512};
+    match alg.trim().to_ascii_uppercase().as_str() {
+        "SHA-256" | "SHA256" => Ok(encode_hex_lower(&Sha256::digest(data))),
+        "SHA-384" | "SHA384" => Ok(encode_hex_lower(&Sha384::digest(data))),
+        "SHA-512" | "SHA512" => Ok(encode_hex_lower(&Sha512::digest(data))),
+        other => Err(format!("NotSupportedError: unsupported digest algorithm {other:?}")),
+    }
 }
 
 fn collect_ureq_headers<B>(resp: &ureq::http::Response<B>) -> Vec<(String, String)> {
@@ -2624,7 +2849,7 @@ fn handle_softn_fetch_bytes(
     }
 
     let send_cookies = credentials != "omit";
-    let local_part = if let Some(rest) = raw_url.strip_prefix(VIRTUAL_ORIGIN) {
+    let local_part = if let Some(rest) = strip_virtual_origin(raw_url) {
         Some(rest)
     } else if !raw_url.starts_with("http://") && !raw_url.starts_with("https://") {
         Some(raw_url)
@@ -2692,30 +2917,23 @@ fn handle_softn_fetch_bytes(
         None
     };
 
-    let mut req = ureq::get(raw_url);
-    if send_cookies {
-        if let Ok(u) = url::Url::parse(raw_url) {
-            if let Some(c) = cookies.cookie_header(&u) {
-                req = req.header("Cookie", &c);
-            }
-        }
-    }
-    if let Some(ref prev) = revalidate {
-        if let Some(ref etag) = prev.etag {
-            req = req.header("If-None-Match", etag);
-        }
-        if let Some(ref lm) = prev.last_modified {
-            req = req.header("If-Modified-Since", lm);
-        }
-    }
-    match req.call() {
-        Ok(mut resp) => {
-            let status = resp.status().as_u16();
-            let resp_hdrs = collect_ureq_headers(&resp);
-            store_set_cookies(cookies, raw_url, &resp_hdrs);
-            if status == 304 {
+    let etag = revalidate.as_ref().and_then(|p| p.etag.as_deref());
+    let lm = revalidate.as_ref().and_then(|p| p.last_modified.as_deref());
+    match execute_external_http(
+        bundle,
+        cookies,
+        "GET",
+        raw_url,
+        &[],
+        &[],
+        send_cookies,
+        etag,
+        lm,
+    ) {
+        Ok(resp) => {
+            if resp.status == 304 {
                 if let Some(prev) = revalidate {
-                    let refreshed = http_cache.revalidate_304(raw_url, prev, &resp_hdrs);
+                    let refreshed = http_cache.revalidate_304(raw_url, prev, &resp.headers);
                     return (
                         refreshed.status,
                         refreshed.content_type,
@@ -2724,18 +2942,18 @@ fn handle_softn_fetch_bytes(
                     );
                 }
             }
-            let ct = resp_hdrs
+            let ct = resp
+                .headers
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
                 .map(|(_, v)| v.clone())
                 .unwrap_or_else(|| "application/octet-stream".into());
-            let body = resp.body_mut().read_to_vec().unwrap_or_default();
-            if send_cookies {
-                http_cache.store(raw_url, status, &resp_hdrs, body.clone());
+            if send_cookies && resp.final_url == raw_url {
+                http_cache.store(raw_url, resp.status, &resp.headers, resp.body.clone());
             }
-            (status, ct, body, None)
+            (resp.status, ct, resp.body, None)
         }
-        Err(e) => (0, String::new(), Vec::new(), Some(format!("Network error: {e}"))),
+        Err(e) => (0, String::new(), Vec::new(), Some(e)),
     }
 }
 
@@ -2805,7 +3023,7 @@ fn handle_softn_fetch(
     }
 
     // 2. Relative or virtual origin URL
-    let local_part = if let Some(rest) = raw_url.strip_prefix(VIRTUAL_ORIGIN) {
+    let local_part = if let Some(rest) = strip_virtual_origin(raw_url) {
         Some(rest)
     } else if !raw_url.starts_with("http://") && !raw_url.starts_with("https://") {
         Some(raw_url)
@@ -2889,68 +3107,39 @@ fn handle_softn_fetch(
         None
     };
 
-    let cookie_val = if send_cookies {
-        url::Url::parse(raw_url)
-            .ok()
-            .and_then(|u| cookies.cookie_header(&u))
-    } else {
-        None
-    };
-
-    macro_rules! apply_headers {
-        ($req:expr) => {{
-            let mut r = $req;
-            for (k, v) in &headers {
-                r = r.header(k.as_str(), v.as_str());
-            }
-            if let Some(ref c) = cookie_val {
-                r = r.header("Cookie", c.as_str());
-            }
-            if let Some(ref prev) = revalidate {
-                if let Some(ref etag) = prev.etag {
-                    r = r.header("If-None-Match", etag.as_str());
-                }
-                if let Some(ref lm) = prev.last_modified {
-                    r = r.header("If-Modified-Since", lm.as_str());
-                }
-            }
-            r
-        }};
-    }
-
-    let req = match upper_method.as_str() {
-        "POST" => apply_headers!(ureq::post(raw_url)).send(body_text),
-        "PUT" => apply_headers!(ureq::put(raw_url)).send(body_text),
-        "PATCH" => apply_headers!(ureq::patch(raw_url)).send(body_text),
-        "DELETE" => apply_headers!(ureq::delete(raw_url)).call(),
-        "HEAD" => apply_headers!(ureq::head(raw_url)).call(),
-        _ => apply_headers!(ureq::get(raw_url)).call(),
-    };
-    match req {
-        Ok(mut resp) => {
-            let status = resp.status().as_u16();
-            let resp_hdrs = collect_ureq_headers(&resp);
-            store_set_cookies(cookies, raw_url, &resp_hdrs);
-            if status == 304 {
+    let etag = revalidate.as_ref().and_then(|p| p.etag.as_deref());
+    let lm = revalidate.as_ref().and_then(|p| p.last_modified.as_deref());
+    match execute_external_http(
+        bundle,
+        cookies,
+        &upper_method,
+        raw_url,
+        &headers,
+        body_text.as_bytes(),
+        send_cookies,
+        etag,
+        lm,
+    ) {
+        Ok(resp) => {
+            if resp.status == 304 {
                 if let Some(prev) = revalidate {
-                    let refreshed = http_cache.revalidate_304(raw_url, prev, &resp_hdrs);
+                    let refreshed = http_cache.revalidate_304(raw_url, prev, &resp.headers);
                     return format_fetch_response(
-                        raw_url,
+                        &resp.final_url,
                         refreshed.status,
-                        resp_hdrs,
+                        resp.headers,
                         &refreshed.body,
                     );
                 }
             }
-            let body = resp.body_mut().read_to_vec().unwrap_or_default();
-            if cacheable_get {
-                http_cache.store(raw_url, status, &resp_hdrs, body.clone());
+            if cacheable_get && resp.final_url == raw_url {
+                http_cache.store(raw_url, resp.status, &resp.headers, resp.body.clone());
             } else if matches!(upper_method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE") {
                 http_cache.invalidate(raw_url);
             }
-            format_fetch_response(raw_url, status, resp_hdrs, &body)
+            format_fetch_response(&resp.final_url, resp.status, resp.headers, &resp.body)
         }
-        Err(e) => json!({ "error": format!("Network error: {e}") }).to_string(),
+        Err(e) => json!({ "error": e }).to_string(),
     }
 }
 
@@ -3027,6 +3216,7 @@ fn handle_softn_device(
 
     // 3. Enforce capability declaration in permission.json natively in Rust
     let required_cap = match namespace {
+        "device" if method == "clipboardRead" => Some("clipboard"),
         "device" | "permissions" => None,
         "camera" => Some("camera"),
         "bluetooth" => Some("bluetooth"),
@@ -3055,9 +3245,10 @@ fn handle_softn_device(
             "geolocation" => "location",
             "microphone" => "mic",
             "accelerometer" | "gyroscope" | "magnetometer" => "accel",
+            "clipboard-read" => "clipboard",
             other => other,
         };
-        if !mapped.is_empty() && !matches!(mapped, "clipboard-read" | "clipboard-write") && !bundle.has_capability(mapped) {
+        if !mapped.is_empty() && mapped != "clipboard-write" && !bundle.has_capability(mapped) {
             return json!({
                 "ok": true,
                 "result": { "state": "denied", "reason": "not_declared_in_permission_json" }
@@ -3082,17 +3273,34 @@ fn handle_softn_device(
     if namespace == "bluetooth" {
         if let Some(allowed) = bundle.allowed_ble_services() {
             if method == "scan" {
-                if let Some(arr) = params.get("services").and_then(|v| v.as_array()) {
-                    for s in arr {
-                        if let Some(u) = s.as_str() {
-                            if !allowed.contains(&u.trim().to_ascii_lowercase()) {
-                                return json!({
-                                    "ok": false,
-                                    "error": format!("Bluetooth service '{u}' is not in permission.json bluetooth.services allowlist")
-                                })
-                                .to_string();
-                            }
-                        }
+                let Some(arr) = params.get("services").and_then(|v| v.as_array()) else {
+                    return json!({
+                        "ok": false,
+                        "error": "Bluetooth scan must specify services matching permission.json bluetooth.services allowlist"
+                    })
+                    .to_string();
+                };
+                if arr.is_empty() {
+                    return json!({
+                        "ok": false,
+                        "error": "Bluetooth scan must specify at least one service in permission.json bluetooth.services allowlist"
+                    })
+                    .to_string();
+                }
+                for s in arr {
+                    let Some(u) = s.as_str() else {
+                        return json!({
+                            "ok": false,
+                            "error": "Bluetooth service UUID must be a string"
+                        })
+                        .to_string();
+                    };
+                    if !allowed.contains(&u.trim().to_ascii_lowercase()) {
+                        return json!({
+                            "ok": false,
+                            "error": format!("Bluetooth service '{u}' is not in permission.json bluetooth.services allowlist")
+                        })
+                        .to_string();
                     }
                 }
             } else if method == "read" || method == "write" {

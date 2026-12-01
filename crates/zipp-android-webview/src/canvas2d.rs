@@ -30,7 +30,7 @@ use tiny_skia::{
 };
 use zipp_vm::embed::HostCtx;
 
-use crate::bundle::{SoftnBundle, VIRTUAL_ORIGIN};
+use crate::bundle::SoftnBundle;
 use crate::canvas::Frame;
 
 fn safe_fill_path(
@@ -244,6 +244,9 @@ impl Font {
                 rest = after.trim_start();
                 continue;
             }
+            if !font.size.is_finite() || font.size <= 0.0 || font.size > 10_000.0 {
+                return None;
+            }
             font.family = after.trim().to_string();
             return Some(font);
         }
@@ -353,10 +356,10 @@ pub(crate) fn host_call(
     let len: usize = args.get(2).and_then(|a| a.parse().ok()).unwrap_or(0);
     let payload = if len > 0 {
         let (addr, count, kind) = ctx.typed_array_region("__zippHostBytes")?;
-        if kind != 1 || count < len {
+        if kind != 1 || count < len || addr == 0 {
             return Err("Error: c2d: __zippHostBytes is not the batch's bytes".into());
         }
-        // SAFETY: the engine pinned `count` bytes at `addr` for this call.
+        // SAFETY: the engine pinned `count` bytes at non-null `addr` for this call.
         unsafe { std::slice::from_raw_parts(addr as *const u8, len) }.to_vec()
     } else {
         Vec::new()
@@ -376,9 +379,10 @@ pub(crate) fn host_call(
     }
     if let Some(bytes) = reply.bytes {
         let (addr, count, kind) = ctx.typed_array_region("__zippHostBytes")?;
-        if kind == 1 {
+        let n = bytes.len().min(count);
+        if kind == 1 && n > 0 && addr != 0 {
             // SAFETY: as above; never more than the array holds.
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, bytes.len().min(count)) };
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, n) };
         }
     }
     Ok(reply.result)
@@ -468,7 +472,13 @@ fn image(url: &str, bundle: Option<&SoftnBundle>) -> Result<Arc<Pixmap>, String>
     } else {
         return Err(format!("image {url}: unsupported image format"));
     };
-    IMAGES.with(|i| i.borrow_mut().insert(url.to_string(), pixmap.clone()));
+    IMAGES.with(|i| {
+        let mut map = i.borrow_mut();
+        if map.len() >= 256 {
+            map.clear();
+        }
+        map.insert(url.to_string(), pixmap.clone());
+    });
     Ok(pixmap)
 }
 
@@ -485,7 +495,7 @@ fn fetch_canvas_image_bytes(url: &str, bundle: Option<&SoftnBundle>) -> Result<V
         return Ok(body);
     }
     if let Some(b) = bundle {
-        let rel = url.strip_prefix(VIRTUAL_ORIGIN).unwrap_or(url);
+        let rel = crate::bundle::strip_virtual_origin(url).unwrap_or(url);
         if let Some((_, _, bytes)) = b.read_public_asset(rel) {
             return Ok(bytes);
         }
@@ -530,17 +540,29 @@ fn demultiply(px: &[u8]) -> [u8; 4] {
 /// The pixmap's pixels, straight alpha, `x, y, w, h` of them (outside is
 /// transparent).
 fn read_pixels(pixmap: &Pixmap, x: i32, y: i32, w: i32, h: i32) -> Vec<u8> {
+    const MAX_READ_PIXELS_BYTES: usize = 64 * 1024 * 1024;
     let (pw, ph) = (pixmap.width() as i32, pixmap.height() as i32);
     let data = pixmap.data();
     let (w, h) = (w.max(0), h.max(0));
-    let mut out = vec![0u8; (w * h * 4) as usize];
     if w == 0 || h == 0 {
-        return out;
+        return Vec::new();
     }
-    if x >= 0 && y >= 0 && x + w <= pw && y + h <= ph {
-        let src_stride = (pw * 4) as usize;
-        let dst_stride = (w * 4) as usize;
-        let x_off = (x * 4) as usize;
+    let Some(byte_len) = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|n| n.checked_mul(4))
+        .filter(|&n| n <= MAX_READ_PIXELS_BYTES)
+    else {
+        return Vec::new();
+    };
+    let mut out = vec![0u8; byte_len];
+    if x >= 0
+        && y >= 0
+        && x.checked_add(w).is_some_and(|xe| xe <= pw)
+        && y.checked_add(h).is_some_and(|ye| ye <= ph)
+    {
+        let src_stride = (pw as usize) * 4;
+        let dst_stride = (w as usize) * 4;
+        let x_off = (x as usize) * 4;
         for row in 0..h as usize {
             let src_row = &data[(y as usize + row) * src_stride + x_off..][..dst_stride];
             let dst_row = &mut out[row * dst_stride..][..dst_stride];
@@ -562,18 +584,24 @@ fn read_pixels(pixmap: &Pixmap, x: i32, y: i32, w: i32, h: i32) -> Vec<u8> {
         return out;
     }
     for row in 0..h {
-        let sy = y + row;
+        let Some(sy) = y.checked_add(row) else {
+            continue;
+        };
         if sy < 0 || sy >= ph {
             continue;
         }
         for col in 0..w {
-            let sx = x + col;
+            let Some(sx) = x.checked_add(col) else {
+                continue;
+            };
             if sx < 0 || sx >= pw {
                 continue;
             }
-            let at = ((sy * pw + sx) * 4) as usize;
-            let to = ((row * w + col) * 4) as usize;
-            out[to..to + 4].copy_from_slice(&demultiply(&data[at..at + 4]));
+            let at = (sy as usize * pw as usize + sx as usize) * 4;
+            let to = (row as usize * w as usize + col as usize) * 4;
+            if at + 4 <= data.len() && to + 4 <= out.len() {
+                out[to..to + 4].copy_from_slice(&demultiply(&data[at..at + 4]));
+            }
         }
     }
     out
@@ -1092,7 +1120,11 @@ fn run(
                 let opaque = canvas.opaque;
                 *canvas = Canvas2D::new(canvas.flid, num(1), num(2), opaque);
             }
-            "save" => canvas.stack.push(state.clone()),
+            "save" => {
+                if canvas.stack.len() < 1024 {
+                    canvas.stack.push(state.clone());
+                }
+            }
             "restore" => {
                 if let Some(saved) = canvas.stack.pop() {
                     *state = saved;
@@ -1269,22 +1301,41 @@ fn run(
                 let (at, len, w, h) = (num(1) as usize, num(2) as usize, num(3) as i32, num(4) as i32);
                 let (dx, dy) = (num(5) as i32, num(6) as i32);
                 let (rx, ry, rw, rh) = (num(7) as i32, num(8) as i32, num(9) as i32, num(10) as i32);
-                let src = payload.get(at..at + len).ok_or("bytes out of range")?;
+                if w <= 0 || h <= 0 {
+                    return Ok(());
+                }
+                let end = at.checked_add(len).ok_or("bytes out of range")?;
+                let src = payload.get(at..end).ok_or("bytes out of range")?;
+                let need = (w as usize)
+                    .checked_mul(h as usize)
+                    .and_then(|n| n.checked_mul(4))
+                    .ok_or("dimensions overflow")?;
+                if src.len() < need {
+                    return Err("bytes out of range".into());
+                }
                 let (pw, ph) = (canvas.pixmap.width() as i32, canvas.pixmap.height() as i32);
                 let data = canvas.pixmap.data_mut();
-                for row in ry.max(0)..(ry + rh).min(h) {
-                    let y = dy + row;
+                let row_end = ry.saturating_add(rh).min(h);
+                let col_end = rx.saturating_add(rw).min(w);
+                for row in ry.max(0)..row_end {
+                    let Some(y) = dy.checked_add(row) else {
+                        continue;
+                    };
                     if y < 0 || y >= ph {
                         continue;
                     }
-                    for col in rx.max(0)..(rx + rw).min(w) {
-                        let x = dx + col;
+                    for col in rx.max(0)..col_end {
+                        let Some(x) = dx.checked_add(col) else {
+                            continue;
+                        };
                         if x < 0 || x >= pw {
                             continue;
                         }
-                        let from = ((row * w + col) * 4) as usize;
-                        let to = ((y * pw + x) * 4) as usize;
-                        premultiply_into(&mut data[to..to + 4], &src[from..from + 4]);
+                        let from = (row as usize * w as usize + col as usize) * 4;
+                        let to = (y as usize * pw as usize + x as usize) * 4;
+                        if from + 4 <= src.len() && to + 4 <= data.len() {
+                            premultiply_into(&mut data[to..to + 4], &src[from..from + 4]);
+                        }
                     }
                 }
             }

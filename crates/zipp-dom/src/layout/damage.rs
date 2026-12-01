@@ -342,7 +342,7 @@ impl BaseDocument {
         }
 
         for node_id in anon_nodes {
-            if let Some(parent_id) = *(self.nodes[node_id].layout_parent.get_mut())
+            if let Some(parent_id) = self.nodes[node_id].layout_parent.get()
                 && let Some(parent) = self.nodes.get_mut(parent_id)
             {
                 parent.insert_damage(ALL_DAMAGE);
@@ -436,7 +436,7 @@ impl BaseDocument {
                             let old_bg_image = elem_bgs[idx].as_ref();
                             let old_bg_image_url = old_bg_image.map(|data| &data.url);
                             if old_bg_image_url.is_some_and(|old_url| **new_url == **old_url) {
-                                break;
+                                continue;
                             }
 
                             // Check cache first

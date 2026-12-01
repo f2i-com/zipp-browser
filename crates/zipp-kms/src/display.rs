@@ -397,7 +397,7 @@ fn made_mode(width: u16, height: u16) -> Mode {
         *to = from as std::ffi::c_char;
     }
     Mode::from(drm_ffi::drm_mode_modeinfo {
-        clock: (htotal as u32 * vtotal as u32 * 60) / 1000,
+        clock: ((htotal as u64 * vtotal as u64 * 60) / 1000).min(u32::MAX as u64) as u32,
         hdisplay: width,
         hsync_start: width.saturating_add(48),
         hsync_end: width.saturating_add(80),

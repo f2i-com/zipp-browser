@@ -310,7 +310,13 @@ impl<'doc, Handler: EventHandler> EventDriver<'doc, Handler> {
             UiEvent::KeyDown(_) => focussed_node_id,
             UiEvent::Ime(_) => focussed_node_id,
         };
-        let target = target.unwrap_or_else(|| self.doc.inner().root_element().id);
+        let target = target.unwrap_or_else(|| {
+            self.doc
+                .inner()
+                .try_root_element()
+                .map(|el| el.id)
+                .unwrap_or(0)
+        });
 
         match event {
             UiEvent::PointerMove(data) => {

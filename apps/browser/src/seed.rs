@@ -56,12 +56,18 @@ fn detach(nodes: &mut [Node], id: usize) {
     }
 }
 
-fn clone_subtree(nodes: &mut Vec<Node>, id: usize) -> usize {
+/// Guard against pathological HTML nesting causing stack overflow.
+const MAX_DEPTH: usize = 512;
+
+fn clone_subtree(nodes: &mut Vec<Node>, id: usize, depth: usize) -> usize {
     let kind = nodes[id].kind.clone();
     nodes.push(Node { kind, parent: None, children: Vec::new() });
     let copy = nodes.len() - 1;
+    if depth >= MAX_DEPTH {
+        return copy;
+    }
     for child in nodes[id].children.clone() {
-        let c = clone_subtree(nodes, child);
+        let c = clone_subtree(nodes, child, depth + 1);
         nodes[c].parent = Some(copy);
         nodes[copy].children.push(c);
     }
@@ -204,7 +210,7 @@ impl TreeSink for Sink {
     }
 
     fn clone_subtree(&self, node: &usize) -> usize {
-        clone_subtree(&mut self.nodes.borrow_mut(), *node)
+        clone_subtree(&mut self.nodes.borrow_mut(), *node, 0)
     }
 }
 
@@ -236,10 +242,10 @@ fn parse_html_json_inner(html: &str, keep_all: bool) -> Option<String> {
         write_attrs(&mut out, attrs);
     }
     out.push(',');
-    write_children(&mut out, &nodes, body, keep_all);
+    write_children(&mut out, &nodes, body, keep_all, 0);
     out.push(',');
     match nodes[html_el].children.iter().find(|&&c| is(c, &local_name!("head"))) {
-        Some(&head) => write_children(&mut out, &nodes, head, keep_all),
+        Some(&head) => write_children(&mut out, &nodes, head, keep_all, 0),
         None => out.push_str("[]"),
     }
     out.push(',');
@@ -250,7 +256,11 @@ fn parse_html_json_inner(html: &str, keep_all: bool) -> Option<String> {
     Some(out)
 }
 
-fn write_children(out: &mut String, nodes: &[Node], id: usize, keep_all: bool) {
+fn write_children(out: &mut String, nodes: &[Node], id: usize, keep_all: bool, depth: usize) {
+    if depth >= MAX_DEPTH {
+        out.push_str("[]");
+        return;
+    }
     out.push('[');
     let mut first = true;
     for &child in &nodes[id].children {
@@ -258,7 +268,7 @@ fn write_children(out: &mut String, nodes: &[Node], id: usize, keep_all: bool) {
         if !first {
             out.push(',');
         }
-        if write_node(out, nodes, child, keep_all) {
+        if write_node(out, nodes, child, keep_all, depth + 1) {
             first = false;
         } else {
             out.truncate(start);
@@ -268,7 +278,10 @@ fn write_children(out: &mut String, nodes: &[Node], id: usize, keep_all: bool) {
 }
 
 /// One node, or false (and nothing usable written) when it is left out.
-fn write_node(out: &mut String, nodes: &[Node], id: usize, keep_all: bool) -> bool {
+fn write_node(out: &mut String, nodes: &[Node], id: usize, keep_all: bool, depth: usize) -> bool {
+    if depth > MAX_DEPTH {
+        return false;
+    }
     match &nodes[id].kind {
         Kind::Text(text) => {
             write_str(out, text);
@@ -287,7 +300,7 @@ fn write_node(out: &mut String, nodes: &[Node], id: usize, keep_all: bool) -> bo
             if is_root {
                 out.push_str("[]");
             } else {
-                write_children(out, nodes, template.unwrap_or(id), keep_all);
+                write_children(out, nodes, template.unwrap_or(id), keep_all, depth);
             }
             if name.ns == ns!(svg) {
                 out.push_str(",\"s\"");

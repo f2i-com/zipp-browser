@@ -446,6 +446,22 @@ pub(crate) fn collect_layout_children(
         }
 
         DisplayInside::Table => {
+            // Replaced elements (`img`/`video`/`canvas`/`svg`) are laid out by the
+            // replaced-element path, never as tables — overwriting their `special_data`
+            // with `TableRoot` breaks image/canvas/video layout and panics.
+            let is_replaced = doc
+                .nodes
+                .get(container_node_id)
+                .and_then(|n| n.element_data())
+                .is_some_and(|el| {
+                    matches!(
+                        el.name.local,
+                        local_name!("img") | local_name!("video") | local_name!("canvas")
+                    ) || (cfg!(feature = "svg") && el.name.local == local_name!("svg"))
+                });
+            if is_replaced {
+                return;
+            }
             let (table_context, tlayout_children) = build_table_context(doc, container_node_id);
             #[allow(clippy::arc_with_non_send_sync)]
             let data = SpecialElementData::TableRoot(Arc::new(table_context));

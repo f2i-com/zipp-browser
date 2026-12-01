@@ -98,7 +98,7 @@ pub(crate) fn host_call(ctx: &mut dyn HostCtx, args: &[String]) -> Result<String
     let len: usize = args.get(2).and_then(|a| a.parse().ok()).unwrap_or(0);
     let payload = if len > 0 {
         let (addr, count, kind) = ctx.typed_array_region("__zippHostBytes")?;
-        if kind != 1 || count < len {
+        if kind != 1 || count < len || addr == 0 {
             return Err("Error: gl: __zippHostBytes is not the batch's bytes".into());
         }
         // SAFETY: the engine pinned `count` bytes at `addr` for this call.
@@ -141,9 +141,10 @@ pub(crate) fn host_call(ctx: &mut dyn HostCtx, args: &[String]) -> Result<String
     }
     if let Some(bytes) = reply.bytes {
         let (addr, count, kind) = ctx.typed_array_region("__zippHostBytes")?;
-        if kind == 1 {
+        let copy_len = bytes.len().min(count);
+        if kind == 1 && copy_len > 0 && addr != 0 {
             // SAFETY: as above; never more than the array holds.
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, bytes.len().min(count)) };
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, copy_len) };
         }
     }
     if let Some(frame) = reply.frame {
@@ -577,17 +578,21 @@ impl Context {
 
     /// Page bytes for a `width`x`height` upload, flipped if UNPACK_FLIP_Y
     /// is set (padded out to whole rows first).
-    fn unpack_bytes(&self, data: &[u8], width: i32, height: i32, format: u32, ty: u32) -> Vec<u8> {
+    fn unpack_bytes(&self, data: &[u8], width: i32, height: i32, format: u32, ty: u32) -> Result<Vec<u8>, String> {
         let mut data = data.to_vec();
         if self.flip_y && height > 1 {
             let stride = self.row_stride(width, format, ty, false);
             let rows = height as usize;
-            if data.len() < stride * rows {
-                data.resize(stride * rows, 0);
+            let total = stride
+                .checked_mul(rows)
+                .filter(|&n| n <= MAX_READ_BYTES)
+                .ok_or_else(|| "InvalidOperationError: texture unpack size exceeds limit".to_string())?;
+            if data.len() < total {
+                data.resize(total, 0);
             }
             flip_rows(&mut data, stride, rows);
         }
-        data
+        Ok(data)
     }
 
     unsafe fn resize(&mut self, width: i32, height: i32) {
@@ -767,6 +772,22 @@ impl Context {
         }
     }
 
+    /// Ensure `PIXEL_UNPACK_BUFFER` is unbound while uploading from a Rust client
+    /// slice so OpenGL does not interpret the slice pointer as a GPU buffer offset.
+    unsafe fn with_client_unpack(&self, upload: impl FnOnce(&glow::Context)) {
+        let gl = &self.gl;
+        let had_pbo = self.state.unpack_buffer.is_some();
+        unsafe {
+            if had_pbo {
+                gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
+            }
+            upload(gl);
+            if had_pbo {
+                gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, self.state.unpack_buffer);
+            }
+        }
+    }
+
     /// Run one command; its answer as JSON, or "".
     unsafe fn exec(&mut self, op: &str, cmd: &Json, payload: &[u8], reply: &mut Reply) -> Result<String, String> {
         let num = |i: usize| cmd.get(i).and_then(Json::as_f64).unwrap_or(0.0);
@@ -779,7 +800,8 @@ impl Context {
         let nums = |i: usize| -> Vec<f64> { list(i).iter().filter_map(Json::as_f64).collect() };
         let texts = |i: usize| -> Vec<String> { list(i).iter().filter_map(|v| v.as_str().map(String::from)).collect() };
         let bytes = |off: usize, len: usize| -> Result<&[u8], String> {
-            payload.get(off..off + len).ok_or_else(|| "bytes out of range".to_string())
+            let end = off.checked_add(len).ok_or_else(|| "bytes out of range".to_string())?;
+            payload.get(off..end).ok_or_else(|| "bytes out of range".to_string())
         };
         let mut out = String::new();
         unsafe {
@@ -820,8 +842,8 @@ impl Context {
                         let mapped = self.gl.map_buffer_range(u(1), int(2), buf.len() as i32, glow::MAP_READ_BIT);
                         if !mapped.is_null() {
                             std::ptr::copy_nonoverlapping(mapped, buf.as_mut_ptr(), buf.len());
+                            self.gl.unmap_buffer(u(1));
                         }
-                        self.gl.unmap_buffer(u(1));
                     }
                     reply.bytes = Some(buf);
                 }
@@ -1032,9 +1054,31 @@ impl Context {
                     0x9240 => self.flip_y = num(2) != 0.0,
                     0x9241 => self.premultiply = num(2) != 0.0,
                     0x9243 => {}
-                    name => {
-                        self.state.pixel_store.insert(name, int(2));
-                        self.gl.pixel_store_i32(name, int(2));
+                    name @ (glow::PACK_ALIGNMENT | glow::UNPACK_ALIGNMENT) => {
+                        let v = int(2);
+                        if !matches!(v, 1 | 2 | 4 | 8) {
+                            return Err(format!("InvalidValueError: invalid alignment {v}"));
+                        }
+                        self.state.pixel_store.insert(name, v);
+                        self.gl.pixel_store_i32(name, v);
+                    }
+                    name @ (glow::PACK_ROW_LENGTH
+                        | glow::UNPACK_ROW_LENGTH
+                        | glow::PACK_SKIP_ROWS
+                        | glow::PACK_SKIP_PIXELS
+                        | glow::UNPACK_SKIP_ROWS
+                        | glow::UNPACK_SKIP_PIXELS
+                        | glow::UNPACK_SKIP_IMAGES
+                        | glow::UNPACK_IMAGE_HEIGHT) => {
+                        let v = int(2);
+                        if v < 0 {
+                            return Err(format!("InvalidValueError: negative pixelStorei value {v}"));
+                        }
+                        self.state.pixel_store.insert(name, v);
+                        self.gl.pixel_store_i32(name, v);
+                    }
+                    other => {
+                        return Err(format!("InvalidEnumError: unsupported pixelStorei parameter {other:#x}"));
                     }
                 },
                 "generateMipmap" => self.gl.generate_mipmap(u(1)),
@@ -1044,15 +1088,22 @@ impl Context {
                     let (target, level, internal, w, h, format, ty) = (u(1), int(2), int(3), int(4), int(5), u(6), u(7));
                     let at = num(8);
                     if at < 0.0 {
-                        self.gl.tex_image_2d(target, level, internal, w, h, 0, format, ty, glow::PixelUnpackData::Slice(None));
+                        self.with_client_unpack(|gl| {
+                            gl.tex_image_2d(target, level, internal, w, h, 0, format, ty, glow::PixelUnpackData::Slice(None));
+                        });
                     } else {
                         let page = bytes(at as usize, u(9) as usize)?;
                         self.check_upload(page.len(), w, h, 1, format, ty)?;
-                        let data = self.unpack_bytes(page, w, h, format, ty);
-                        self.gl.tex_image_2d(target, level, internal, w, h, 0, format, ty, glow::PixelUnpackData::Slice(Some(&data)));
+                        let data = self.unpack_bytes(page, w, h, format, ty)?;
+                        self.with_client_unpack(|gl| {
+                            gl.tex_image_2d(target, level, internal, w, h, 0, format, ty, glow::PixelUnpackData::Slice(Some(&data)));
+                        });
                     }
                 }
                 "texImage2DPbo" => {
+                    if self.state.unpack_buffer.is_none() {
+                        return Err("InvalidOperationError: texImage2DPbo requires a bound PIXEL_UNPACK_BUFFER".into());
+                    }
                     let pixels = glow::PixelUnpackData::BufferOffset(u(8));
                     self.gl.tex_image_2d(u(1), int(2), int(3), int(4), int(5), 0, u(6), u(7), pixels);
                 }
@@ -1068,10 +1119,15 @@ impl Context {
                     let (target, level, x, y, w, h, format, ty) = (u(1), int(2), int(3), int(4), int(5), int(6), u(7), u(8));
                     let page = bytes(u(9) as usize, u(10) as usize)?;
                     self.check_upload(page.len(), w, h, 1, format, ty)?;
-                    let data = self.unpack_bytes(page, w, h, format, ty);
-                    self.gl.tex_sub_image_2d(target, level, x, y, w, h, format, ty, glow::PixelUnpackData::Slice(Some(&data)));
+                    let data = self.unpack_bytes(page, w, h, format, ty)?;
+                    self.with_client_unpack(|gl| {
+                        gl.tex_sub_image_2d(target, level, x, y, w, h, format, ty, glow::PixelUnpackData::Slice(Some(&data)));
+                    });
                 }
                 "texSubImage2DPbo" => {
+                    if self.state.unpack_buffer.is_none() {
+                        return Err("InvalidOperationError: texSubImage2DPbo requires a bound PIXEL_UNPACK_BUFFER".into());
+                    }
                     let pixels = glow::PixelUnpackData::BufferOffset(u(9));
                     self.gl.tex_sub_image_2d(u(1), int(2), int(3), int(4), int(5), int(6), u(7), u(8), pixels);
                 }
@@ -1090,9 +1146,14 @@ impl Context {
                     if let Some(data) = data {
                         self.check_upload(data.len(), w, h, d, format, ty)?;
                     }
-                    self.gl.tex_image_3d(target, level, internal, w, h, d, 0, format, ty, glow::PixelUnpackData::Slice(data));
+                    self.with_client_unpack(|gl| {
+                        gl.tex_image_3d(target, level, internal, w, h, d, 0, format, ty, glow::PixelUnpackData::Slice(data));
+                    });
                 }
                 "texImage3DPbo" => {
+                    if self.state.unpack_buffer.is_none() {
+                        return Err("InvalidOperationError: texImage3DPbo requires a bound PIXEL_UNPACK_BUFFER".into());
+                    }
                     let pixels = glow::PixelUnpackData::BufferOffset(u(9));
                     self.gl.tex_image_3d(u(1), int(2), int(3), int(4), int(5), int(6), 0, u(7), u(8), pixels);
                 }
@@ -1100,9 +1161,14 @@ impl Context {
                     let data = bytes(u(11) as usize, u(12) as usize)?;
                     self.check_upload(data.len(), int(6), int(7), int(8), u(9), u(10))?;
                     let pixels = glow::PixelUnpackData::Slice(Some(data));
-                    self.gl.tex_sub_image_3d(u(1), int(2), int(3), int(4), int(5), int(6), int(7), int(8), u(9), u(10), pixels);
+                    self.with_client_unpack(|gl| {
+                        gl.tex_sub_image_3d(u(1), int(2), int(3), int(4), int(5), int(6), int(7), int(8), u(9), u(10), pixels);
+                    });
                 }
                 "texSubImage3DPbo" => {
+                    if self.state.unpack_buffer.is_none() {
+                        return Err("InvalidOperationError: texSubImage3DPbo requires a bound PIXEL_UNPACK_BUFFER".into());
+                    }
                     let pixels = glow::PixelUnpackData::BufferOffset(u(11));
                     self.gl.tex_sub_image_3d(u(1), int(2), int(3), int(4), int(5), int(6), int(7), int(8), u(9), u(10), pixels);
                 }
@@ -1263,16 +1329,31 @@ impl Context {
                 }
                 "clear" => self.gl.clear(u(1)),
                 "clearBufferfv" => {
+                    let buf = u(1);
+                    let need = if buf == glow::COLOR { 4 } else { 1 };
                     let v: Vec<f32> = nums(3).iter().map(|&x| x as f32).collect();
-                    self.gl.clear_buffer_f32_slice(u(1), u(2), &v);
+                    if v.len() < need {
+                        return Err("InvalidValueError: clearBufferfv requires enough components".into());
+                    }
+                    self.gl.clear_buffer_f32_slice(buf, u(2), &v);
                 }
                 "clearBufferiv" => {
+                    let buf = u(1);
+                    let need = if buf == glow::COLOR { 4 } else { 1 };
                     let v: Vec<i32> = nums(3).iter().map(|&x| x as i32).collect();
-                    self.gl.clear_buffer_i32_slice(u(1), u(2), &v);
+                    if v.len() < need {
+                        return Err("InvalidValueError: clearBufferiv requires enough components".into());
+                    }
+                    self.gl.clear_buffer_i32_slice(buf, u(2), &v);
                 }
                 "clearBufferuiv" => {
+                    let buf = u(1);
+                    let need = if buf == glow::COLOR { 4 } else { 1 };
                     let v: Vec<u32> = nums(3).iter().map(|&x| x as u32).collect();
-                    self.gl.clear_buffer_u32_slice(u(1), u(2), &v);
+                    if v.len() < need {
+                        return Err("InvalidValueError: clearBufferuiv requires enough components".into());
+                    }
+                    self.gl.clear_buffer_u32_slice(buf, u(2), &v);
                 }
                 "clearBufferfi" => self.gl.clear_buffer_depth_stencil(u(1), u(2), f(3), int(4)),
                 "colorMask" => {
@@ -1284,7 +1365,13 @@ impl Context {
                     self.gl.depth_mask(flag(1));
                 }
                 "depthFunc" => self.gl.depth_func(u(1)),
-                "depthRange" => self.gl.depth_range_f64(num(1), num(2)),
+                "depthRange" => {
+                    if self.es {
+                        self.gl.depth_range_f32(f(1), f(2));
+                    } else {
+                        self.gl.depth_range_f64(num(1), num(2));
+                    }
+                }
                 "blendFuncSeparate" => self.gl.blend_func_separate(u(1), u(2), u(3), u(4)),
                 "blendEquationSeparate" => self.gl.blend_equation_separate(u(1), u(2)),
                 "blendColor" => self.gl.blend_color(f(1), f(2), f(3), f(4)),
@@ -1312,6 +1399,10 @@ impl Context {
                     let (x, y, w, h, format, ty) = (int(1), int(2), int(3), int(4), u(5), u(6));
                     let resolved = self.begin_resolved_read();
                     if num(7) >= 0.0 {
+                        if self.state.pack_buffer.is_none() {
+                            self.end_resolved_read(resolved);
+                            return Err("InvalidOperationError: readPixels PBO path requires a bound PIXEL_PACK_BUFFER".into());
+                        }
                         let pixels = glow::PixelPackData::BufferOffset(u(7));
                         self.gl.read_pixels(x, y, w, h, format, ty, pixels);
                     } else {
@@ -1398,8 +1489,8 @@ mod tests {
 mod wgl {
     use std::ffi::{CString, c_void};
 
-    use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, WPARAM};
-    use windows::Win32::Graphics::Gdi::{GetDC, HDC};
+    use windows::Win32::Foundation::{FreeLibrary, HMODULE, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Graphics::Gdi::{GetDC, HDC, ReleaseDC};
     use windows::Win32::Graphics::OpenGL::{
         ChoosePixelFormat, HGLRC, PFD_DOUBLEBUFFER, PFD_DRAW_TO_WINDOW, PFD_MAIN_PLANE, PFD_SUPPORT_OPENGL,
         PFD_TYPE_RGBA, PIXELFORMATDESCRIPTOR, SetPixelFormat, wglCreateContext, wglDeleteContext, wglGetProcAddress,
@@ -1407,7 +1498,7 @@ mod wgl {
     };
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryA};
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, RegisterClassW, WINDOW_EX_STYLE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, WINDOW_EX_STYLE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
     };
     use windows::core::{PCSTR, s, w};
 
@@ -1420,8 +1511,26 @@ mod wgl {
 
     /// The hidden window every context draws through.
     pub(super) struct Platform {
+        hwnd: HWND,
         dc: HDC,
         opengl32: HMODULE,
+    }
+
+    impl Drop for Platform {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = wglMakeCurrent(self.dc, HGLRC::default());
+                if !self.dc.is_invalid() {
+                    let _ = ReleaseDC(Some(self.hwnd), self.dc);
+                }
+                if !self.hwnd.is_invalid() {
+                    let _ = DestroyWindow(self.hwnd);
+                }
+                if !self.opengl32.is_invalid() {
+                    let _ = FreeLibrary(self.opengl32);
+                }
+            }
+        }
     }
 
     impl Platform {
@@ -1456,6 +1565,10 @@ mod wgl {
                 )
                 .map_err(|e| e.to_string())?;
                 let dc = GetDC(Some(hwnd));
+                if dc.is_invalid() {
+                    let _ = DestroyWindow(hwnd);
+                    return Err("GetDC failed".into());
+                }
                 let pfd = PIXELFORMATDESCRIPTOR {
                     nSize: std::mem::size_of::<PIXELFORMATDESCRIPTOR>() as u16,
                     nVersion: 1,
@@ -1469,11 +1582,24 @@ mod wgl {
                 };
                 let format = ChoosePixelFormat(dc, &pfd);
                 if format == 0 {
+                    let _ = ReleaseDC(Some(hwnd), dc);
+                    let _ = DestroyWindow(hwnd);
                     return Err("no pixel format".into());
                 }
-                SetPixelFormat(dc, format, &pfd).map_err(|e| e.to_string())?;
-                let opengl32 = LoadLibraryA(s!("opengl32.dll")).map_err(|e| e.to_string())?;
-                Ok(Platform { dc, opengl32 })
+                if let Err(e) = SetPixelFormat(dc, format, &pfd) {
+                    let _ = ReleaseDC(Some(hwnd), dc);
+                    let _ = DestroyWindow(hwnd);
+                    return Err(e.to_string());
+                }
+                let opengl32 = match LoadLibraryA(s!("opengl32.dll")) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        let _ = ReleaseDC(Some(hwnd), dc);
+                        let _ = DestroyWindow(hwnd);
+                        return Err(e.to_string());
+                    }
+                };
+                Ok(Platform { hwnd, dc, opengl32 })
             }
         }
 

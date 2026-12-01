@@ -467,9 +467,13 @@ impl DocumentMutator<'_> {
     }
 
     pub fn insert_nodes_before(&mut self, anchor_node_id: usize, new_node_ids: &[usize]) {
-        let parent_id = self.doc.nodes[anchor_node_id].parent.unwrap();
+        let Some(parent_id) = self.doc.get_node(anchor_node_id).and_then(|n| n.parent) else {
+            return;
+        };
         self.add_children_to_parent(parent_id, new_node_ids, &|parent, child_ids| {
-            let node_child_idx = parent.index_of_child(anchor_node_id).unwrap();
+            let node_child_idx = parent
+                .index_of_child(anchor_node_id)
+                .unwrap_or(parent.children.len());
             parent
                 .children
                 .splice(node_child_idx..node_child_idx, child_ids.iter().copied());
@@ -482,9 +486,45 @@ impl DocumentMutator<'_> {
         child_ids: &[usize],
         insert_children_fn: &dyn Fn(&mut Node, &[usize]),
     ) {
+        let Some(new_parent_is_in_doc) = self
+            .doc
+            .get_node(parent_id)
+            .map(|n| n.flags.is_in_document())
+        else {
+            return;
+        };
+
+        // Detach each child from its previous parent BEFORE inserting into `new_parent`
+        // so moving a child within the same parent does not insert a duplicate and then
+        // remove both copies via `retain`.
+        let mut moved: Vec<(usize, bool)> = Vec::with_capacity(child_ids.len());
+        for child_id in child_ids.iter().copied() {
+            let Some(child) = self.doc.nodes.get_mut(child_id) else {
+                continue;
+            };
+            let old_parent_id = child.parent.replace(parent_id);
+            let child_was_in_doc = child.flags.is_in_document();
+            moved.push((child_id, child_was_in_doc));
+
+            if let Some(old_parent_id) = old_parent_id {
+                if let Some(old_parent) = self.doc.nodes.get_mut(old_parent_id) {
+                    old_parent.insert_damage(ALL_DAMAGE);
+                    if child_was_in_doc {
+                        if let Some(mut data) = old_parent.stylo_element_data.get_mut() {
+                            data.hint |= RestyleHint::restyle_subtree();
+                        }
+                        old_parent.mark_ancestors_dirty();
+                    }
+                    old_parent.children.retain(|id| *id != child_id);
+                    if old_parent_id != parent_id {
+                        self.maybe_record_node(old_parent_id);
+                    }
+                }
+            }
+        }
+
         let new_parent = &mut self.doc.nodes[parent_id];
         new_parent.insert_damage(ALL_DAMAGE);
-        let new_parent_is_in_doc = new_parent.flags.is_in_document();
 
         // TODO: make this fine grained / conditional based on ElementSelectorFlags
         if new_parent_is_in_doc {
@@ -497,30 +537,11 @@ impl DocumentMutator<'_> {
 
         insert_children_fn(new_parent, child_ids);
 
-        for child_id in child_ids.iter().copied() {
-            let child = &mut self.doc.nodes[child_id];
-            let old_parent_id = child.parent.replace(parent_id);
-
-            let child_was_in_doc = child.flags.is_in_document();
-            if new_parent_is_in_doc != child_was_in_doc {
+        for (child_id, child_was_in_doc) in moved {
+            if new_parent_is_in_doc && !child_was_in_doc {
                 self.process_added_subtree(child_id);
-            }
-
-            if let Some(old_parent_id) = old_parent_id {
-                let old_parent = &mut self.doc.nodes[old_parent_id];
-                old_parent.insert_damage(ALL_DAMAGE);
-
-                // TODO: make this fine grained / conditional based on ElementSelectorFlags
-                if child_was_in_doc {
-                    if let Some(mut data) = old_parent.stylo_element_data.get_mut() {
-                        data.hint |= RestyleHint::restyle_subtree();
-                    }
-                    // Mark ancestors dirty so the style traversal visits this subtree.
-                    old_parent.mark_ancestors_dirty();
-                }
-
-                old_parent.children.retain(|id| *id != child_id);
-                self.maybe_record_node(old_parent_id);
+            } else if !new_parent_is_in_doc && child_was_in_doc {
+                self.process_removed_subtree(child_id);
             }
         }
 
@@ -532,13 +553,17 @@ impl DocumentMutator<'_> {
         match self.next_sibling_id(anchor_node_id) {
             Some(id) => self.insert_nodes_before(id, new_node_ids),
             None => {
-                let parent_id = self.parent_id(anchor_node_id).unwrap();
-                self.append_children(parent_id, new_node_ids)
+                if let Some(parent_id) = self.parent_id(anchor_node_id) {
+                    self.append_children(parent_id, new_node_ids);
+                }
             }
         }
     }
 
     pub fn reparent_children(&mut self, old_parent_id: usize, new_parent_id: usize) {
+        if old_parent_id == new_parent_id {
+            return;
+        }
         let child_ids = std::mem::take(&mut self.doc.nodes[old_parent_id].children);
         self.maybe_record_node(old_parent_id);
         self.append_children(new_parent_id, &child_ids);
@@ -556,22 +581,30 @@ impl<'doc> DocumentMutator<'doc> {
             self.doc.has_canvas = self.doc.compute_has_canvas();
         }
 
-        if let Some(id) = self.title_node {
-            let title = self.doc.nodes[id].text_content();
+        if let Some(id) = self.title_node
+            && let Some(node) = self.doc.get_node(id)
+        {
+            let title = node.text_content();
             self.doc.shell_provider.set_window_title(title);
         }
 
         // Add/Update inline stylesheets (<style> elements)
         for id in self.style_nodes.drain() {
-            self.doc.process_style_element(id);
+            if self.doc.get_node(id).is_some() {
+                self.doc.process_style_element(id);
+            }
         }
 
         for id in self.form_nodes.drain() {
-            self.doc.reset_form_owner(id);
+            if self.doc.get_node(id).is_some() {
+                self.doc.reset_form_owner(id);
+            }
         }
 
         for id in self.media_nodes.drain() {
-            self.doc.media_element_added(id);
+            if self.doc.get_node(id).is_some() {
+                self.doc.media_element_added(id);
+            }
         }
 
         #[cfg(feature = "autofocus")]
@@ -775,7 +808,9 @@ impl<'doc> DocumentMutator<'doc> {
             return;
         }
 
-        let url = self.doc.resolve_url(href);
+        let Some(url) = self.doc.try_resolve_url(href) else {
+            return;
+        };
         let handler = ResourceHandler::new(
             self.doc.tx.clone(),
             self.doc.id(),
@@ -800,12 +835,16 @@ impl<'doc> DocumentMutator<'doc> {
     }
 
     fn unload_stylesheet(&mut self, node_id: usize) {
-        let node = &mut self.doc.nodes[node_id];
+        let Some(node) = self.doc.nodes.get_mut(node_id) else {
+            return;
+        };
         let Some(element) = node.element_data_mut() else {
-            unreachable!();
+            return;
         };
         let SpecialElementData::Stylesheet(stylesheet) = element.special_data.take() else {
-            unreachable!();
+            self.doc.nodes_to_stylesheet.remove(&node_id);
+            self.doc.set_svg_css_for_node(node_id, String::new());
+            return;
         };
 
         let guard = self.doc.guard.read();
@@ -827,7 +866,9 @@ impl<'doc> DocumentMutator<'doc> {
         let url_attr = if is_video { local_name!("poster") } else { local_name!("src") };
         if let Some(raw_src) = node.attr(url_attr) {
             if !raw_src.is_empty() {
-                let src = self.doc.resolve_url(raw_src);
+                let Some(src) = self.doc.try_resolve_url(raw_src) else {
+                    return;
+                };
                 let src_string = src.as_str();
 
                 // Check cache first
@@ -896,35 +937,39 @@ impl<'doc> DocumentMutator<'doc> {
 
         // Add content of "value" attribute as a text node child if:
         //   - Tag name is
-        if let ("input", Some("button" | "submit" | "reset"), Some(value)) =
-            (tagname, type_attr, value)
-        {
-            let value = value.to_string();
-            let id = self.create_text_node(&value);
-            self.append_children(target_id, &[id]);
-            return;
-        }
-        #[cfg(feature = "file_input")]
-        if let ("input", Some("file")) = (tagname, type_attr) {
-            let button_id = self.create_element(
-                qual_name!("button", html),
-                vec![
-                    Attribute {
-                        name: qual_name!("type", html),
-                        value: "button".to_string(),
-                    },
-                    Attribute {
-                        name: qual_name!("tabindex", html),
-                        value: "-1".to_string(),
-                    },
-                ],
-            );
-            let label_id = self.create_element(qual_name!("label", html), vec![]);
-            let text_id = self.create_text_node("No File Selected");
-            let button_text_id = self.create_text_node("Browse");
-            self.append_children(target_id, &[button_id, label_id]);
-            self.append_children(label_id, &[text_id]);
-            self.append_children(button_id, &[button_text_id]);
+        if tagname == "input" {
+            match type_attr {
+                Some("button" | "submit" | "reset") => {
+                    if let Some(value) = value {
+                        let value = value.to_string();
+                        let id = self.create_text_node(&value);
+                        self.append_children(target_id, &[id]);
+                    }
+                }
+                #[cfg(feature = "file_input")]
+                Some("file") => {
+                    let button_id = self.create_element(
+                        qual_name!("button", html),
+                        vec![
+                            Attribute {
+                                name: qual_name!("type", html),
+                                value: "button".to_string(),
+                            },
+                            Attribute {
+                                name: qual_name!("tabindex", html),
+                                value: "-1".to_string(),
+                            },
+                        ],
+                    );
+                    let label_id = self.create_element(qual_name!("label", html), vec![]);
+                    let text_id = self.create_text_node("No File Selected");
+                    let button_text_id = self.create_text_node("Browse");
+                    self.append_children(target_id, &[button_id, label_id]);
+                    self.append_children(label_id, &[text_id]);
+                    self.append_children(button_id, &[button_text_id]);
+                }
+                _ => {}
+            }
         }
     }
 }

@@ -162,7 +162,8 @@ impl ShellProvider for WindowShellProvider {
         self.window.set_cursor(Cursor::Icon(icon));
     }
     fn set_window_title(&self, title: String) {
-        self.window.set_title(&title);
+        let formatted = crate::window::format_window_title(&title);
+        self.window.set_title(&formatted);
     }
     fn set_fullscreen(&self, on: bool) {
         self.window.set_fullscreen(on.then_some(winit::monitor::Fullscreen::Borderless(None)));

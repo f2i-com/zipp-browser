@@ -114,7 +114,8 @@ impl ElementCx<'_> {
         let SpecialElementData::TableRoot(table) = &self.element.special_data else {
             return;
         };
-        let Some(grid_info) = &mut *table.computed_grid_info.borrow_mut() else {
+        let grid_info_borrow = table.computed_grid_info.borrow();
+        let Some(grid_info) = grid_info_borrow.as_ref() else {
             return;
         };
 
@@ -130,7 +131,10 @@ impl ElementCx<'_> {
             .zip(rows.sizes.iter())
             .zip(rows.gutters.iter().skip(1))
         {
-            let row_node = &self.context.dom.get_node(row.node_id).unwrap();
+            let Some(row_node) = self.context.dom.get_node(row.node_id) else {
+                y += (height + gutter) as f64;
+                continue;
+            };
             let Some(style) = row_node.primary_styles() else {
                 continue;
             };
@@ -814,8 +818,11 @@ enum BackgroundSizeComputeMode {
 
 #[inline]
 fn compute_space_count_and_gap(bg_size: f64, size: f64) -> (u32, f64) {
+    if !size.is_finite() || size <= 0.0 || !bg_size.is_finite() || bg_size <= 0.0 {
+        return (1, 0.0);
+    }
     let modulo = bg_size % size;
-    let count = (((bg_size - modulo) / size) as u32).max(1);
+    let count = (((bg_size - modulo) / size) as u32).clamp(1, 256);
     let gap = if count > 1 {
         modulo / (count - 1) as f64
     } else {

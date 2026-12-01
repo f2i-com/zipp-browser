@@ -24,7 +24,7 @@ cache = ["dep:reqwest-middleware", "dep:http-cache-reqwest", "dep:directories"]
 [dependencies]
 # In-repo
 zipp-dom = { workspace = true }
-zipp-renderer = { workspace = true }
+zipp-renderer = { workspace = true, features = ["window-renderer"] }
 
 # AnyRender
 anyrender = { workspace = true }

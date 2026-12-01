@@ -8,8 +8,9 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::limits::Limit;
@@ -22,6 +23,8 @@ use crate::bundle::{normalize_vfs_path, DatabaseConfig};
 const MAX_OPEN_HANDLES: usize = 128;
 const MAX_RESULT_ROWS: usize = 10_000;
 const MAX_RESULT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_QUERY_TICKS: u64 = 50_000;
+const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 pub struct SqlStorage {
@@ -158,6 +161,12 @@ impl SqlStorage {
         }
     }
 
+    pub fn clear_xdb_collections(&self) {
+        if let Ok(conn) = self.kv_conn.lock() {
+            let _ = conn.execute("DELETE FROM xdb_collections", []);
+        }
+    }
+
     pub fn normalize_db_key(raw: &str) -> (String, bool) {
         let mut s = raw.trim().to_string();
         if s.is_empty() || s == ":memory:" || s == "sqlite::memory:" || s == "sqlite://:memory:" {
@@ -249,12 +258,17 @@ impl SqlStorage {
              PRAGMA synchronous=NORMAL;
              PRAGMA foreign_keys=ON;
              PRAGMA temp_store=MEMORY;
-             PRAGMA cache_size=-4000;",
+             PRAGMA cache_size=-4000;
+             PRAGMA max_page_count=65536;",
         );
         let _ = conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, 16 * 1024 * 1024);
         let _ = conn.set_limit(Limit::SQLITE_LIMIT_SQL_LENGTH, 1024 * 1024);
         let _ = conn.set_limit(Limit::SQLITE_LIMIT_LIKE_PATTERN_LENGTH, 512);
         let _ = conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0);
+        let _ = conn.set_limit(Limit::SQLITE_LIMIT_EXPR_DEPTH, 100);
+        let _ = conn.set_limit(Limit::SQLITE_LIMIT_COMPOUND_SELECT, 50);
+        let _ = conn.set_limit(Limit::SQLITE_LIMIT_VARIABLE_NUMBER, 999);
+        let _ = conn.set_limit(Limit::SQLITE_LIMIT_COLUMN, 512);
 
         conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
             AuthAction::Attach { .. } | AuthAction::Detach { .. } => Authorization::Deny,
@@ -293,16 +307,7 @@ impl SqlStorage {
                 if pragma_value.is_some()
                     && !matches!(
                         lower.as_str(),
-                        "foreign_keys"
-                            | "user_version"
-                            | "application_id"
-                            | "journal_mode"
-                            | "synchronous"
-                            | "busy_timeout"
-                            | "temp_store"
-                            | "cache_size"
-                            | "mmap_size"
-                            | "wal_autocheckpoint"
+                        "foreign_keys" | "user_version" | "application_id"
                     )
                 {
                     return Authorization::Deny;
@@ -338,7 +343,17 @@ impl SqlStorage {
                     }
                 }
             }
-            let conn = Self::open_configured_connection(Some(&path))?;
+            let mut conn = Self::open_configured_connection(Some(&path))?;
+            let seed_deadline = Instant::now() + QUERY_TIMEOUT;
+            let seed_ticks = Arc::new(AtomicU64::new(0));
+            let seed_ticks_cb = Arc::clone(&seed_ticks);
+            let _ = conn.progress_handler(
+                1000,
+                Some(move || {
+                    let t = seed_ticks_cb.fetch_add(1, Ordering::Relaxed) + 1;
+                    t > MAX_QUERY_TICKS || Instant::now() > seed_deadline
+                }),
+            );
             if let Some(seed_sql) = &cfg.seed_sql {
                 let norm = normalize_vfs_path(seed_sql);
                 let sql_text = vfs
@@ -375,6 +390,8 @@ pub struct RequestSqlBridge {
     handles: HashMap<u64, Connection>,
     next_id: u64,
     abort: Arc<AtomicBool>,
+    query_deadline: Arc<Mutex<Option<Instant>>>,
+    query_ticks: Arc<AtomicU64>,
 }
 
 impl RequestSqlBridge {
@@ -384,6 +401,21 @@ impl RequestSqlBridge {
             handles: HashMap::new(),
             next_id: 1,
             abort,
+            query_deadline: Arc::new(Mutex::new(None)),
+            query_ticks: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn begin_query_budget(&self) {
+        self.query_ticks.store(0, Ordering::Relaxed);
+        if let Ok(mut d) = self.query_deadline.lock() {
+            *d = Some(Instant::now() + QUERY_TIMEOUT);
+        }
+    }
+
+    fn end_query_budget(&self) {
+        if let Ok(mut d) = self.query_deadline.lock() {
+            *d = None;
         }
     }
 
@@ -402,9 +434,24 @@ impl RequestSqlBridge {
                     Ok(path) => match SqlStorage::open_configured_connection(path.as_deref()) {
                         Ok(mut conn) => {
                             let abort = self.abort.clone();
+                            let deadline = Arc::clone(&self.query_deadline);
+                            let ticks = Arc::clone(&self.query_ticks);
                             let _ = conn.progress_handler(
                                 1000,
-                                Some(move || abort.load(Ordering::Relaxed)),
+                                Some(move || {
+                                    if abort.load(Ordering::Relaxed) {
+                                        return true;
+                                    }
+                                    let t = ticks.fetch_add(1, Ordering::Relaxed) + 1;
+                                    if t > MAX_QUERY_TICKS {
+                                        return true;
+                                    }
+                                    deadline
+                                        .lock()
+                                        .ok()
+                                        .and_then(|d| *d)
+                                        .is_some_and(|lim| Instant::now() > lim)
+                                }),
                             );
                             let id = self.next_id;
                             self.next_id += 1;
@@ -423,7 +470,10 @@ impl RequestSqlBridge {
                 let Some(conn) = self.handles.get(&id) else {
                     return json!({ "error": format!("Invalid sqlite handle {id}"), "code": 21, "unique": false }).to_string();
                 };
-                match run_execute(conn, sql, params_raw) {
+                self.begin_query_budget();
+                let res = run_execute(conn, sql, params_raw);
+                self.end_query_budget();
+                match res {
                     Ok(v) => v.to_string(),
                     Err(e) => classify_sqlite_error(&e).to_string(),
                 }
@@ -435,7 +485,10 @@ impl RequestSqlBridge {
                 let Some(conn) = self.handles.get(&id) else {
                     return json!({ "error": format!("Invalid sqlite handle {id}"), "code": 21, "unique": false }).to_string();
                 };
-                match run_query(conn, sql, params_raw) {
+                self.begin_query_budget();
+                let res = run_query(conn, sql, params_raw);
+                self.end_query_budget();
+                match res {
                     Ok(v) => v.to_string(),
                     Err(e) => classify_sqlite_error(&e).to_string(),
                 }
@@ -446,7 +499,10 @@ impl RequestSqlBridge {
                 let Some(conn) = self.handles.get(&id) else {
                     return json!({ "error": format!("Invalid sqlite handle {id}"), "code": 21, "unique": false }).to_string();
                 };
-                match apply_seed_json(conn, payload) {
+                self.begin_query_budget();
+                let res = apply_seed_json(conn, payload);
+                self.end_query_budget();
+                match res {
                     Ok(v) => v.to_string(),
                     Err(e) => classify_sqlite_error(&e).to_string(),
                 }
@@ -539,15 +595,17 @@ fn run_query(conn: &Connection, sql: &str, params_raw: &str) -> Result<Value, St
             let mut arr = Vec::with_capacity(col_count);
             for i in 0..col_count {
                 let vref = row.get_ref(i).map_err(|e| e.to_string())?;
-                let jv = sql_ref_to_json(vref);
-                total_bytes += match &jv {
-                    Value::String(s) => s.len(),
+                // Charge raw byte cost BEFORE expanding large BLOBs into JSON arrays.
+                let est = match vref {
+                    ValueRef::Blob(b) => b.len().saturating_mul(6).saturating_add(32),
+                    ValueRef::Text(t) => t.len().saturating_add(4),
                     _ => 8,
                 };
-                arr.push(jv);
-            }
-            if total_bytes > MAX_RESULT_BYTES {
-                return Err("SQLite query result exceeded maximum byte limit".into());
+                total_bytes = total_bytes.saturating_add(est);
+                if total_bytes > MAX_RESULT_BYTES {
+                    return Err("SQLite query result exceeded maximum byte limit".into());
+                }
+                arr.push(sql_ref_to_json(vref));
             }
             rows_out.push(Value::Array(arr));
         }
@@ -595,28 +653,10 @@ fn json_to_sql_value(v: &Value) -> SqlValue {
                     .collect();
                 return SqlValue::Blob(bytes);
             }
-            if let Some(Value::String(hex)) = map.get("hex") {
-                if let Some(bytes) = decode_hex(hex) {
-                    return SqlValue::Blob(bytes);
-                }
-            }
             SqlValue::Text(v.to_string())
         }
         Value::Array(_) => SqlValue::Text(v.to_string()),
     }
-}
-
-fn decode_hex(hex: &str) -> Option<Vec<u8>> {
-    if !hex.len().is_multiple_of(2) {
-        return None;
-    }
-    let mut out = Vec::with_capacity(hex.len() / 2);
-    let bytes = hex.as_bytes();
-    for i in (0..bytes.len()).step_by(2) {
-        let s = std::str::from_utf8(&bytes[i..i + 2]).ok()?;
-        out.push(u8::from_str_radix(s, 16).ok()?);
-    }
-    Some(out)
 }
 
 fn encode_hex(bytes: &[u8]) -> String {

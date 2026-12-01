@@ -3668,13 +3668,24 @@ var __locUrl = {};
     if (pathStart < 0) pathStart = href.length;
     var hostPort = href.substring(0, pathStart);
     href = href.substring(pathStart) || "/";
-    var portIdx = hostPort.indexOf(":");
-    if (portIdx >= 0) {
-        __locUrl.hostname = hostPort.substring(0, portIdx);
-        __locUrl.port = hostPort.substring(portIdx + 1);
+    if (hostPort.charAt(0) === "[") {
+        var closeBracket = hostPort.indexOf("]");
+        if (closeBracket >= 0) {
+            __locUrl.hostname = hostPort.substring(0, closeBracket + 1);
+            __locUrl.port = hostPort.charAt(closeBracket + 1) === ":" ? hostPort.substring(closeBracket + 2) : "";
+        } else {
+            __locUrl.hostname = hostPort;
+            __locUrl.port = "";
+        }
     } else {
-        __locUrl.hostname = hostPort;
-        __locUrl.port = "";
+        var portIdx = hostPort.indexOf(":");
+        if (portIdx >= 0) {
+            __locUrl.hostname = hostPort.substring(0, portIdx);
+            __locUrl.port = hostPort.substring(portIdx + 1);
+        } else {
+            __locUrl.hostname = hostPort;
+            __locUrl.port = "";
+        }
     }
     var hashIdx = href.indexOf("#");
     if (hashIdx >= 0) { __locUrl.hash = href.substring(hashIdx); href = href.substring(0, hashIdx); } else { __locUrl.hash = ""; }
@@ -3748,16 +3759,22 @@ var _rafId=0, _tid=1000;
 // every WebGL page has one -- recursed instead of animating.
 var __rafQueue = [];
 var __rafCancelled = Object.create(null);
+var __inRafBatch = false;
 function __zippRunAnimationFrame(now) {
     var batch = __rafQueue;
     __rafQueue = [];
-    for (var i = 0; i < batch.length; i++) {
-        var id = batch[i][0];
-        if (__rafCancelled[id]) { delete __rafCancelled[id]; continue; }
-        try { batch[i][1](now); }
-        catch (e) { env.log('error', 'animation frame callback threw: ' + ((e && (e.stack || e.message)) || e)); }
+    __inRafBatch = true;
+    try {
+        for (var i = 0; i < batch.length; i++) {
+            var id = batch[i][0];
+            if (__rafCancelled[id]) { delete __rafCancelled[id]; continue; }
+            try { batch[i][1](now); }
+            catch (e) { env.log('error', 'animation frame callback threw: ' + ((e && (e.stack || e.message)) || e)); }
+        }
+    } finally {
+        __inRafBatch = false;
+        __rafCancelled = Object.create(null);
     }
-    __rafCancelled = Object.create(null);
     return batch.length;
 }
 // A URL from script, resolved against the page.
@@ -4821,7 +4838,7 @@ var window = {
     sessionStorage:sessionStorage, localStorage:localStorage,
     getComputedStyle:__getComputedStyle,
     requestAnimationFrame:function(fn){var id=++_rafId;if(typeof fn==="function")__rafQueue.push([id,fn]);return id;},
-    cancelAnimationFrame:function(id){__rafCancelled[id]=true;for(var i=0;i<__rafQueue.length;i++){if(__rafQueue[i][0]===id){__rafQueue.splice(i,1);break;}}},
+    cancelAnimationFrame:function(id){for(var i=0;i<__rafQueue.length;i++){if(__rafQueue[i][0]===id){__rafQueue.splice(i,1);return;}}if(__inRafBatch)__rafCancelled[id]=true;},
     // Queue timer callbacks for post-script execution (calling them synchronously
     // causes the IIFE dispatch loop to exit prematurely from deeply nested throws)
     setTimeout:function(fn,ms){return __zippSetTimer(fn,ms,Array.prototype.slice.call(arguments,2),false);},
@@ -5213,6 +5230,9 @@ var __zippDesktopPlatform = navigator.platform;
 var __zippMobileUA = "Mozilla/5.0 (Linux; Android 16; Pixel 9a) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 Zipp/1.0";
 function __zippSetMobileMode(on) {
     navigator.maxTouchPoints = on ? 5 : 0;
+    if (window.screen && window.screen.orientation) {
+        window.screen.orientation.type = on ? "portrait-primary" : "landscape-primary";
+    }
     if (on) {
         if (!("ontouchstart" in window)) window.ontouchstart = null;
         navigator.userAgent = __zippMobileUA;

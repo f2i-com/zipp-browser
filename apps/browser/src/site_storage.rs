@@ -19,6 +19,8 @@ use std::time::Duration;
 /// What a site may keep, each kind in its own folder (`session` stays in memory
 /// for the lifetime of this browser process, per origin).
 const KINDS: &[&str] = &["idb", "local", "session"];
+/// Per-origin storage quota (5 MiB), matching standard browser limits.
+const MAX_ORIGIN_BYTES: usize = 5 * 1024 * 1024;
 
 static SESSION_STORE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 /// In-memory-only store for `localStorage` and `IndexedDB` when running in Incognito mode.
@@ -136,27 +138,98 @@ pub fn read(doc: &url::Url, kind: &str, name: &str) -> Result<Option<String>, St
 
 /// Keep `data` under `name`, or with `None` remove it.
 pub fn write(doc: &url::Url, kind: &str, name: &str, data: Option<String>) -> Result<(), String> {
+    if let Some(ref v) = data
+        && v.len() > MAX_ORIGIN_BYTES
+    {
+        return Err("QuotaExceededError: storage quota exceeded".into());
+    }
     if kind == "session" {
-        let key = format!("{}::{name}", origin_key(doc).ok_or("SecurityError: this document cannot keep storage")?);
+        let origin = origin_key(doc).ok_or("SecurityError: this document cannot keep storage")?;
+        let prefix = format!("{origin}::");
+        let key = format!("{prefix}{name}");
         let mut store = lock(session_store());
         match data {
-            Some(v) => { store.insert(key, v); }
-            None => { store.remove(&key); }
+            Some(v) => {
+                let current: usize = store
+                    .iter()
+                    .filter(|(k, _)| k.starts_with(&prefix) && *k != &key)
+                    .map(|(_, val)| val.len())
+                    .sum();
+                if current.saturating_add(v.len()) > MAX_ORIGIN_BYTES {
+                    return Err("QuotaExceededError: storage quota exceeded".into());
+                }
+                store.insert(key, v);
+            }
+            None => {
+                store.remove(&key);
+            }
         }
         return Ok(());
     }
     if zipp_shell::profile::is_incognito() {
         let key = ephemeral_key(doc, kind, name)?;
+        let origin = origin_key(doc).ok_or("SecurityError: this document cannot keep storage")?;
+        let prefix = format!("{origin}::");
         let mut store = lock(ephemeral_store());
         match data {
-            Some(v) => { store.insert(key, v); }
-            None => { store.remove(&key); }
+            Some(v) => {
+                let current: usize = store
+                    .iter()
+                    .filter(|(k, _)| k.starts_with(&prefix) && *k != &key)
+                    .map(|(_, val)| val.len())
+                    .sum();
+                if current.saturating_add(v.len()) > MAX_ORIGIN_BYTES {
+                    return Err("QuotaExceededError: storage quota exceeded".into());
+                }
+                store.insert(key, v);
+            }
+            None => {
+                store.remove(&key);
+            }
         }
         return Ok(());
     }
     let path = file_for(doc, kind, name)?;
     let s = saver();
-    lock(&s.pending).insert(path, data);
+    if let Some(ref v) = data {
+        let _disk = lock(&s.disk);
+        let mut pending = lock(&s.pending);
+        if let Some(odir) = origin_dir(doc) {
+            let mut sizes: HashMap<PathBuf, usize> = HashMap::new();
+            for k in ["idb", "local"] {
+                if let Ok(entries) = std::fs::read_dir(odir.join(k)) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        if p.extension().and_then(|e| e.to_str()) == Some("json")
+                            && let Ok(meta) = entry.metadata()
+                        {
+                            sizes.insert(p, meta.len() as usize);
+                        }
+                    }
+                }
+            }
+            for (p, val) in pending.iter() {
+                if p.starts_with(&odir) {
+                    match val {
+                        Some(s_val) => {
+                            sizes.insert(p.clone(), s_val.len());
+                        }
+                        None => {
+                            sizes.remove(p);
+                        }
+                    }
+                }
+            }
+            sizes.remove(&path);
+            let current: usize = sizes.values().copied().fold(0usize, usize::saturating_add);
+            if current.saturating_add(v.len()) > MAX_ORIGIN_BYTES {
+                return Err("QuotaExceededError: storage quota exceeded".into());
+            }
+        }
+        pending.insert(path, data);
+    } else {
+        lock(&s.pending).insert(path, None);
+    }
     s.changed.notify_one();
     Ok(())
 }

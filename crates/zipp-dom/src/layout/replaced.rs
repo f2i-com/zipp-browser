@@ -99,8 +99,8 @@ pub fn replaced_measure_function(
         .maybe_resolve(basis_for_max_and_preferred, resolve_calc_value)
         .or(available_width)
         .maybe_min(available_width)
-        .maybe_max(min_size)
-        .maybe_sub(box_sizing_adjustment);
+        .maybe_sub(box_sizing_adjustment)
+        .maybe_max(min_size);
     let attr_size = image_context.attr_size;
 
     let unclamped_size = 'size: {
@@ -206,7 +206,7 @@ pub fn replaced_measure_function(
             let max_width = max_size.width.unwrap();
             let max_height = max_size.height.unwrap();
             match (aspect_ratio, inv_aspect_ratio) {
-                (Some(ar), Some(inv)) => {
+                (Some(ar), Some(inv)) if size.width > 0.0 && size.height > 0.0 => {
                     if max_width / size.width <= max_height / size.height {
                         Size {
                             width: max_width,
@@ -227,7 +227,7 @@ pub fn replaced_measure_function(
             let min_width = min_size.width.unwrap();
             let min_height = min_size.height.unwrap();
             match (aspect_ratio, inv_aspect_ratio) {
-                (Some(ar), Some(inv)) => {
+                (Some(ar), Some(inv)) if size.width > 0.0 && size.height > 0.0 => {
                     if min_width / size.width <= min_height / size.height {
                         Size {
                             width: (min_height * ar).maybe_min(max_size.width),

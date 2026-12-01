@@ -474,6 +474,16 @@ pub(crate) fn handle_click(
     event: &PointerEvent,
     dispatch_event: &mut dyn FnMut(DomEvent),
 ) {
+    handle_click_inner(doc, target, event, dispatch_event, true);
+}
+
+fn handle_click_inner(
+    doc: &mut BaseDocument,
+    target: usize,
+    event: &PointerEvent,
+    dispatch_event: &mut dyn FnMut(DomEvent),
+    allow_label: bool,
+) {
     let double_click_event = event.clone();
     // The page cancelled the pointer down: the click leaves focus alone.
     let keep_focus = doc.pointerdown_prevented;
@@ -483,10 +493,10 @@ pub(crate) fn handle_click(
     let mut focused = false;
     let matched = 'matched: {
         while let Some(node_id) = maybe_node_id {
-            let maybe_element = {
-                let node = &mut doc.nodes[node_id];
-                node.data.downcast_element_mut()
+            let Some(node) = doc.nodes.get_mut(node_id) else {
+                break 'matched false;
             };
+            let maybe_element = node.data.downcast_element_mut();
 
             let Some(el) = maybe_element else {
                 maybe_node_id = doc.nodes[node_id].parent;
@@ -548,14 +558,17 @@ pub(crate) fn handle_click(
                     break 'matched true;
                 }
                 // Clicking labels triggers click, and possibly input event, of associated input
-                local_name!("label") => {
+                local_name!("label") if allow_label => {
                     if let Some(target_node_id) =
                         doc.label_bound_input_element(node_id).map(|n| n.id)
                     {
-                        // Apply default click event action for target node
-                        let target_node = doc.get_node_mut(target_node_id).unwrap();
-                        let syn_event = target_node.synthetic_click_event_data(event.mods);
-                        handle_click(doc, target_node_id, &syn_event, dispatch_event);
+                        // Apply default click event action for target node (with
+                        // `allow_label = false` so non-text/non-check inputs inside
+                        // `<label>` cannot recurse back into the enclosing label).
+                        if let Some(target_node) = doc.get_node_mut(target_node_id) {
+                            let syn_event = target_node.synthetic_click_event_data(event.mods);
+                            handle_click_inner(doc, target_node_id, &syn_event, dispatch_event, false);
+                        }
                         break 'matched true;
                     }
                 }

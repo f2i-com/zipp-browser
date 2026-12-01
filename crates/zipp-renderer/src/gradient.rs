@@ -378,7 +378,7 @@ fn resolve_color_stops<T>(
                 .push(peniko::ColorStop { color, offset: 0.0 });
         }
 
-        match hint {
+        match hint.take() {
             None => gradient.stops.push(peniko::ColorStop { color, offset }),
             Some(hint) => {
                 let Some(&last_stop) = gradient.stops.last() else {
@@ -461,8 +461,16 @@ fn resolve_color_stops<T>(
     if repeating && gradient.stops.len() > 1 {
         let first_offset = gradient.stops.first().unwrap().offset;
         let last_offset = gradient.stops.last().unwrap().offset;
+        let span = last_offset - first_offset;
+        if span <= 0.0 || !span.is_finite() {
+            let last_color = gradient.stops.last().unwrap().color;
+            gradient.stops.clear();
+            gradient.stops.push(peniko::ColorStop { color: last_color, offset: 0.0 });
+            gradient.stops.push(peniko::ColorStop { color: last_color, offset: 1.0 });
+            return (0.0, 1.0);
+        }
         if first_offset != 0.0 || last_offset != 1.0 {
-            let scale_inv = 1e-7_f32.max(1.0 / (last_offset - first_offset));
+            let scale_inv = 1e-7_f32.max(1.0 / span);
             for stop in &mut *gradient.stops {
                 stop.offset = (stop.offset - first_offset) * scale_inv;
             }

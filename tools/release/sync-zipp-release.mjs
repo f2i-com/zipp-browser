@@ -7,7 +7,7 @@
  *
  * Usage:
  *   node tools/release/sync-zipp-release.mjs --check [--allow-older-zipp]
- *   node tools/release/sync-zipp-release.mjs --apply [--tag v0.0.40] [--no-lock]
+ *   node tools/release/sync-zipp-release.mjs --apply [--tag v0.0.44] [--no-lock]
  */
 
 import { execFileSync } from 'node:child_process';
@@ -23,7 +23,24 @@ const MANIFESTS = [
 ];
 
 const ZIPP_REPO = process.env.ZIPP_REPO || 'f2i-com/zipp.org';
-const ZIPP_VM_RE = /(zipp-vm\s*=\s*\{[^}\n]*git\s*=\s*"https:\/\/github\.com\/f2i-com\/zipp\.org"[^}\n]*)(?:tag|branch|rev)\s*=\s*"([^"]+)"/;
+const TAG_RE = /^[A-Za-z0-9._-]+$/;
+
+function escapeRegExp(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+const ZIPP_REPO_ESC = escapeRegExp(ZIPP_REPO);
+const ZIPP_VM_LINE_RE = new RegExp(
+  `(zipp-vm\\s*=\\s*\\{[^}\\n]*git\\s*=\\s*"https:\\/\\/github\\.com\\/${ZIPP_REPO_ESC}(?:\\.git)?"[^}\\n]*)`
+);
+const ZIPP_VM_REV_RE = /\b(?:tag|branch|rev)\s*=\s*"([^"]+)"/;
+
+function validateTag(tag) {
+  if (typeof tag !== 'string' || !TAG_RE.test(tag)) {
+    throw new Error(`Invalid ZIPP release tag: ${JSON.stringify(tag)}`);
+  }
+  return tag;
+}
 
 function ghHeaders() {
   const headers = {
@@ -45,27 +62,38 @@ export async function fetchLatestZippRelease(fetchImpl = globalThis.fetch) {
   if (!data?.tag_name || typeof data.tag_name !== 'string') {
     throw new Error(`Unexpected GitHub API payload from ${url}: missing tag_name`);
   }
+  const tag = validateTag(data.tag_name);
   return {
-    tag: data.tag_name,
-    url: data.html_url || `https://github.com/${ZIPP_REPO}/releases/tag/${data.tag_name}`,
+    tag,
+    url: data.html_url || `https://github.com/${ZIPP_REPO}/releases/tag/${tag}`,
   };
 }
 
 export function readDeclaredZippTag(manifestPath) {
   const content = fs.readFileSync(manifestPath, 'utf8');
-  const m = content.match(ZIPP_VM_RE);
-  if (!m) {
+  const lineMatch = content.match(ZIPP_VM_LINE_RE);
+  if (!lineMatch) {
     throw new Error(`Could not find zipp-vm git dependency in ${manifestPath}`);
   }
-  return m[2];
+  const revMatch = lineMatch[0].match(ZIPP_VM_REV_RE);
+  if (!revMatch) {
+    throw new Error(`Could not find zipp-vm tag/branch/rev in ${manifestPath}`);
+  }
+  return validateTag(revMatch[1]);
 }
 
 export function writeDeclaredZippTag(manifestPath, tag) {
+  validateTag(tag);
   const content = fs.readFileSync(manifestPath, 'utf8');
-  if (!ZIPP_VM_RE.test(content)) {
+  if (!ZIPP_VM_LINE_RE.test(content)) {
     throw new Error(`Could not find zipp-vm git dependency in ${manifestPath}`);
   }
-  const updated = content.replace(ZIPP_VM_RE, `$1tag = "${tag}"`);
+  const updated = content.replace(ZIPP_VM_LINE_RE, (full) => {
+    if (!ZIPP_VM_REV_RE.test(full)) {
+      throw new Error(`Could not find zipp-vm tag/branch/rev in ${manifestPath}`);
+    }
+    return full.replace(ZIPP_VM_REV_RE, () => `tag = "${tag}"`);
+  });
   if (updated !== content) {
     fs.writeFileSync(manifestPath, updated, 'utf8');
     return true;
@@ -81,9 +109,28 @@ function writeGithubOutput(kv) {
   const out = process.env.GITHUB_OUTPUT;
   if (!out) return;
   const lines = Object.entries(kv)
-    .map(([k, v]) => `${k}=${v}\n`)
+    .map(([k, v]) => {
+      if (/[\r\n]/.test(String(k)) || /[\r\n]/.test(String(v))) {
+        throw new Error(`Refusing multiline GITHUB_OUTPUT entry for ${k}`);
+      }
+      return `${k}=${v}\n`;
+    })
     .join('');
   fs.appendFileSync(out, lines);
+}
+
+function isMainEntry() {
+  if (!process.argv[1]) return false;
+  try {
+    const argvReal = fs.realpathSync(path.resolve(process.argv[1]));
+    const selfReal = fs.realpathSync(fileURLToPath(import.meta.url));
+    if (process.platform === 'win32') {
+      return argvReal.toLowerCase() === selfReal.toLowerCase();
+    }
+    return argvReal === selfReal;
+  } catch {
+    return path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  }
 }
 
 async function main() {
@@ -93,7 +140,14 @@ async function main() {
   const allowOlder = args.includes('--allow-older-zipp') || /^(1|true)$/i.test(process.env.ALLOW_OLDER_ZIPP ?? '');
   const noLock = args.includes('--no-lock');
   const tagIdx = args.indexOf('--tag');
-  const explicitTag = tagIdx >= 0 ? args[tagIdx + 1] : null;
+  let explicitTag = null;
+  if (tagIdx >= 0) {
+    const val = args[tagIdx + 1];
+    if (!val || val.startsWith('-')) {
+      throw new Error('--tag requires a release tag value (e.g. --tag v0.0.44)');
+    }
+    explicitTag = validateTag(val);
+  }
 
   const manifests = existingManifests();
   if (manifests.length === 0) {
@@ -154,9 +208,9 @@ async function main() {
   }
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMainEntry()) {
   main().catch((err) => {
     console.error(`[zipp-sync] ERROR: ${err.message}`);
-    process.exit(1);
+    process.exitCode = 1;
   });
 }

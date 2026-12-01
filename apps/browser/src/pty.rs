@@ -180,16 +180,30 @@ impl Options {
     pub(crate) fn from_json(text: &str) -> Result<Options, String> {
         let v: serde_json::Value = if text.is_empty() { serde_json::json!({}) } else { serde_json::from_str(text).map_err(|e| format!("TypeError: options: {e}"))? };
         let num = |v: &serde_json::Value| v.as_u64().map(|n| n.min(u16::MAX as u64) as u16);
+        let jail = if let Some(root) = v["jail"]["root"].as_str() {
+            let parse_id = |field: &str| -> Result<u32, String> {
+                match &v["jail"][field] {
+                    serde_json::Value::Null => Ok(0),
+                    val => val
+                        .as_u64()
+                        .and_then(|n| u32::try_from(n).ok())
+                        .ok_or_else(|| format!("TypeError: jail.{field} out of range")),
+                }
+            };
+            Some(Jail {
+                root: root.to_string(),
+                uid: parse_id("uid")?,
+                gid: parse_id("gid")?,
+            })
+        } else {
+            None
+        };
         Ok(Options {
             cwd: v["cwd"].as_str().filter(|s| !s.is_empty()).map(String::from),
             cols: num(&v["cols"]),
             rows: num(&v["rows"]),
             env: v["env"].as_object().map(|o| o.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect()).unwrap_or_default(),
-            jail: v["jail"]["root"].as_str().map(|root| Jail {
-                root: root.to_string(),
-                uid: v["jail"]["uid"].as_u64().unwrap_or(0) as u32,
-                gid: v["jail"]["gid"].as_u64().unwrap_or(0) as u32,
-            }),
+            jail,
             user: v["user"].as_u64().filter(|n| (1..=u32::MAX as u64).contains(n)).map(|n| n as u32),
         })
     }
@@ -315,13 +329,17 @@ pub(crate) fn spawn(id: u64, program: &str, args: &[String], options: Options) -
                 }
             }
         }
-        let mut status = 0;
-        // SAFETY: the child this module started.
-        unsafe { libc::waitpid(pid, &mut status, 0) };
-        let code = if libc::WIFEXITED(status) { libc::WEXITSTATUS(status) } else { 128 + libc::WTERMSIG(status) };
+        // Remove from the active table before reaping so a concurrent `kill()`
+        // cannot target a reused PID after `waitpid`.
         if let Some(ptys) = PTYS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             ptys.remove(&id);
         }
+        let mut status = 0;
+        // SAFETY: the child this module started.
+        while unsafe { libc::waitpid(pid, &mut status, 0) } < 0
+            && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+        {}
+        let code = if libc::WIFEXITED(status) { libc::WEXITSTATUS(status) } else { 128 + libc::WTERMSIG(status) };
         push(page, id, "exit", code.to_string());
     }) {
         unsafe {
@@ -366,11 +384,15 @@ pub(crate) fn kill(id: u64, signal: i32) -> Result<(), String> {
 }
 
 /// A jail's paths and user, made ready before the fork.
-/// Capabilities no program in a jail has: `CAP_KILL`, `CAP_NET_ADMIN`,
-/// `CAP_SYS_MODULE`, `CAP_SYS_RAWIO`, `CAP_SYS_CHROOT`, `CAP_SYS_PTRACE`,
-/// `CAP_SYS_ADMIN`, `CAP_SYS_BOOT`, `CAP_SYS_TIME`, `CAP_MKNOD`,
-/// `CAP_MAC_ADMIN`, `CAP_MAC_OVERRIDE`, `CAP_SYSLOG`, `CAP_PERFMON`, `CAP_BPF`.
-const JAIL_DROPS: [libc::c_ulong; 15] = [5, 12, 16, 17, 18, 19, 21, 22, 25, 27, 32, 33, 34, 38, 39];
+/// Capabilities no program in a jail has: `CAP_DAC_READ_SEARCH`, `CAP_KILL`,
+/// `CAP_NET_ADMIN`, `CAP_SYS_MODULE`, `CAP_SYS_RAWIO`, `CAP_SYS_CHROOT`,
+/// `CAP_SYS_PTRACE`, `CAP_SYS_ADMIN`, `CAP_SYS_BOOT`, `CAP_SYS_NICE`,
+/// `CAP_SYS_RESOURCE`, `CAP_SYS_TIME`, `CAP_MKNOD`, `CAP_MAC_ADMIN`,
+/// `CAP_MAC_OVERRIDE`, `CAP_SYSLOG`, `CAP_PERFMON`, `CAP_BPF`,
+/// `CAP_CHECKPOINT_RESTORE`.
+const JAIL_DROPS: [libc::c_ulong; 19] = [
+    2, 5, 12, 16, 17, 18, 19, 21, 22, 23, 24, 25, 27, 32, 33, 34, 38, 39, 40,
+];
 
 struct JailPaths {
     root: CString,
@@ -500,7 +522,7 @@ impl JailPaths {
                     c"shm".as_ptr(),
                     c"tmpfs".as_ptr(),
                     libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
-                    c"mode=1777".as_ptr().cast(),
+                    c"mode=1777,size=64m".as_ptr().cast(),
                 );
             }
             libc::symlink(c"/proc/self/fd".as_ptr(), c"fd".as_ptr());
@@ -530,7 +552,13 @@ impl JailPaths {
             // was the desktop's whole system, and modules, raw disks and
             // mounts were all open to it.
             for cap in JAIL_DROPS {
-                check(libc::prctl(libc::PR_CAPBSET_DROP, cap, 0, 0, 0))?;
+                if libc::prctl(libc::PR_CAPBSET_DROP, cap, 0, 0, 0) != 0 {
+                    let err = std::io::Error::last_os_error();
+                    // Older kernels return EINVAL for capabilities added in newer releases.
+                    if err.raw_os_error() != Some(libc::EINVAL) {
+                        return Err(err);
+                    }
+                }
             }
             if self.uid != 0 {
                 check(libc::setgroups(0, std::ptr::null()))?;

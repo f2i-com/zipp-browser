@@ -106,12 +106,14 @@ impl BaseDocument {
                 if *element_data.name.local == *"textarea" {
                     let rows = element_data
                         .attr(local_name!("rows"))
-                        .and_then(|val| val.parse::<f32>().ok())
+                        .and_then(|val| val.trim().parse::<f32>().ok())
+                        .filter(|v| v.is_finite() && *v > 0.0)
                         .unwrap_or(2.0);
 
                     let cols = element_data
                         .attr(local_name!("cols"))
-                        .and_then(|val| val.parse::<f32>().ok());
+                        .and_then(|val| val.trim().parse::<f32>().ok())
+                        .filter(|v| v.is_finite() && *v > 0.0);
 
                     return compute_leaf_layout(
                         inputs,
@@ -217,10 +219,12 @@ impl BaseDocument {
                     let attr_size = taffy::Size {
                         width: element_data
                             .attr(local_name!("width"))
-                            .and_then(|val| val.parse::<f32>().ok()),
+                            .and_then(|val| val.trim().parse::<f32>().ok())
+                            .filter(|v| v.is_finite() && *v >= 0.0),
                         height: element_data
                             .attr(local_name!("height"))
-                            .and_then(|val| val.parse::<f32>().ok()),
+                            .and_then(|val| val.trim().parse::<f32>().ok())
+                            .filter(|v| v.is_finite() && *v >= 0.0),
                     };
 
                     // Get image's native sizespecial_data
@@ -240,9 +244,7 @@ impl BaseDocument {
                             }
                             ImageData::None => taffy::Size::ZERO,
                         },
-                        SpecialElementData::Canvas(_) => taffy::Size::ZERO,
-                        SpecialElementData::None => taffy::Size::ZERO,
-                        _ => unreachable!(),
+                        _ => taffy::Size::ZERO,
                     };
 
                     // A started video is as big as its frames, once they are

@@ -28,7 +28,7 @@ tracing = [
     "zipp-renderer/tracing",
     "zipp-shell/tracing",
 ]
-net = ["dep:tokio", "dep:url"]
+net = ["dep:tokio"]
 floats = ["zipp-dom/floats"]
 cookies = ["zipp-shell/cookies"]
 cache = ["zipp-shell/cache"]
@@ -64,14 +64,14 @@ winit = { workspace = true }
 # Consumed through its `embed` module (persistent VM + native JIT + Wasmtime
 # `wasm-jit`). CI caches compiled `zipp-vm` artifacts keyed by ZIPP release tag
 # so `zipp-browser` builds do not rebuild ZIPP when the ZIPP tag is unchanged.
-zipp-vm = { git = "https://github.com/f2i-com/zipp.org", tag = "v0.0.40", features = ["wasm-jit"] }
+zipp-vm = { git = "https://github.com/f2i-com/zipp.org", tag = "v0.0.44", default-features = false, features = ["jit", "wasm-jit"] }
 
 # Linebender
 linebender_resource_handle = { workspace = true }
 
 # IO & Networking
 tokio = { workspace = true, features = ["rt-multi-thread"], optional = true }
-url = { workspace = true, features = ["serde"], optional = true }
+url = { workspace = true, features = ["serde"] }
 reqwest = { workspace = true, features = ["blocking", "rustls-tls", "cookies"] }
 mimalloc = { version = "0.1.52", default-features = false }
 
@@ -109,6 +109,10 @@ embed-resource = "3.0.12"
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread"], optional = true }
 
+[target.'cfg(unix)'.dependencies]
+# `system.rs` (`O_NONBLOCK`/`O_CLOEXEC`) on Unix; `usb.rs`/`pty.rs`/`wayland.rs` on Linux.
+libc = "0.2"
+
 # `--kiosk`: the whole screen through DRM/KMS, input from evdev, no display
 # server (zipp-linux).
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -117,8 +121,6 @@ zipp-kms = { path = "../../crates/zipp-kms" }
 # whose library is opened at run time.
 wgpu = { version = "30.0.1", default-features = false, features = ["std", "parking_lot", "wgsl", "vulkan"] }
 libloading = "0.8"
-# WebUSB (`usb.rs`): usbfs's ioctls, poll and eventfd.
-libc = "0.2"
 # Sound out through ALSA (`audio.rs`).
 alsa = "0.9"
 # A Wayland server for Linux apps' windows (`wayland.rs`): the protocol in
