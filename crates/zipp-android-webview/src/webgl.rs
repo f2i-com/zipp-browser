@@ -34,8 +34,6 @@
 //! from: shaders go to them as the page wrote them, and none of the switches
 //! above is needed. `ZIPP_WEBGL_API=es` (or `gl`) chooses either way.
 
-#![cfg(target_os = "android")]
-
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -718,12 +716,12 @@ impl Context {
 
     fn uniform_location(&mut self, program: u32, name: &str) -> Option<glow::UniformLocation> {
         let key = (program, name.to_string());
-        if let Some(found) = self.uniforms.get(&key) {
-            return found.clone();
+        if let Some(&found) = self.uniforms.get(&key) {
+            return found;
         }
         let p = *self.programs.get(&program)?;
         let found = unsafe { self.gl.get_uniform_location(p, name) };
-        self.uniforms.insert(key, found.clone());
+        self.uniforms.insert(key, found);
         found
     }
 

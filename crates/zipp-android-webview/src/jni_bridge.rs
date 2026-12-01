@@ -3,8 +3,6 @@
 //! All calls are wrapped in `std::panic::catch_unwind` so a Rust panic never
 //! crashes the Android ART process without logging.
 
-#![cfg(target_os = "android")]
-
 use std::path::PathBuf;
 use std::sync::Mutex;
 
