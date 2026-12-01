@@ -64,10 +64,30 @@ thread_local! {
 }
 
 static WAKER: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+static ACTIVITY: std::sync::LazyLock<(std::sync::Mutex<u64>, std::sync::Condvar)> =
+    std::sync::LazyLock::new(|| (std::sync::Mutex::new(0), std::sync::Condvar::new()));
 
 /// How a worker wakes the window's thread when it has sent something.
 pub(crate) fn set_waker(wake: Box<dyn Fn() + Send + Sync>) {
     let _ = WAKER.set(wake);
+}
+
+/// Monotonic sequence number bumped whenever any worker or async fetch signals activity.
+pub(crate) fn activity_seq() -> u64 {
+    *ACTIVITY.0.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Wait until `activity_seq()` advances past `seen`, or `timeout` elapses.
+pub(crate) fn wait_for_activity(seen: u64, timeout: Duration) {
+    if timeout.is_zero() {
+        return;
+    }
+    let (lock, cvar) = &*ACTIVITY;
+    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if *guard != seen {
+        return;
+    }
+    let _ = cvar.wait_timeout(guard, timeout);
 }
 
 thread_local! {
@@ -85,6 +105,11 @@ fn debug() -> bool {
 /// Wake the window's thread: a worker sent something, or a USB transfer
 /// finished (usb.rs).
 pub(crate) fn wake() {
+    {
+        let mut seq = ACTIVITY.0.lock().unwrap_or_else(|e| e.into_inner());
+        *seq = seq.wrapping_add(1);
+    }
+    ACTIVITY.1.notify_all();
     if let Some(wake) = WAKER.get() {
         wake();
     }
@@ -152,7 +177,7 @@ pub(crate) fn start(url: &str, module: bool) -> Result<u32, String> {
         // A worker that never starts: the page still gets an object to talk to.
         return Ok(id);
     }
-    eprintln!("[WORKER] {id}: starting {url} ({})", if module { "module" } else { "classic" });
+    crate::blog!("[WORKER] {id}: starting {url} ({})", if module { "module" } else { "classic" });
     let (to_tx, to_rx) = mpsc::channel();
     let (from_tx, from_rx) = mpsc::channel();
     let url = url.to_string();
@@ -173,7 +198,7 @@ pub(crate) fn start(url: &str, module: bool) -> Result<u32, String> {
 /// `worker.postMessage(data)`, `data` already encoded.
 pub(crate) fn post(id: u32, data: String) {
     if debug() {
-        eprintln!("[WORKER] {id} posted {}", data.chars().take(60).collect::<String>());
+        crate::blog!("[WORKER] {id} posted {}", data.chars().take(60).collect::<String>());
     }
     let scope = crate::async_fetch::current_scope();
     WORKERS.with(|w| {
@@ -304,7 +329,7 @@ fn run(url: &str, module: bool, inbox: Receiver<ToWorker>, outbox: Sender<FromWo
         Ok(program) => program,
         Err(e) => return report(e),
     };
-    eprintln!("[WORKER] {url}: compiling {} bytes", program.len());
+    crate::blog!("[WORKER] {url}: compiling {} bytes", program.len());
     let t0 = std::time::Instant::now();
     let mut state = match compile_script(&program) {
         Ok(state) => state,
@@ -318,7 +343,7 @@ fn run(url: &str, module: bool, inbox: Receiver<ToWorker>, outbox: Sender<FromWo
         report(format!("Uncaught {e}"));
     }
     settle(&mut state);
-    eprintln!("[WORKER] {url}: running ({}ms to start)", t0.elapsed().as_millis());
+    crate::blog!("[WORKER] {url}: running ({}ms to start)", t0.elapsed().as_millis());
     while !CLOSED.get() {
         let wait = match state.call_global("__zippWorkerNextTimer", &[]) {
             Ok(JsValue::Number(ms)) if ms.is_finite() && ms >= 0.0 => {
@@ -331,7 +356,7 @@ fn run(url: &str, module: bool, inbox: Receiver<ToWorker>, outbox: Sender<FromWo
             Ok(ToWorker::Message(data)) => {
                 received = Some(std::time::Instant::now());
                 if debug() {
-                    eprintln!("[WORKER] {url} <- {}", data.chars().take(200).collect::<String>());
+                    crate::blog!("[WORKER] {url} <- {}", data.chars().take(200).collect::<String>());
                 }
                 if let Err(e) = state.call_global("__zippWorkerReceive", &[JsValue::String(data)]) {
                     report(format!("Uncaught {e}"));
@@ -347,7 +372,7 @@ fn run(url: &str, module: bool, inbox: Receiver<ToWorker>, outbox: Sender<FromWo
             let host: Vec<String> = HOST_TIME.with(|h| {
                 h.borrow_mut().drain(..).map(|(k, n, t)| format!("{k} x{n} {}ms", t.as_millis())).collect()
             });
-            eprintln!("[WORKER] {url}: busy {}ms (host: {})", received.elapsed().as_millis(), host.join(", "));
+            crate::blog!("[WORKER] {url}: busy {}ms (host: {})", received.elapsed().as_millis(), host.join(", "));
         }
     }
 }
@@ -382,7 +407,7 @@ fn program(url: &str, module: bool) -> Result<String, String> {
         crate::devtools::record_script(crate::devtools::ScriptKind::Worker, mod_url, mod_src.clone(), None);
     }
     for (failed, e) in &linked.failures {
-        eprintln!("[ESM] FAILED {failed}: {e}");
+        crate::blog!("[ESM] FAILED {failed}: {e}");
         console::push(Level::Error, format!("module {failed} failed to load: {e}"));
         crate::devtools::record_script(crate::devtools::ScriptKind::Worker, failed, String::new(), Some(e.clone()));
     }
@@ -426,7 +451,7 @@ fn host_call(ctx: &mut dyn HostCtx, kind: &str, args: &[String]) -> Result<Strin
         "worker_reply" => {
             let data = args.first().cloned().unwrap_or_default();
             if debug() {
-                eprintln!("[WORKER] -> {}", data.chars().take(200).collect::<String>());
+                crate::blog!("[WORKER] -> {}", data.chars().take(200).collect::<String>());
             }
             send(FromWorker::Message(data))
         }

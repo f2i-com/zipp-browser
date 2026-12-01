@@ -893,17 +893,19 @@ impl<'doc> DocumentMutator<'doc> {
 
                 // Start fetch and track as pending
 
+                let requested = src_string.to_string();
                 self.doc
                     .pending_images
-                    .insert(src_string.to_string(), vec![(target_id, ImageType::Image)]);
+                    .insert(requested.clone(), vec![(target_id, ImageType::Image)]);
 
                 self.doc.net_provider.fetch(
                     self.doc.id(),
                     Request::get(src),
-                    ResourceHandler::boxed(
+                    ResourceHandler::boxed_with_url(
                         self.doc.tx.clone(),
                         self.doc.id(),
                         None, // Don't pass node_id, we'll handle it via pending_images
+                        requested,
                         self.doc.shell_provider.clone(),
                         ImageHandler::new(ImageType::Image),
                     ),

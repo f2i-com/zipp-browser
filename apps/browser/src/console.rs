@@ -103,7 +103,7 @@ pub(crate) fn push(level: Level, text: impl Into<String>) {
             Level::Input => "IN",
             Level::Result => "OUT",
         };
-        eprintln!("[CONSOLE:{tag}] {text}");
+        crate::blog!("[CONSOLE:{tag}] {text}");
     }
     let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());
     match level {

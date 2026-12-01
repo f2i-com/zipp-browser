@@ -59,8 +59,9 @@ pub enum Resource {
     /// Raw font bytes (possibly decompressed from WOFF/WOFF2), and the family
     /// name its `@font-face` rule gives it.
     Font(Bytes, Option<String>),
-    /// A nested `@import` stylesheet was applied in-place; author stylist needs invalidation.
-    StylesheetUpdated,
+    /// A nested `@import` stylesheet was applied in-place; author stylist needs invalidation
+    /// and its `@font-face` rules can be checked against document codepoints.
+    StylesheetUpdated(ServoArc<Stylesheet>),
     /// Placeholder for requests that complete but produce no usable resource.
     None,
 }
@@ -77,6 +78,7 @@ pub(crate) struct ResourceHandler<T: Send + Sync + 'static> {
     doc_id: usize,
     request_id: usize,
     node_id: Option<usize>,
+    requested_url: Option<String>,
     tx: Sender<DocumentEvent>,
     shell_provider: Arc<dyn ShellProvider>,
     responded: AtomicBool,
@@ -97,6 +99,7 @@ impl<T: Send + Sync + 'static> ResourceHandler<T> {
             request_id: REQUEST_ID_COUNTER.fetch_add(1, Ordering::Relaxed),
             doc_id,
             node_id,
+            requested_url: None,
             tx,
             shell_provider,
             responded: AtomicBool::new(false),
@@ -118,6 +121,24 @@ impl<T: Send + Sync + 'static> ResourceHandler<T> {
         Box::new(Self::new(tx, doc_id, node_id, shell_provider, data)) as _
     }
 
+    /// Create a boxed `ResourceHandler` that remembers the original requested URL
+    /// so redirected responses still match `pending_images` accurately.
+    pub(crate) fn boxed_with_url(
+        tx: Sender<DocumentEvent>,
+        doc_id: usize,
+        node_id: Option<usize>,
+        requested_url: String,
+        shell_provider: Arc<dyn ShellProvider>,
+        data: T,
+    ) -> Box<dyn NetHandler>
+    where
+        ResourceHandler<T>: NetHandler,
+    {
+        let mut handler = Self::new(tx, doc_id, node_id, shell_provider, data);
+        handler.requested_url = Some(requested_url);
+        Box::new(handler) as _
+    }
+
     /// The unique ID assigned to this request.
     pub(crate) fn request_id(&self) -> usize {
         self.request_id
@@ -131,6 +152,7 @@ impl<T: Send + Sync + 'static> ResourceHandler<T> {
         let response = ResourceLoadResponse {
             request_id: self.request_id,
             node_id: self.node_id,
+            requested_url: self.requested_url.clone(),
             resolved_url: Some(resolved_url),
             result,
         };
@@ -148,6 +170,7 @@ impl<T: Send + Sync + 'static> Drop for ResourceHandler<T> {
             let response = ResourceLoadResponse {
                 request_id: self.request_id,
                 node_id: self.node_id,
+                requested_url: self.requested_url.clone(),
                 resolved_url: None,
                 result: Err(String::from("Resource load aborted or failed")),
             };
@@ -168,6 +191,8 @@ pub struct ResourceLoadResponse {
     pub request_id: usize,
     /// The node that initiated the request (if any).
     pub node_id: Option<usize>,
+    /// The original URL requested before any HTTP redirects.
+    pub requested_url: Option<String>,
     /// The final URL after any redirects.
     pub resolved_url: Option<String>,
     /// The loaded resource, or an error message.
@@ -293,7 +318,6 @@ impl ServoStylesheetLoader for StylesheetLoader {
                     lock: lock.clone(),
                     media,
                     import_rule: import.clone(),
-                    net_provider: self.net_provider.clone(),
                 },
             ),
         );
@@ -313,7 +337,6 @@ struct NestedStylesheetHandler {
     url: ServoArc<Url>,
     media: ServoArc<Locked<MediaList>>,
     import_rule: ServoArc<Locked<ImportRule>>,
-    net_provider: Arc<dyn NetProvider>,
 }
 
 impl NetHandler for ResourceHandler<NestedStylesheetHandler> {
@@ -334,23 +357,11 @@ impl NetHandler for ResourceHandler<NestedStylesheetHandler> {
             AllowImportRules::Yes,
         ));
 
-        // Fetch @font-face fonts declared in the imported stylesheet
-        fetch_font_face(
-            self.tx.clone(),
-            self.doc_id,
-            self.node_id,
-            &sheet,
-            &self.data.net_provider,
-            &self.shell_provider,
-            &self.data.lock.read(),
-            None,
-        );
-
         let mut guard = self.data.lock.write();
-        self.data.import_rule.write_with(&mut guard).stylesheet = ImportSheet::Sheet(sheet);
+        self.data.import_rule.write_with(&mut guard).stylesheet = ImportSheet::Sheet(sheet.clone());
         drop(guard);
 
-        self.respond(resolved_url, Ok(Resource::StylesheetUpdated))
+        self.respond(resolved_url, Ok(Resource::StylesheetUpdated(sheet)))
     }
 }
 
@@ -478,13 +489,166 @@ impl FontFaceHandler {
 }
 
 // ---------------------------------------------------------------------------
-// Font face fetching from @font-face rules
+// Font face fetching from @font-face rules (with unicode-range filtering)
 // ---------------------------------------------------------------------------
 
-/// Scans a stylesheet for `@font-face` rules and fetches the fonts they reference.
-///
-/// For each `@font-face` rule, the first source with a supported format is selected
-/// and a network fetch is initiated.
+/// A `@font-face` rule whose `unicode-range` did not match any character in the
+/// document yet; kept on `BaseDocument` so it fetches on-demand if matching text
+/// appears later.
+#[derive(Clone, Debug)]
+pub(crate) struct DeferredFontFace {
+    pub(crate) url: Url,
+    pub(crate) format: FontFaceSourceFormatKeyword,
+    pub(crate) family: Option<String>,
+    pub(crate) unicode_ranges: Vec<(u32, u32)>,
+    pub(crate) node_id: Option<usize>,
+}
+
+/// Compact summary of Unicode codepoints currently present in a document's text.
+pub(crate) struct DocCodepoints {
+    ascii: [bool; 128],
+    non_ascii: HashSet<u32>,
+    has_any_text: bool,
+}
+
+impl DocCodepoints {
+    pub(crate) fn from_nodes(nodes: &slab::Slab<crate::Node>) -> Self {
+        let mut ascii = [false; 128];
+        let mut non_ascii = HashSet::new();
+        let mut has_any_text = false;
+        for (_, node) in nodes.iter() {
+            match &node.data {
+                crate::NodeData::Text(t) => {
+                    // Ignore non-rendered script/style/template/title text so code comments or
+                    // string literals never trigger unneeded font subset downloads.
+                    let in_non_rendered = node
+                        .parent
+                        .and_then(|pid| nodes.get(pid))
+                        .and_then(|p| p.element_data())
+                        .is_some_and(|el| {
+                            matches!(
+                                el.name.local.as_ref(),
+                                "script" | "style" | "noscript" | "template" | "title"
+                            )
+                        });
+                    if in_non_rendered {
+                        continue;
+                    }
+                    for ch in t.content.chars() {
+                        let cp = ch as u32;
+                        if cp < 128 {
+                            if cp >= 0x20 {
+                                ascii[cp as usize] = true;
+                                has_any_text = true;
+                            }
+                        } else {
+                            non_ascii.insert(cp);
+                            has_any_text = true;
+                        }
+                    }
+                }
+                crate::NodeData::Element(el) => {
+                    if let Some(ti) = el.text_input_data() {
+                        for ch in ti.editor.raw_text().chars() {
+                            let cp = ch as u32;
+                            if cp < 128 {
+                                if cp >= 0x20 {
+                                    ascii[cp as usize] = true;
+                                    has_any_text = true;
+                                }
+                            } else {
+                                non_ascii.insert(cp);
+                                has_any_text = true;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Self {
+            ascii,
+            non_ascii,
+            has_any_text,
+        }
+    }
+
+    pub(crate) fn matches_ranges(&self, ranges: &[(u32, u32)]) -> bool {
+        if ranges.is_empty() {
+            return true;
+        }
+        // Before any body text exists (e.g. head stylesheet loaded early), eagerly
+        // permit Basic Latin subsets and defer other script subsets until text arrives.
+        if !self.has_any_text {
+            return ranges.iter().any(|&(s, e)| s <= 0x007F && e >= 0x0020);
+        }
+        for &(start, end) in ranges {
+            if start <= 0x7F {
+                let lo = start.max(0x20) as usize;
+                let hi = end.min(0x7F) as usize;
+                if lo <= hi && self.ascii[lo..=hi].iter().any(|&b| b) {
+                    return true;
+                }
+            }
+            if end >= 0x80 && self.non_ascii.iter().any(|&cp| cp >= start && cp <= end) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Dispatch a single font face fetch (serving from `decoded_font_cache` if cached).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dispatch_font_face(
+    tx: Sender<DocumentEvent>,
+    doc_id: usize,
+    node_id: Option<usize>,
+    url: Url,
+    format: FontFaceSourceFormatKeyword,
+    family: Option<String>,
+    network_provider: &Arc<dyn NetProvider>,
+    shell_provider: &Arc<dyn ShellProvider>,
+    seen_fonts: &mut HashSet<(String, Option<String>)>,
+) {
+    let url_str = url.as_str().to_string();
+    let key = (url_str.clone(), family.clone());
+    if !seen_fonts.insert(key) {
+        return;
+    }
+
+    // Serve already-decompressed font bytes straight from memory
+    // without hitting the network or re-running WOFF2 decompression.
+    if let Ok(cache) = decoded_font_cache().lock() {
+        if let Some(cached) = cache.get(&url_str) {
+            let handler = ResourceHandler::new(
+                tx,
+                doc_id,
+                node_id,
+                shell_provider.clone(),
+                FontFaceHandler(format, family.clone()),
+            );
+            handler.respond(url_str, Ok(Resource::Font(cached.clone(), family)));
+            return;
+        }
+    }
+
+    network_provider.fetch(
+        doc_id,
+        Request::get(url),
+        ResourceHandler::boxed(
+            tx,
+            doc_id,
+            node_id,
+            shell_provider.clone(),
+            FontFaceHandler(format, family),
+        ),
+    );
+}
+
+/// Scans a stylesheet for `@font-face` rules and fetches the fonts they reference
+/// whose `unicode-range` intersects the document's text (deferring unmatched
+/// subsets like Cyrillic/Greek/Vietnamese on Latin-only pages).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fetch_font_face(
     tx: Sender<DocumentEvent>,
@@ -495,6 +659,8 @@ pub(crate) fn fetch_font_face(
     shell_provider: &Arc<dyn ShellProvider>,
     read_guard: &SharedRwLockReadGuard,
     mut seen_fonts: Option<&mut HashSet<(String, Option<String>)>>,
+    codepoints: Option<&DocCodepoints>,
+    mut deferred: Option<&mut Vec<DeferredFontFace>>,
 ) {
     let mut local_seen = HashSet::new();
     sheet
@@ -505,11 +671,16 @@ pub(crate) fn fetch_font_face(
             CssRule::FontFace(font_face) => {
                 let rule = font_face.read_with(read_guard);
                 let family = rule.family.as_ref().map(|f| f.name.to_string());
-                rule.sources.as_ref().map(|sources| (sources, family))
+                let ranges: Vec<(u32, u32)> = rule
+                    .unicode_range
+                    .as_ref()
+                    .map(|rs| rs.iter().map(|r| (r.start, r.end)).collect())
+                    .unwrap_or_default();
+                rule.sources.as_ref().map(|sources| (sources, family, ranges))
             }
             _ => None,
         })
-        .for_each(|(source_list, family)| {
+        .for_each(|(source_list, family, unicode_ranges)| {
             // Find the first font source in the source list that specifies a font of a type
             // that we support.
             let preferred_source = source_list
@@ -569,42 +740,36 @@ pub(crate) fn fetch_font_face(
                 });
 
             if let Some((url, format)) = preferred_source {
-                let url_str = url.as_str().to_string();
-                let key = (url_str.clone(), family.clone());
-                let is_new = match seen_fonts.as_deref_mut() {
-                    Some(seen) => seen.insert(key),
-                    None => local_seen.insert(key),
-                };
-                if !is_new {
+                if let Some(cp) = codepoints
+                    && !cp.matches_ranges(&unicode_ranges)
+                {
+                    if let Some(def) = deferred.as_deref_mut()
+                        && def.len() < 256
+                    {
+                        def.push(DeferredFontFace {
+                            url,
+                            format,
+                            family,
+                            unicode_ranges,
+                            node_id,
+                        });
+                    }
                     return;
                 }
-
-                // Serve already-decompressed font bytes straight from memory
-                // without hitting the network or re-running WOFF2 decompression.
-                if let Ok(cache) = decoded_font_cache().lock() {
-                    if let Some(cached) = cache.get(&url_str) {
-                        let handler = ResourceHandler::new(
-                            tx.clone(),
-                            doc_id,
-                            node_id,
-                            shell_provider.clone(),
-                            FontFaceHandler(format, family.clone()),
-                        );
-                        handler.respond(url_str, Ok(Resource::Font(cached.clone(), family)));
-                        return;
-                    }
-                }
-
-                network_provider.fetch(
+                let seen = match seen_fonts.as_deref_mut() {
+                    Some(s) => s,
+                    None => &mut local_seen,
+                };
+                dispatch_font_face(
+                    tx.clone(),
                     doc_id,
-                    Request::get(url),
-                    ResourceHandler::boxed(
-                        tx.clone(),
-                        doc_id,
-                        node_id,
-                        shell_provider.clone(),
-                        FontFaceHandler(format, family.clone()),
-                    ),
+                    node_id,
+                    url,
+                    format,
+                    family,
+                    network_provider,
+                    shell_provider,
+                    seen,
                 );
             }
         })
@@ -613,6 +778,39 @@ pub(crate) fn fetch_font_face(
 // ---------------------------------------------------------------------------
 // Image handling
 // ---------------------------------------------------------------------------
+
+type DecodedRaster = (u32, u32, Arc<Vec<u8>>);
+const MAX_DECODED_IMAGES: usize = 64;
+const MAX_DECODED_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+
+struct DecodedImageCache {
+    entries: HashMap<(String, usize, u64), DecodedRaster>,
+    total_bytes: usize,
+}
+
+fn decoded_image_cache() -> &'static Mutex<DecodedImageCache> {
+    static CACHE: OnceLock<Mutex<DecodedImageCache>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(DecodedImageCache {
+            entries: HashMap::new(),
+            total_bytes: 0,
+        })
+    })
+}
+
+fn hash_image_bytes(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    // Sample head, middle, and tail for large images so hashing stays O(1) microseconds.
+    let step = (bytes.len() / 256).max(1);
+    let mut i = 0;
+    while i < bytes.len() {
+        h ^= u64::from(bytes[i]);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+        i += step;
+    }
+    h ^= bytes.len() as u64;
+    h
+}
 
 /// Handler-specific data for fetching an image (raster or SVG).
 pub struct ImageHandler {
@@ -628,7 +826,31 @@ impl ImageHandler {
 
 impl NetHandler for ResourceHandler<ImageHandler> {
     fn bytes(self: Box<Self>, resolved_url: String, bytes: Bytes) {
+        let key = (resolved_url.clone(), bytes.len(), hash_image_bytes(&bytes));
+        if let Ok(cache) = decoded_image_cache().lock() {
+            if let Some((w, h, rgba)) = cache.entries.get(&key) {
+                let kind = self.data.kind;
+                let res = Resource::Image(kind, *w, *h, Arc::clone(rgba));
+                drop(cache);
+                return self.respond(resolved_url, Ok(res));
+            }
+        }
         let result = self.data.parse(bytes);
+        if let Ok(Resource::Image(_, w, h, ref rgba)) = result {
+            let sz = rgba.len();
+            if sz <= MAX_DECODED_IMAGE_BYTES / 2
+                && let Ok(mut cache) = decoded_image_cache().lock()
+            {
+                if cache.entries.len() >= MAX_DECODED_IMAGES
+                    || cache.total_bytes.saturating_add(sz) > MAX_DECODED_IMAGE_BYTES
+                {
+                    cache.entries.clear();
+                    cache.total_bytes = 0;
+                }
+                cache.total_bytes += sz;
+                cache.entries.insert(key, (w, h, Arc::clone(rgba)));
+            }
+        }
         self.respond(resolved_url, result)
     }
 }
@@ -662,5 +884,41 @@ impl ImageHandler {
         }
 
         Err(String::from("Could not parse image"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unicode_range_filtering_matches_only_needed_subsets() {
+        let mut cp = DocCodepoints {
+            ascii: [false; 128],
+            non_ascii: HashSet::new(),
+            has_any_text: true,
+        };
+        for ch in "Hello SoftN! — 2026".chars() {
+            let v = ch as u32;
+            if v < 128 {
+                cp.ascii[v as usize] = true;
+            } else {
+                cp.non_ascii.insert(v);
+            }
+        }
+        // Unrestricted rule always matches
+        assert!(cp.matches_ranges(&[]));
+        // Basic Latin matches
+        assert!(cp.matches_ranges(&[(0x0000, 0x00FF)]));
+        // General punctuation (em-dash U+2014) matches
+        assert!(cp.matches_ranges(&[(0x2000, 0x206F)]));
+        // Cyrillic, Greek, Vietnamese do NOT match Latin-only document
+        assert!(!cp.matches_ranges(&[(0x0400, 0x045F)]));
+        assert!(!cp.matches_ranges(&[(0x0370, 0x03FF)]));
+        assert!(!cp.matches_ranges(&[(0x0102, 0x0103), (0x1EA0, 0x1EF9)]));
+
+        // Once Cyrillic text appears, Cyrillic range matches
+        cp.non_ascii.insert('П' as u32);
+        assert!(cp.matches_ranges(&[(0x0400, 0x045F)]));
     }
 }

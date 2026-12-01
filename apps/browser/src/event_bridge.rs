@@ -57,7 +57,7 @@ pub(crate) fn deliver_worker_messages(state: &mut ScriptState) -> usize {
             JsValue::String(payload),
         ];
         if let Err(e) = state.call_global("__zippWorkerDeliver", &args) {
-            eprintln!("[EVENT] worker message delivery failed: {e}");
+            crate::blog!("[EVENT] worker message delivery failed: {e}");
         }
         state.run_microtasks();
     }
@@ -80,7 +80,7 @@ pub(crate) fn deliver_async_fetches(state: &mut ScriptState) -> usize {
             JsValue::String(payload),
         ];
         if let Err(e) = state.call_global("__zippFetchComplete", &args) {
-            eprintln!("[FETCH] delivering response #{req_id} failed: {e}");
+            crate::blog!("[FETCH] delivering response #{req_id} failed: {e}");
         }
         state.run_microtasks();
     }
@@ -116,12 +116,17 @@ pub(crate) fn run_page_tasks_with_wait(
             Ok(JsValue::Number(1.0)) => ran += 1,
             Ok(JsValue::Number(2.0)) => frames = frames.saturating_sub(1),
             _ => {
-                if wait_for_fetches
-                    && crate::async_fetch::has_pending(crate::async_fetch::current_scope())
-                    && start.elapsed() < budget
-                {
-                    std::thread::sleep(std::time::Duration::from_millis(8));
-                    continue;
+                if wait_for_fetches {
+                    let scope = crate::async_fetch::current_scope();
+                    if crate::async_fetch::has_pending(scope)
+                        && let Some(rem) = budget.checked_sub(start.elapsed())
+                    {
+                        crate::async_fetch::wait_for_update(
+                            scope,
+                            rem.min(std::time::Duration::from_millis(50)),
+                        );
+                        continue;
+                    }
                 }
                 break;
             }
@@ -403,7 +408,7 @@ impl JsEventBridge {
             let ops: Vec<serde_json::Value> = match serde_json::from_str(&out) {
                 Ok(ops) => ops,
                 Err(e) => {
-                    eprintln!("[EVENT] the page's changes were not readable: {e}");
+                    crate::blog!("[EVENT] the page's changes were not readable: {e}");
                     return;
                 }
             };
@@ -497,7 +502,7 @@ impl JsEventBridge {
         };
         let json = serde_json::Value::Array(files).to_string();
         if let Err(e) = state.call_global("__zippFilesChosen", &[JsValue::Number(f64::from(flid)), JsValue::String(json)]) {
-            eprintln!("[EVENT] handing over the chosen files failed: {e}");
+            crate::blog!("[EVENT] handing over the chosen files failed: {e}");
         }
         state.run_microtasks();
         // The page reads the files and shows them: settle as after a click.
@@ -574,7 +579,7 @@ impl JsEventBridge {
         if let Some(state) = self.js_state.as_mut() {
             let json = serde_json::Value::Object(changed).to_string();
             if let Err(e) = state.call_global("__zippScrollMetrics", &[JsValue::String(json)]) {
-                eprintln!("[EVENT] telling the page its scroll positions failed: {e}");
+                crate::blog!("[EVENT] telling the page its scroll positions failed: {e}");
             }
         }
     }
@@ -1084,7 +1089,7 @@ impl EventHandler for JsEventBridge {
                 Ok(JsValue::Number(n)) => n as u32,
                 Ok(_) => 0,
                 Err(e) => {
-                    eprintln!("[WEBGL] animation frame failed: {e}");
+                    crate::blog!("[WEBGL] animation frame failed: {e}");
                     0
                 }
             };
@@ -1211,6 +1216,7 @@ impl EventHandler for JsEventBridge {
 
             // DevTools keyboard shortcuts:
             //   F12            -> Toggle DevTools (Console)
+            //   Ctrl+Shift+O   -> Toggle Browser Output tab
             //   Ctrl+Shift+I   -> Inspect / Elements tab
             //   Ctrl+Shift+C   -> Toggle Element Picker
             //   Ctrl+U         -> View Page Source tab
@@ -1220,6 +1226,8 @@ impl EventHandler for JsEventBridge {
                 let shift = k.modifiers.contains(keyboard_types::Modifiers::SHIFT);
                 if k.code == keyboard_types::Code::F12 {
                     Some("f12")
+                } else if accel && shift && k.code == keyboard_types::Code::KeyO {
+                    Some("output")
                 } else if accel && shift && k.code == keyboard_types::Code::KeyI {
                     Some("inspect")
                 } else if accel && shift && k.code == keyboard_types::Code::KeyC {
@@ -1247,12 +1255,14 @@ impl EventHandler for JsEventBridge {
                             "__zipp_console_button",
                             "__zipp_console_close",
                             "__zipp_console_clear",
+                            "__zipp_output_clear",
                             "__zipp_console_copy",
                             "__zipp_dt_pick",
                             "__zipp_dt_tab_elements",
                             "__zipp_dt_tab_source",
                             "__zipp_dt_tab_scripts",
                             "__zipp_dt_tab_console",
+                            "__zipp_dt_tab_output",
                             "__zipp_dt_src_orig",
                             "__zipp_dt_src_live",
                         ],
@@ -1348,6 +1358,12 @@ impl EventHandler for JsEventBridge {
                             devtools::set_tab(devtools::Tab::Console);
                             focus_console_input = true;
                         }
+                        "__zipp_dt_tab_output" => {
+                            devtools::set_tab(devtools::Tab::Output);
+                        }
+                        "output" => {
+                            devtools::toggle_tab(devtools::Tab::Output);
+                        }
                         "__zipp_console_button" => {
                             focus_console_input = devtools::toggle_tab(devtools::Tab::Console);
                         }
@@ -1357,6 +1373,9 @@ impl EventHandler for JsEventBridge {
                         }
                         "__zipp_console_clear" => {
                             console::clear();
+                        }
+                        "__zipp_output_clear" => {
+                            crate::browser_log::clear();
                         }
                         "__zipp_dt_src_orig" => {
                             devtools::set_source_mode(devtools::SourceMode::Original);
@@ -1411,7 +1430,7 @@ impl EventHandler for JsEventBridge {
             {
                 let args = [JsValue::Number(f64::from(flid)), JsValue::String(input.value.clone())];
                 if let Err(e) = state.call_global("__zippSetValue", &args) {
-                    eprintln!("[EVENT] passing on what was typed failed: {e}");
+                    crate::blog!("[EVENT] passing on what was typed failed: {e}");
                 }
             }
             let details = event_details(&event.data);
@@ -1437,7 +1456,7 @@ impl EventHandler for JsEventBridge {
                         let flid = self.reverse_flid.get(&node_id).copied();
 
                         if std::env::var_os("ZIPP_DEBUG_EVENTS").is_some() {
-                            eprintln!(
+                            crate::blog!(
                                 "[EVDBG] {event_name}: handler node={node_id} flid={flid:?} target_flid={target_flid} chain={:?}",
                                 &chain[..chain.len().min(6)]
                             );
@@ -1455,7 +1474,7 @@ impl EventHandler for JsEventBridge {
                             ran_listener = true;
                             match &dispatched {
                                 Err(e) => {
-                                    eprintln!("[EVENT] handler for \"{event_name}\" failed: {e}")
+                                    crate::blog!("[EVENT] handler for \"{event_name}\" failed: {e}")
                                 }
                                 Ok(JsValue::Number(n)) => {
                                     let asked = *n as u32;
@@ -1471,7 +1490,7 @@ impl EventHandler for JsEventBridge {
                             state.run_microtasks();
                             print_console(state);
                         } else {
-                            eprintln!(
+                            crate::blog!(
                                 "[EVENT] Would call JS handler for \"{event_name}\" on node {node_id} (no live state)"
                             );
                         }
@@ -1494,7 +1513,7 @@ impl EventHandler for JsEventBridge {
                     match result {
                         Ok(JsValue::Number(n)) if n as u32 & 1 != 0 => {
                             if std::env::var_os("ZIPP_DEBUG_EVENTS").is_some() {
-                                eprintln!("[EVDBG-DOC] {event_name}: target_flid={target_flid} ret={n}");
+                                crate::blog!("[EVDBG-DOC] {event_name}: target_flid={target_flid} ret={n}");
                             }
                             if n as u32 & 2 != 0 {
                                 event_state.prevent_default();
@@ -1504,7 +1523,7 @@ impl EventHandler for JsEventBridge {
                             print_console(state);
                         }
                         Ok(_) => {}
-                        Err(e) => eprintln!("[EVENT] document handler for \"{event_name}\" failed: {e}"),
+                        Err(e) => crate::blog!("[EVENT] document handler for \"{event_name}\" failed: {e}"),
                     }
                 }
             if ran_listener && event_name == "click" {
@@ -1567,7 +1586,7 @@ impl EventHandler for JsEventBridge {
                 if let Some(state) = self.js_state.as_mut() {
                     let args = [JsValue::Number(size.0 as f64), JsValue::Number(size.1 as f64)];
                     if let Err(e) = state.call_global("__zippViewportResized", &args) {
-                        eprintln!("[ZIPP] telling the page its new size failed: {e}");
+                        crate::blog!("[ZIPP] telling the page its new size failed: {e}");
                     }
                     state.run_microtasks();
                 }
@@ -1587,7 +1606,7 @@ impl EventHandler for JsEventBridge {
                         };
                         let args = [JsValue::Number(f64::from(id)), JsValue::String(kind.into()), JsValue::String(payload)];
                         if let Err(e) = state.call_global("__zippWorkerDeliver", &args) {
-                            eprintln!("[WORKER] delivering a {kind} failed: {e}");
+                            crate::blog!("[WORKER] delivering a {kind} failed: {e}");
                         }
                         state.run_microtasks();
                     }
@@ -1604,7 +1623,7 @@ impl EventHandler for JsEventBridge {
                             for (id, kind, data) in events {
                                 let args = [JsValue::Number(id as f64), JsValue::String(kind.into()), JsValue::String(data)];
                                 if let Err(e) = state.call_global("__zippPtyEvent", &args) {
-                                    eprintln!("[ZIPP] delivering a terminal's output failed: {e}");
+                                    crate::blog!("[ZIPP] delivering a terminal's output failed: {e}");
                                 }
                                 state.run_microtasks();
                             }
@@ -1622,7 +1641,7 @@ impl EventHandler for JsEventBridge {
                             for (kind, id, json) in events {
                                 let args = [JsValue::String(kind.into()), JsValue::Number(id as f64), JsValue::String(json)];
                                 if let Err(e) = state.call_global("__zippWaylandEvent", &args) {
-                                    eprintln!("[ZIPP] delivering a Linux app's window failed: {e}");
+                                    crate::blog!("[ZIPP] delivering a Linux app's window failed: {e}");
                                 }
                                 state.run_microtasks();
                             }
@@ -1640,7 +1659,7 @@ impl EventHandler for JsEventBridge {
                         for (id, result) in done {
                             let args = [JsValue::Number(id as f64), JsValue::String(result)];
                             if let Err(e) = state.call_global("__zippSystemComplete", &args) {
-                                eprintln!("[ZIPP] delivering a program's result failed: {e}");
+                                crate::blog!("[ZIPP] delivering a program's result failed: {e}");
                             }
                             state.run_microtasks();
                         }
@@ -1656,7 +1675,7 @@ impl EventHandler for JsEventBridge {
                             for (id, result) in done {
                                 let args = [JsValue::Number(id as f64), JsValue::String(result)];
                                 if let Err(e) = state.call_global("__zippUsbComplete", &args) {
-                                    eprintln!("[USB] delivering a transfer failed: {e}");
+                                    crate::blog!("[USB] delivering a transfer failed: {e}");
                                 }
                                 state.run_microtasks();
                             }
@@ -2356,11 +2375,11 @@ fn event_details(data: &DomEventData) -> String {
 /// everything after, which would otherwise pile up unseen.
 fn print_console(state: &mut ScriptState) {
     for line in state.take_output() {
-        eprintln!("[JS] {line}");
+        crate::blog!("[JS] {line}");
         console::push(console::Level::Log, line);
     }
     for line in state.take_errput() {
-        eprintln!("[JS] {line}");
+        crate::blog!("[JS] {line}");
         console::push(console::Level::Error, line);
     }
 }

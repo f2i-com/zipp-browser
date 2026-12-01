@@ -9,6 +9,10 @@ use std::sync::{Arc, LazyLock};
 #[cfg(feature = "svg")]
 use usvg::fontdb;
 #[cfg(feature = "svg")]
+pub(crate) static EMPTY_FONT_DB: LazyLock<Arc<fontdb::Database>> =
+    LazyLock::new(|| Arc::new(fontdb::Database::new()));
+
+#[cfg(feature = "svg")]
 pub(crate) static FONT_DB: LazyLock<Arc<fontdb::Database>> = LazyLock::new(|| {
     let mut db = fontdb::Database::new();
     db.load_system_fonts();
@@ -102,9 +106,25 @@ pub fn walk_tree(indent: usize, node: &Node) {
 }
 
 #[cfg(feature = "svg")]
+fn svg_has_text_elements(source: &[u8]) -> bool {
+    source
+        .windows(5)
+        .any(|w| w.eq_ignore_ascii_case(b"<text"))
+        || source
+            .windows(6)
+            .any(|w| w.eq_ignore_ascii_case(b"<tspan"))
+}
+
+#[cfg(feature = "svg")]
 pub fn parse_svg(source: &[u8]) -> Result<usvg::Tree, usvg::Error> {
+    // Skip expensive OS system-font directory scans for pure path/shape SVGs (99% of icons).
+    let fontdb = if svg_has_text_elements(source) {
+        Arc::clone(&*FONT_DB)
+    } else {
+        Arc::clone(&*EMPTY_FONT_DB)
+    };
     let options = usvg::Options {
-        fontdb: Arc::clone(&*FONT_DB),
+        fontdb,
         font_family: "Liberation Sans".to_string(),
         ..Default::default()
     };

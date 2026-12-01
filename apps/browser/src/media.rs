@@ -212,7 +212,7 @@ fn worker(
     // SAFETY: COM is initialised for this thread alone and torn down below.
     let initialised = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
     if let Err(error) = run(sources, options, force_muted, &shared, &commands) {
-        eprintln!("[MEDIA] playback failed: {error}");
+        crate::blog!("[MEDIA] playback failed: {error}");
         shared.status.lock().unwrap_or_else(|e| e.into_inner()).error = true;
         shared.shell().request_paint();
     }
@@ -302,7 +302,7 @@ fn run(
     STARTUP.call_once(|| {
         // Never shut down: players come and go for the life of the process.
         if let Err(error) = unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) } {
-            eprintln!("[MEDIA] MFStartup failed: {error}");
+            crate::blog!("[MEDIA] MFStartup failed: {error}");
         }
     });
 
@@ -360,7 +360,7 @@ fn run(
     // If speakers were unplugged mid-init (`MF_E_NO_AUDIO_PLAYBACK_DEVICE`),
     // fall back seamlessly to `IMFSourceReader` so video still plays.
     if matches!(&result, Err(e) if e.code() == windows::core::HRESULT(0xC00D4E84u32 as i32)) {
-        eprintln!("[MEDIA] audio device unavailable during engine start, falling back to video-only reader");
+        crate::blog!("[MEDIA] audio device unavailable during engine start, falling back to video-only reader");
         return play_source_reader(&sources, options, shared, commands);
     }
     result
@@ -386,7 +386,7 @@ fn deselect_audio_streams(engine: &IMFMediaEngine, debug: bool) -> bool {
             })
             .is_some_and(|guid| guid == MFMediaType_Audio);
         if debug {
-            eprintln!("[MEDIA] stream {idx}/{count}: is_audio={is_audio}");
+            crate::blog!("[MEDIA] stream {idx}/{count}: is_audio={is_audio}");
         }
         if is_audio && unsafe { engine_ex.SetStreamSelection(idx, false) }.is_ok() {
             changed = true;
@@ -394,11 +394,11 @@ fn deselect_audio_streams(engine: &IMFMediaEngine, debug: bool) -> bool {
     }
     if changed {
         if let Err(e) = unsafe { engine_ex.ApplyStreamSelections() } {
-            eprintln!("[MEDIA] ApplyStreamSelections failed: {e}");
+            crate::blog!("[MEDIA] ApplyStreamSelections failed: {e}");
             return false;
         }
         if debug {
-            eprintln!("[MEDIA] deselected audio stream(s) to unblock video rendering");
+            crate::blog!("[MEDIA] deselected audio stream(s) to unblock video rendering");
         }
     }
     changed
@@ -493,7 +493,7 @@ fn open_source_reader(source: &MediaSource) -> windows::core::Result<IMFSourceRe
         } else {
             source.mime_type.clone().unwrap_or_default()
         };
-        eprintln!("[MEDIA] source-reader loading {} bytes ({}) for {url}", bytes.len(), eff_mime);
+        crate::blog!("[MEDIA] source-reader loading {} bytes ({}) for {url}", bytes.len(), eff_mime);
         let (mf_stream, _) = create_mf_byte_stream(&bytes, &eff_mime)?;
         return unsafe { MFCreateSourceReaderFromByteStream(&mf_stream, &attrs) };
     }
@@ -505,7 +505,7 @@ fn open_source_reader(source: &MediaSource) -> windows::core::Result<IMFSourceRe
             return Err(windows::core::Error::new(MF_E_UNSUPPORTED_FORMAT, "file media URL denied"));
         };
         let path_str = path.to_string_lossy().into_owned();
-        eprintln!("[MEDIA] source-reader opening {path_str}");
+        crate::blog!("[MEDIA] source-reader opening {path_str}");
         return unsafe { MFCreateSourceReaderFromURL(&HSTRING::from(path_str.as_str()), &attrs) };
     }
     if url.starts_with("http://") || url.starts_with("https://") {
@@ -515,7 +515,7 @@ fn open_source_reader(source: &MediaSource) -> windows::core::Result<IMFSourceRe
                 "network media fallback disabled in Incognito mode",
             ));
         }
-        eprintln!("[MEDIA] source-reader opening {url}");
+        crate::blog!("[MEDIA] source-reader opening {url}");
         return unsafe { MFCreateSourceReaderFromURL(&HSTRING::from(url), &attrs) };
     }
     Err(windows::core::Error::new(MF_E_UNSUPPORTED_FORMAT, "unsupported media URL scheme"))
@@ -603,7 +603,7 @@ fn play_source_reader(
                 break;
             }
             Err(e) => {
-                eprintln!("[MEDIA] source-reader skipping {}: {e}", source.url);
+                crate::blog!("[MEDIA] source-reader skipping {}: {e}", source.url);
                 last_err = Some(e);
             }
         }
@@ -778,7 +778,7 @@ fn play_source_reader(
                         }
                     }
                     Err(e) => {
-                        eprintln!("[MEDIA] source-reader decode error: {e}");
+                        crate::blog!("[MEDIA] source-reader decode error: {e}");
                         ended = true;
                         paused = true;
                         status_dirty = true;
@@ -813,14 +813,14 @@ fn load_source(engine: &IMFMediaEngine, source: &MediaSource) -> windows::core::
             } else {
                 source.mime_type.clone().unwrap_or_default()
             };
-            eprintln!("[MEDIA] loading in-memory blob ({} bytes, {})", bytes.len(), eff_mime);
+            crate::blog!("[MEDIA] loading in-memory blob ({} bytes, {})", bytes.len(), eff_mime);
             return set_source_bytes(engine, &bytes, &eff_mime);
         }
         return Err(windows::core::Error::new(MF_E_UNSUPPORTED_FORMAT, "blob URL not found"));
     }
     if url.starts_with("data:") {
         if let Some((mime, bytes)) = crate::decode_data_url(url) {
-            eprintln!("[MEDIA] loading in-memory data URL ({} bytes, {})", bytes.len(), mime);
+            crate::blog!("[MEDIA] loading in-memory data URL ({} bytes, {})", bytes.len(), mime);
             return set_source_bytes(engine, &bytes, &mime);
         }
         return Err(windows::core::Error::new(MF_E_UNSUPPORTED_FORMAT, "invalid data URL"));
@@ -830,7 +830,7 @@ fn load_source(engine: &IMFMediaEngine, source: &MediaSource) -> windows::core::
             return Err(windows::core::Error::new(MF_E_UNSUPPORTED_FORMAT, "file media URL denied"));
         };
         let path_str = path.to_string_lossy().into_owned();
-        eprintln!("[MEDIA] loading {path_str}");
+        crate::blog!("[MEDIA] loading {path_str}");
         unsafe { engine.SetSource(&BSTR::from(path_str.as_str()))? };
         return Ok(());
     }
@@ -841,7 +841,7 @@ fn load_source(engine: &IMFMediaEngine, source: &MediaSource) -> windows::core::
             } else {
                 source.mime_type.clone().unwrap_or_default()
             };
-            eprintln!("[MEDIA] loading fetched HTTP media ({} bytes, {}) from {url}", bytes.len(), eff_mime);
+            crate::blog!("[MEDIA] loading fetched HTTP media ({} bytes, {}) from {url}", bytes.len(), eff_mime);
             return set_source_bytes(engine, &bytes, &eff_mime);
         }
         if zipp_shell::profile::is_incognito() {
@@ -850,7 +850,7 @@ fn load_source(engine: &IMFMediaEngine, source: &MediaSource) -> windows::core::
                 "network media fallback disabled in Incognito mode",
             ));
         }
-        eprintln!("[MEDIA] loading {url}");
+        crate::blog!("[MEDIA] loading {url}");
         unsafe { engine.SetSource(&BSTR::from(url))? };
         return Ok(());
     }
@@ -891,7 +891,7 @@ fn play(
             match load_source(engine, &source) {
                 Ok(()) => return Ok(true),
                 Err(e) => {
-                    eprintln!("[MEDIA] skipping source {}: {e}", source.url);
+                    crate::blog!("[MEDIA] skipping source {}: {e}", source.url);
                 }
             }
         }
@@ -964,7 +964,7 @@ fn play(
         let mut relayout = false;
         while let Ok((event, param1, param2)) = events.try_recv() {
             if debug {
-                eprintln!(
+                crate::blog!(
                     "[MEDIA] event {event} p1={param1} p2=0x{param2:08x} t={:.2}",
                     unsafe { engine.GetCurrentTime() }
                 );
@@ -973,7 +973,7 @@ fn play(
                 && let Ok(error) = unsafe { engine.GetError() }
             {
                 let (code, extended) = unsafe { (error.GetErrorCode(), error.GetExtendedErrorCode()) };
-                eprintln!("[MEDIA] error {code} ({:?})", extended);
+                crate::blog!("[MEDIA] error {code} ({:?})", extended);
             }
             if event == MF_MEDIA_ENGINE_EVENT_STREAMRENDERINGERROR.0
                 && param2 == MF_MEDIA_ENGINE_STREAMTYPE_FAILED_AUDIO.0 as u32
@@ -1029,7 +1029,7 @@ fn play(
                     unsafe { engine.Play()? };
                 }
             } else if event == MF_MEDIA_ENGINE_EVENT_ERROR.0 {
-                eprintln!("[MEDIA] playback failed and no other source is left");
+                crate::blog!("[MEDIA] playback failed and no other source is left");
                 failed = true;
             }
         }

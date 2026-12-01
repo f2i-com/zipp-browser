@@ -28,12 +28,30 @@ const NAVIGATION_ACCEPT: &str =
 
 const MAX_DOC_BYTES: usize = 128 * 1024 * 1024;
 
+/// A fetched top-level document and its final resolved URL after redirects.
+pub(crate) struct FetchedDocument {
+    pub html: String,
+    pub final_url: String,
+}
+
+/// Preserve the `#fragment` from `original` if `redirected` has no fragment.
+fn preserve_fragment(original: &str, mut redirected: String) -> String {
+    if !redirected.contains('#')
+        && let Some((_, frag)) = original.split_once('#')
+        && !frag.is_empty()
+    {
+        redirected.push('#');
+        redirected.push_str(frag);
+    }
+    redirected
+}
+
 /// Load `url` as a top-level document: the page's own HTML, or a viewer page
-/// for anything else.
+/// for anything else, returning both the HTML and the final post-redirect URL.
 ///
 /// With `allow_download` false (prerendering), content that would be saved to
 /// disk is an error instead -- a background prefetch must never write files.
-pub(crate) fn fetch_document(url: &str, allow_download: bool) -> Result<String, String> {
+pub(crate) fn fetch_document(url: &str, allow_download: bool) -> Result<FetchedDocument, String> {
     if url.starts_with("file:") {
         let path = crate::parse_local_file_url(url)
             .ok_or_else(|| format!("invalid or remote file URL: {url}"))?;
@@ -47,7 +65,11 @@ pub(crate) fn fetch_document(url: &str, allow_download: bool) -> Result<String, 
         }
         let bytes = std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         let mime = mime_from_extension(&path);
-        return classify(url, bytes, mime.map(str::to_string), None, allow_download);
+        let html = classify(url, bytes, mime.map(str::to_string), None, allow_download)?;
+        return Ok(FetchedDocument {
+            html,
+            final_url: url.to_string(),
+        });
     }
 
     // Asked for as a browser navigates, not as a script fetches: a server may
@@ -66,7 +88,11 @@ pub(crate) fn fetch_document(url: &str, allow_download: bool) -> Result<String, 
                 .trim()
                 .to_ascii_lowercase();
             let mime = (!mime.is_empty()).then_some(mime);
-            return classify(url, entry.body.as_ref().clone(), mime, None, allow_download);
+            let html = classify(url, entry.body.as_ref().clone(), mime, None, allow_download)?;
+            return Ok(FetchedDocument {
+                html,
+                final_url: url.to_string(),
+            });
         }
         zipp_shell::cache::Lookup::Revalidate(entry) => Some(entry),
         zipp_shell::cache::Lookup::Miss => None,
@@ -89,7 +115,7 @@ pub(crate) fn fetch_document(url: &str, allow_download: bool) -> Result<String, 
         }
     }
     let response = req.send().map_err(|e| e.to_string())?;
-    let final_url = response.url().as_str().to_string();
+    let final_url = preserve_fragment(url, response.url().as_str().to_string());
     let status = response.status().as_u16();
     if status == 304
         && let Some(prev) = revalidate
@@ -103,7 +129,8 @@ pub(crate) fn fetch_document(url: &str, allow_download: bool) -> Result<String, 
             .trim()
             .to_ascii_lowercase();
         let mime = (!mime.is_empty()).then_some(mime);
-        return classify(url, refreshed.body.as_ref().clone(), mime, None, allow_download);
+        let html = classify(&final_url, refreshed.body.as_ref().clone(), mime, None, allow_download)?;
+        return Ok(FetchedDocument { html, final_url });
     }
 
     let resp_headers = response.headers().clone();
@@ -115,19 +142,21 @@ pub(crate) fn fetch_document(url: &str, allow_download: bool) -> Result<String, 
         .filter(|m| !m.is_empty());
     let disposition_name = header(reqwest::header::CONTENT_DISPOSITION).and_then(|d| disposition_filename(&d));
 
-    let bytes = crate::read_response_capped(response, MAX_DOC_BYTES, url)?;
+    let bytes = crate::read_response_capped(response, MAX_DOC_BYTES, &final_url)?;
     if final_url == url {
         cache.store("doc", url, status, &resp_headers, bytes.clone());
     }
     if mime.as_deref().is_some_and(|m| is_html_mime(m) || is_text_mime(m)) {
         let text = String::from_utf8_lossy(&bytes).into_owned();
-        return Ok(if mime.as_deref().is_some_and(is_html_mime) {
+        let html = if mime.as_deref().is_some_and(is_html_mime) {
             text
         } else {
-            text_viewer_html(url, &text)
-        });
+            text_viewer_html(&final_url, &text)
+        };
+        return Ok(FetchedDocument { html, final_url });
     }
-    classify(url, bytes, mime, disposition_name, allow_download)
+    let html = classify(&final_url, bytes, mime, disposition_name, allow_download)?;
+    Ok(FetchedDocument { html, final_url })
 }
 
 /// Decide what non-HTML-by-header content is, from its type and bytes.
@@ -156,7 +185,7 @@ fn classify(
     }
     let name = filename.unwrap_or_else(|| filename_from_url(url));
     let saved = save_to_downloads(&name, &bytes)?;
-    eprintln!("[DOWNLOAD] {url} -> {}", saved.display());
+    crate::blog!("[DOWNLOAD] {url} -> {}", saved.display());
     Ok(download_page_html(url, &saved, bytes.len()))
 }
 
@@ -184,7 +213,7 @@ pub(crate) fn save_pdf(url: &str) -> Result<String, String> {
     hayro::hayro_syntax::Pdf::new(bytes.clone())
         .map_err(|e| format!("not a readable PDF: {e:?}"))?;
     let saved = save_to_downloads(&filename_from_url(url), &bytes)?;
-    eprintln!("[DOWNLOAD] {url} -> {}", saved.display());
+    crate::blog!("[DOWNLOAD] {url} -> {}", saved.display());
     pdf_viewer_html(url, &bytes, Some(&format!("Saved to {}", saved.display())))
 }
 
@@ -600,5 +629,21 @@ mod tests {
         assert_eq!(disposition_filename("attachment; filename*=UTF-8''a%20b.zip").as_deref(), Some("a b.zip"));
         assert_eq!(sanitize_filename(r#"..\evil/name?.zip"#), "_evil_name_.zip");
         assert_eq!(sanitize_filename("   "), "download");
+    }
+
+    #[test]
+    fn preserves_fragment_across_redirects() {
+        assert_eq!(
+            preserve_fragment("https://lance.name/#work", "https://www.lance.name/".into()),
+            "https://www.lance.name/#work"
+        );
+        assert_eq!(
+            preserve_fragment("https://lance.name/#work", "https://www.lance.name/#about".into()),
+            "https://www.lance.name/#about"
+        );
+        assert_eq!(
+            preserve_fragment("https://lance.name/", "https://www.lance.name/".into()),
+            "https://www.lance.name/"
+        );
     }
 }

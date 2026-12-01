@@ -1261,11 +1261,9 @@ fn inline_edge_is_whitespace(nodes: &Slab<Node>, node_id: usize, leading: bool) 
             {
                 return false;
             }
-            let mut children = node.children.clone();
-            if !leading {
-                children.reverse();
-            }
-            for child_id in children {
+            let len = node.children.len();
+            for i in 0..len {
+                let child_id = node.children[if leading { i } else { len - 1 - i }];
                 // Skip children that contribute no text at all, so that
                 // `<b><!--c--> x</b>` still sees the space.
                 match &nodes[child_id].data {

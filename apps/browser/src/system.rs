@@ -481,7 +481,7 @@ mod boot {
             unsafe { libc::sync() };
         }
         if let Err(e) = remount(&device, true) {
-            eprintln!("[zipp] warning: could not remount /boot read-only: {e}");
+            crate::blog!("[zipp] warning: could not remount /boot read-only: {e}");
         }
         result
     }

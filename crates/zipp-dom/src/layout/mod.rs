@@ -519,7 +519,19 @@ impl taffy::CacheTree for BaseDocument {
         layout_output: taffy::LayoutOutput,
     ) {
         let node = self.node_from_id_mut(node_id);
-        node.final_layout_stale = inputs.run_mode == taffy::RunMode::ComputeSize;
+        // Only non-inline-root block containers with children mutate child layouts
+        // during `RunMode::ComputeSize`; leaves, inline roots, flex, and grid items
+        // remain cache-valid across measure -> final layout.
+        if inputs.run_mode == taffy::RunMode::ComputeSize {
+            if node.style.display == taffy::Display::Block
+                && !node.flags.is_inline_root()
+                && !node.layout_children.borrow().as_ref().is_none_or(Vec::is_empty)
+            {
+                node.final_layout_stale = true;
+            }
+        } else {
+            node.final_layout_stale = false;
+        }
         node
             .cache
             .store(inputs, layout_output);

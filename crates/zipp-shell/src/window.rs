@@ -96,6 +96,9 @@ pub struct View<Rend: WindowRenderer> {
     pub needs_paint: Arc<AtomicBool>,
     /// When the page's next animation frame is due, while it wants frames.
     pub next_animation_frame: Option<Instant>,
+    /// Whether the scheduled `next_animation_frame` requires a full Stylo/Taffy
+    /// resolve (e.g. active CSS animations) rather than a paint-only frame.
+    pub next_frame_needs_resolve: bool,
 
     #[cfg(feature = "accessibility")]
     /// Accessibility adapter for `accesskit`.
@@ -200,6 +203,7 @@ where
             needs_resolve,
             needs_paint,
             next_animation_frame: None,
+            next_frame_needs_resolve: false,
             pointer_pos: Default::default(),
             is_visible: winit_window.is_visible().unwrap_or(true),
             #[cfg(feature = "accessibility")]
@@ -299,7 +303,7 @@ where
         self.renderer
             .resume(Arc::new(self.window.clone()), width, height);
         if !self.renderer.is_active() {
-            eprintln!("[shell] Renderer failed to resume");
+            crate::log_line("[shell] Renderer failed to resume");
             return;
         }
 
@@ -420,16 +424,18 @@ where
 
         drop(inner);
 
-        // Schedule continuous animation frames via `about_to_wait` (`ControlFlow::WaitUntil`)
-        // instead of sleeping on the UI thread, keeping window movement responsive.
+        // Pace continuous CSS/canvas/scroll-fling animation frames at ~60fps via
+        // `about_to_wait` (`ControlFlow::WaitUntil`) instead of firing immediate
+        // back-to-back redraws at 100% CPU.
         if !is_blocked && is_visible && is_animating {
+            let due = now + FRAME;
+            self.next_animation_frame = Some(self.next_animation_frame.map_or(due, |prev| prev.min(due)));
             if needs_style_anim {
-                self.request_redraw();
-            } else {
-                self.request_paint_only();
+                self.next_frame_needs_resolve = true;
             }
         } else if !animating {
             self.next_animation_frame = None;
+            self.next_frame_needs_resolve = false;
         }
     }
 
@@ -771,21 +777,20 @@ where
                 // (a search, another site) rather than going on the end of it.
                 let mut inner = self.doc.inner_mut();
                 let focused = inner.get_focussed_node_id();
-                let address_bar = inner
-                    .query_selector_all("input#__zipp_url_input")
-                    .ok()
-                    .and_then(|v| v.into_iter().next_back())
-                    .or_else(|| {
-                        inner
-                            .query_selector_all("input[name=__nav_url]")
-                            .ok()
-                            .and_then(|v| v.into_iter().next_back())
-                    });
                 if focused != focused_before
                     && let Some(node) = focused
-                    && address_bar == Some(node)
                 {
-                    inner.focus_and_select_all(node);
+                    let is_address_bar = inner.get_element_by_id("__zipp_url_input") == Some(node)
+                        || inner
+                            .get_node(node)
+                            .and_then(|n| n.element_data())
+                            .is_some_and(|el| {
+                                el.name.local.as_ref() == "input"
+                                    && el.attr(zipp_dom::local_name!("name")) == Some("__nav_url")
+                            });
+                    if is_address_bar {
+                        inner.focus_and_select_all(node);
+                    }
                 }
                 drop(inner);
                 self.request_redraw();

@@ -1,6 +1,9 @@
 //! Font metrics provider for Stylo CSS resolution.
 
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use crate::stylo_to_parley;
 use app_units::Au;
@@ -13,6 +16,32 @@ use style::{
     font_metrics::FontMetrics,
     values::computed::{CSSPixelLength, font::QueryFontMetricsFlags},
 };
+
+static FONT_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Invalidate cached font metrics whenever new `@font-face` fonts are registered.
+pub(crate) fn bump_font_generation() {
+    FONT_GENERATION.fetch_add(1, Ordering::Release);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct MetricsCacheKey {
+    generation: u64,
+    family_hash: u64,
+    weight_bits: u32,
+    stretch_bits: u32,
+    style_tag: u8,
+    style_bits: u32,
+    size_bits: u32,
+    needs_ic: bool,
+}
+
+fn metrics_cache() -> &'static RwLock<HashMap<MetricsCacheKey, FontMetrics>> {
+    static CACHE: OnceLock<RwLock<HashMap<MetricsCacheKey, FontMetrics>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+const MAX_METRICS_CACHE: usize = 512;
 
 #[derive(Clone)]
 pub(crate) struct DomFontMetricsImpl {
@@ -31,15 +60,60 @@ impl FontMetricsProvider for DomFontMetricsImpl {
         _vertical: bool,
         font_styles: &FontStyles,
         font_size: CSSPixelLength,
-        _flags: QueryFontMetricsFlags,
+        flags: QueryFontMetricsFlags,
     ) -> FontMetrics {
         use parley::fontique::{Attributes, Query, QueryFont, QueryStatus};
         use skrifa::instance::{LocationRef, Size};
         use skrifa::metrics::{GlyphMetrics, Metrics};
 
+        let needs_ic = flags.contains(QueryFontMetricsFlags::NEEDS_IC);
+        let variations = stylo_to_parley::font_variations(&font_styles.font_variation_settings);
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for f in font_styles.font_family.families.iter() {
+            match stylo_to_parley::query_font_family(f) {
+                parley::fontique::QueryFamily::Named(name) => {
+                    0u8.hash(&mut h);
+                    name.hash(&mut h);
+                }
+                parley::fontique::QueryFamily::Generic(g) => {
+                    1u8.hash(&mut h);
+                    (g as u8).hash(&mut h);
+                }
+                parley::fontique::QueryFamily::Id(id) => {
+                    2u8.hash(&mut h);
+                    id.hash(&mut h);
+                }
+            }
+        }
+        for v in &variations {
+            v.tag.to_bytes().hash(&mut h);
+            v.value.to_bits().hash(&mut h);
+        }
+        let (style_tag, style_bits) = match stylo_to_parley::font_style(font_styles.font_style) {
+            parley::style::FontStyle::Normal => (0u8, 0u32),
+            parley::style::FontStyle::Italic => (1u8, 0u32),
+            parley::style::FontStyle::Oblique(deg) => (2u8, deg.unwrap_or(0.0).to_bits()),
+        };
+        let key = MetricsCacheKey {
+            generation: FONT_GENERATION.load(Ordering::Acquire),
+            family_hash: h.finish(),
+            weight_bits: font_styles.font_weight.value().to_bits(),
+            stretch_bits: font_styles.font_stretch.0.to_float().to_bits(),
+            style_tag,
+            style_bits,
+            size_bits: font_size.px().to_bits(),
+            needs_ic,
+        };
+
+        if let Ok(cache) = metrics_cache().read() {
+            if let Some(hit) = cache.get(&key) {
+                return hit.clone();
+            }
+        }
+
         // Lock font_ctx. Explicit reborrow required for borrow checker.
-        let mut font_ctx = self.font_ctx.lock().unwrap();
-        let font_ctx = &mut *font_ctx;
+        let mut font_ctx_guard = self.font_ctx.lock().unwrap();
+        let font_ctx = &mut *font_ctx_guard;
 
         // Query fontique for the font that matches the font styles
         let mut query = font_ctx.collection.query(&mut font_ctx.source_cache);
@@ -54,22 +128,6 @@ impl FontMetricsProvider for DomFontMetricsImpl {
             weight: stylo_to_parley::font_weight(font_styles.font_weight),
             style: stylo_to_parley::font_style(font_styles.font_style),
         });
-        // let fb_script = crate::swash_convert::script_to_fontique(script);
-        // let fb_language = locale.and_then(crate::swash_convert::locale_to_fontique);
-        // query.set_fallbacks(fontique::FallbackKey::new(fb_script, fb_language.as_ref()));
-
-        let variations = stylo_to_parley::font_variations(&font_styles.font_variation_settings);
-        // let features = self.rcx.features(style.font_features).unwrap_or(&[]);
-
-        // fn name_of(font_ref: &skrifa::FontRef) -> String {
-        //     use skrifa::string::StringId;
-        //     font_ref
-        //         .localized_strings(StringId::POSTSCRIPT_NAME)
-        //         .english_or_first()
-        //         .unwrap()
-        //         .chars()
-        //         .collect()
-        // }
 
         fn find_font_for(query: &mut Query, ch: char) -> Option<QueryFont> {
             let mut font = None;
@@ -132,11 +190,16 @@ impl FontMetricsProvider for DomFontMetricsImpl {
 
         let font_size = Size::new(font_size.px());
         let zero_advance = advance_of(&mut query, '0', font_size, &variations);
-        let ic_advance = advance_of(&mut query, '\u{6C34}', font_size, &variations);
+        // Only walk fallback fonts for CJK '水' (U+6C34) when an `ic` unit actually needs it.
+        let ic_advance = if needs_ic {
+            advance_of(&mut query, '\u{6C34}', font_size, &variations)
+        } else {
+            None
+        };
         let (ascent, x_height, cap_height) =
             metrics_of(&mut query, ' ', font_size, &variations).unwrap_or((0.0, None, None));
 
-        FontMetrics {
+        let result = FontMetrics {
             ascent: CSSPixelLength::new(ascent),
             x_height: x_height.filter(|xh| *xh != 0.0).map(CSSPixelLength::new),
             cap_height: cap_height.map(CSSPixelLength::new),
@@ -144,7 +207,17 @@ impl FontMetricsProvider for DomFontMetricsImpl {
             ic_width: ic_advance.map(CSSPixelLength::new),
             script_percent_scale_down: None,
             script_script_percent_scale_down: None,
+        };
+        drop(query);
+        drop(font_ctx_guard);
+
+        if let Ok(mut cache) = metrics_cache().write() {
+            if cache.len() >= MAX_METRICS_CACHE {
+                cache.clear();
+            }
+            cache.insert(key, result.clone());
         }
+        result
     }
 
     fn base_size_for_generic(

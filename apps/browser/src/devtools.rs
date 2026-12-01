@@ -15,7 +15,7 @@ use std::sync::Mutex;
 
 use zipp_dom::{BaseDocument, LocalName};
 
-use crate::console;
+use crate::{browser_log, console};
 
 /// Height of the open DevTools drawer in CSS pixels.
 pub(crate) const PANEL_HEIGHT: u32 = 320;
@@ -27,6 +27,7 @@ const MAX_DISPLAY_LINES: usize = 1200;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Tab {
     Console,
+    Output,
     Elements,
     Source,
     Scripts,
@@ -320,7 +321,11 @@ pub(crate) fn select_script(index: usize) {
 
 pub(crate) fn generation() -> u64 {
     let dt = STATE.lock().unwrap_or_else(|e| e.into_inner()).generation;
-    dt.wrapping_add(console::generation().wrapping_mul(31))
+    let mut g = dt.wrapping_add(console::generation().wrapping_mul(31));
+    if console::is_open() {
+        g = g.wrapping_add(browser_log::generation().wrapping_mul(131));
+    }
+    g
 }
 
 /// Inspect a concrete DOM node from `doc` (from Element Picker click or tree click).
@@ -466,6 +471,10 @@ pub(crate) fn copy_text() -> String {
             drop(st);
             console::plain_text()
         }
+        Tab::Output => {
+            drop(st);
+            browser_log::plain_text()
+        }
         Tab::Elements => match &st.inspected {
             Some(el) => el.outer_html.clone(),
             None => st.rendered_html.clone().if_empty_then(&st.raw_html),
@@ -509,6 +518,7 @@ pub(crate) fn copy_button_inner(copied: bool) -> String {
     }
     let label = match tab {
         Tab::Console => "Copy",
+        Tab::Output => "Copy Output",
         Tab::Elements => "Copy HTML",
         Tab::Source => "Copy Source",
         Tab::Scripts => "Copy Script",
@@ -629,6 +639,7 @@ pub(crate) fn header_html(token: &str, copied: bool) -> String {
         (st.tab, st.picking, st.source_mode, st.scripts.len())
     };
     let counts = console::counts_text();
+    let output_count = browser_log::count();
     let copy_inner = copy_button_inner(copied);
 
     let tab_style = |active: bool| -> &'static str {
@@ -674,6 +685,11 @@ pub(crate) fn header_html(token: &str, copied: bool) -> String {
         r##"<a id="__zipp_dt_tab_console" href="zipp-devtools:tab/console" style="{}">Console</a><span id="__zipp_console_counts" style="color:#94a3b8;font-size:11px">{counts}</span>"##,
         tab_style(tab == Tab::Console)
     );
+    let _ = write!(
+        out,
+        r##"<a id="__zipp_dt_tab_output" href="zipp-devtools:tab/output" title="Browser &amp; Engine Output (Ctrl+Shift+O)" style="{}">Output <span style="padding:0 5px;border-radius:999px;background:rgba(148,163,184,0.18);color:#cbd5e1;font-size:10px">{output_count}</span></a>"##,
+        tab_style(tab == Tab::Output)
+    );
 
     out.push_str(r#"<span style="flex:1"></span>"#);
 
@@ -701,6 +717,12 @@ pub(crate) fn header_html(token: &str, copied: bool) -> String {
                 r##"<a href="zipp-nav:settings?__zipp_chrome={token}" style="color:#60a5fa;text-decoration:none;font-weight:500">Properties</a><a href="zipp-nav:history?__zipp_chrome={token}" style="color:#60a5fa;text-decoration:none;font-weight:500">History</a><a href="zipp-nav:clear-cache?__zipp_chrome={token}" style="color:#60a5fa;text-decoration:none;font-weight:500">Clear Cache</a><a href="zipp-nav:clear-data?__zipp_chrome={token}" style="color:#f87171;text-decoration:none;font-weight:500">Clear Site Data</a><a href="zipp-console:clear" id="__zipp_console_clear" style="color:#cbd5e1;text-decoration:none;font-weight:500">Clear</a>"##
             );
         }
+        Tab::Output => {
+            let _ = write!(
+                out,
+                r##"<a href="zipp-devtools:clear-output" id="__zipp_output_clear" title="Clear browser output log" style="display:inline-flex;align-items:center;gap:4px;padding:2px 9px;border-radius:6px;background:rgba(248,113,113,0.14);border:1px solid rgba(248,113,113,0.28);color:#fca5a5;text-decoration:none;font-weight:600">Clear Output</a>"##
+            );
+        }
         Tab::Elements | Tab::Scripts => {}
     }
 
@@ -717,9 +739,13 @@ pub(crate) fn body_html(doc: Option<&BaseDocument>) -> String {
     if active_tab == Tab::Console {
         return console::lines_html();
     }
+    if active_tab == Tab::Output {
+        return browser_log::lines_html();
+    }
     let snapshot = STATE.lock().unwrap_or_else(|e| e.into_inner()).clone_snapshot();
     match snapshot.tab {
         Tab::Console => console::lines_html(),
+        Tab::Output => browser_log::lines_html(),
         Tab::Elements => render_elements_tab(&snapshot, doc),
         Tab::Source => render_source_tab(&snapshot),
         Tab::Scripts => render_scripts_tab(&snapshot),

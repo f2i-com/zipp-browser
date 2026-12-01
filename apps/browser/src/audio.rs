@@ -194,18 +194,18 @@ fn output() -> Arc<Output> {
                     let out = Arc::new(Output { rate, queue: Mutex::default(), played: AtomicU64::new(0) });
                     let shared = out.clone();
                     let _ = std::thread::Builder::new().name("audio".into()).spawn(move || alsa_out::play(pcm, &shared));
-                    eprintln!("[AUDIO] playing at {rate} Hz");
+                    crate::blog!("[AUDIO] playing at {rate} Hz");
                     return out;
                 }
-                Err(e) => eprintln!("[AUDIO] no sound output ({e}): keeping time silently"),
+                Err(e) => crate::blog!("[AUDIO] no sound output ({e}): keeping time silently"),
             }
             #[cfg(windows)]
             match wasapi_out::start() {
                 Ok(out) => {
-                    eprintln!("[AUDIO] WASAPI playing at {} Hz", out.rate);
+                    crate::blog!("[AUDIO] WASAPI playing at {} Hz", out.rate);
                     return out;
                 }
-                Err(e) => eprintln!("[AUDIO] WASAPI unavailable ({e}): keeping time silently"),
+                Err(e) => crate::blog!("[AUDIO] WASAPI unavailable ({e}): keeping time silently"),
             }
             let out = Arc::new(Output { rate: 48_000, queue: Mutex::default(), played: AtomicU64::new(0) });
             let shared = out.clone();
@@ -293,9 +293,9 @@ mod alsa_out {
             match open_device(&name) {
                 Ok((pcm, rate)) => {
                     for failure in &failures {
-                        eprintln!("[AUDIO] passed over {failure}");
+                        crate::blog!("[AUDIO] passed over {failure}");
                     }
-                    eprintln!("[AUDIO] {name} ({label})");
+                    crate::blog!("[AUDIO] {name} ({label})");
                     unmute(&name);
                     return Ok((pcm, rate));
                 }
@@ -345,7 +345,7 @@ mod alsa_out {
             on.push(name.to_string());
         }
         if !on.is_empty() {
-            eprintln!("[AUDIO] turned on: {}", on.join(", "));
+            crate::blog!("[AUDIO] turned on: {}", on.join(", "));
         }
     }
 
@@ -370,7 +370,7 @@ mod alsa_out {
         let io = match pcm.io_f32() {
             Ok(io) => io,
             Err(e) => {
-                eprintln!("[AUDIO] {e}: keeping time silently");
+                crate::blog!("[AUDIO] {e}: keeping time silently");
                 return super::silent(out);
             }
         };
@@ -384,7 +384,7 @@ mod alsa_out {
                 Err(e) => {
                     // An underrun: start again, the same period.
                     if pcm.try_recover(e, true).is_err() {
-                        eprintln!("[AUDIO] the device failed ({e}): keeping time silently");
+                        crate::blog!("[AUDIO] the device failed ({e}): keeping time silently");
                         return super::silent(out);
                     }
                     continue;
@@ -551,7 +551,7 @@ mod wasapi_out {
             let padding = match unsafe { client.GetCurrentPadding() } {
                 Ok(p) => p,
                 Err(e) => {
-                    eprintln!("[AUDIO] WASAPI GetCurrentPadding failed ({e}): keeping time silently");
+                    crate::blog!("[AUDIO] WASAPI GetCurrentPadding failed ({e}): keeping time silently");
                     return super::silent(out);
                 }
             };
@@ -648,13 +648,13 @@ mod wasapi_out {
                         }
                         drop(queue);
                         if let Err(e) = unsafe { render.ReleaseBuffer(avail, 0) } {
-                            eprintln!("[AUDIO] WASAPI ReleaseBuffer failed ({e}): keeping time silently");
+                            crate::blog!("[AUDIO] WASAPI ReleaseBuffer failed ({e}): keeping time silently");
                             return super::silent(out);
                         }
                         written += avail as u64;
                     }
                     Err(e) => {
-                        eprintln!("[AUDIO] WASAPI GetBuffer failed ({e}): keeping time silently");
+                        crate::blog!("[AUDIO] WASAPI GetBuffer failed ({e}): keeping time silently");
                         return super::silent(out);
                     }
                 }

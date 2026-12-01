@@ -69,6 +69,8 @@ impl BaseDocument {
 
         // Process messages that have been sent to our message channel (e.g. loaded resource)
         self.handle_messages();
+        // Check deferred `@font-face` subsets in case new text introduced unseen codepoints.
+        self.check_deferred_fonts();
 
         self.resolve_scroll_animation();
 
@@ -179,7 +181,14 @@ impl BaseDocument {
             } else {
                 (None, None)
             };
-            if size != node.query_container_size {
+            let opt_eq = |a: Option<f32>, b: Option<f32>| match (a, b) {
+                (Some(x), Some(y)) => (x - y).abs() <= 0.01,
+                (None, None) => true,
+                _ => false,
+            };
+            if !opt_eq(size.0, node.query_container_size.0)
+                || !opt_eq(size.1, node.query_container_size.1)
+            {
                 changed.push((id, size));
             }
         }
@@ -347,6 +356,7 @@ impl BaseDocument {
                     let font_ctx_mut = &mut *self.font_ctx.lock().unwrap();
 
                     layout.content_widths = None;
+                    layout.has_committed_lines = false;
                     build_inline_layout_into(
                         &self.nodes,
                         layout_ctx_mut,

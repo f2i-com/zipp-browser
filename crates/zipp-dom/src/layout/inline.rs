@@ -242,7 +242,10 @@ impl BaseDocument {
         // label came out one word per line. Measure on a copy; keep the lines
         // from the last real layout.
         let measuring = inputs.run_mode == RunMode::ComputeSize;
-        let laid_out = measuring.then(|| inline_layout.clone());
+        // Only clone `TextLayout` during measurement when a previous `PerformLayout`
+        // actually committed line breaks to preserve; during initial layout no lines
+        // exist yet so cloning would be pure wasted allocation.
+        let laid_out = (measuring && inline_layout.has_committed_lines).then(|| inline_layout.clone());
 
         let style = &self.nodes[node_id].style;
 
@@ -421,27 +424,30 @@ impl BaseDocument {
         );
 
         let pbw = container_pb.horizontal_components().sum() * scale;
+        let has_inline_boxes = !inline_layout.layout.inline_boxes().is_empty();
         let width = known_dimensions
             .width
             .map(|w| (w * scale) - pbw)
             .unwrap_or_else(|| {
-                // TODO: Cache content widths.
-                //
-                // This is a little tricky as the size of the inline boxes may depend on whether we are sizing under
-                // and a min-content or max-content constraint. So if we want to compute both widths in one pass then
-                // we need to store both a min-content and max-content size on each box.
-                let content_sizes = inline_layout.layout.calculate_content_widths();
+                // Reuse cached content widths for pure-text inline contexts (no inline boxes
+                // whose sizes could depend on MinContent vs MaxContent constraints).
+                let content_sizes = if has_inline_boxes {
+                    inline_layout.layout.calculate_content_widths()
+                } else {
+                    inline_layout.content_widths()
+                };
                 let min_content_width = content_sizes.min;
                 // Parley's estimate closes a line at a hard break with the
                 // break's own cluster still counted, and with letter-spacing that
-                // zero-width cluster has a NEGATIVE advance. A line ending in
-                // `<br>` under `letter-spacing:-2px` measured 2px narrower than
-                // the breaker then needed, so a heading sized to fit its text
-                // wrapped its last word. Measure max-content the way the text
-                // will actually be broken: with no limit, lines end only at hard
-                // breaks. (The real break below runs again at the final width.)
-                inline_layout.layout.break_all_lines(None);
-                let max_content_width = content_sizes.max.max(inline_layout.layout.width());
+                // zero-width cluster has a NEGATIVE advance. Only run the extra
+                // unconstrained break pass when the inline text actually contains
+                // a hard newline break; ordinary single-run text already matches.
+                let max_content_width = if inline_layout.text.contains('\n') {
+                    inline_layout.layout.break_all_lines(None);
+                    content_sizes.max.max(inline_layout.layout.width())
+                } else {
+                    content_sizes.max
+                };
 
                 #[cfg(feature = "floats")]
                 let (min_float_width, total_float_width) = {
@@ -903,6 +909,7 @@ impl BaseDocument {
 
         if !measuring {
             inline_layout.v_offset = v_center;
+            inline_layout.has_committed_lines = true;
         }
 
         // Put layout back (the untouched one, if this was only a measurement)

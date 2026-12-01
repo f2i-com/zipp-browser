@@ -136,7 +136,7 @@ pub(crate) fn host_call(ctx: &mut dyn HostCtx, args: &[String]) -> Result<String
         }
     })?;
     if let Some(error) = reply.error {
-        eprintln!("[WEBGL] {error}");
+        crate::blog!("[WEBGL] {error}");
         crate::console::push(crate::console::Level::Error, format!("WebGL: {error}"));
     }
     if let Some(bytes) = reply.bytes {
@@ -157,7 +157,7 @@ fn gl_thread(msgs: Receiver<Msg>) {
     let mut host = match Platform::new() {
         Ok(platform) => Some(Host { platform, current: None, contexts: HashMap::new() }),
         Err(e) => {
-            eprintln!("[WEBGL] no OpenGL: {e}");
+            crate::blog!("[WEBGL] no OpenGL: {e}");
             None
         }
     };
@@ -312,7 +312,7 @@ impl Host {
             let gl = glow::Context::from_loader_function(|name| platform.proc_address(name));
             static FIRST: std::sync::Once = std::sync::Once::new();
             FIRST.call_once(|| {
-                eprintln!(
+                crate::blog!(
                     "[WEBGL] {} / OpenGL {}",
                     gl.get_parameter_string(glow::RENDERER),
                     gl.get_parameter_string(glow::VERSION)
@@ -1744,11 +1744,11 @@ mod egl {
                     let version = platform.probe_version();
                     match version {
                         Some((major, minor)) if (major, minor) < (3, 3) && wanted != "gl" => {
-                            eprintln!("[WEBGL] desktop OpenGL is {major}.{minor}, older than 3.3: OpenGL ES instead");
+                            crate::blog!("[WEBGL] desktop OpenGL is {major}.{minor}, older than 3.3: OpenGL ES instead");
                             platform.es = true;
                         }
                         None if wanted != "gl" => {
-                            eprintln!("[WEBGL] no desktop OpenGL context: OpenGL ES instead");
+                            crate::blog!("[WEBGL] no desktop OpenGL context: OpenGL ES instead");
                             platform.es = true;
                         }
                         _ => {}
@@ -1767,7 +1767,7 @@ mod egl {
                 let vendor = query_string(display, EGL_VENDOR);
                 let vendor = if vendor.is_null() { "?".into() } else { CStr::from_ptr(vendor).to_string_lossy() };
                 let api = if platform.es { "OpenGL ES" } else { "OpenGL" };
-                eprintln!("[WEBGL] EGL {major}.{minor} ({vendor}), surfaceless, {api}");
+                crate::blog!("[WEBGL] EGL {major}.{minor} ({vendor}), surfaceless, {api}");
                 Ok(platform)
             }
         }

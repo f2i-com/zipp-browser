@@ -53,9 +53,9 @@ impl BaseDocument {
         damage |= damage_from_parent;
 
         let damage_for_children = RestyleDamage::empty();
+        let use_layout_children = self.nodes[node_id].should_traverse_layout_children();
         let children = std::mem::take(&mut self.nodes[node_id].children);
         let layout_children = std::mem::take(self.nodes[node_id].layout_children.get_mut());
-        let use_layout_children = self.nodes[node_id].should_traverse_layout_children();
         if use_layout_children {
             let layout_children = layout_children.as_ref().unwrap();
             for child in layout_children.iter() {
@@ -462,18 +462,20 @@ impl BaseDocument {
                                 // Start fetch and track as pending
                                 #[cfg(feature = "tracing")]
                                 tracing::info!("Fetching image {url_str}");
+                                let requested = url_str.to_string();
                                 self.pending_images.insert(
-                                    url_str.to_string(),
+                                    requested.clone(),
                                     vec![(node_id, ImageType::Background(idx))],
                                 );
 
                                 self.net_provider.fetch(
                                     doc_id,
                                     Request::get((**new_url).clone()),
-                                    ResourceHandler::boxed(
+                                    ResourceHandler::boxed_with_url(
                                         self.tx.clone(),
                                         doc_id,
                                         None, // Don't pass node_id, we'll handle via pending_images
+                                        requested,
                                         self.shell_provider.clone(),
                                         ImageHandler::new(ImageType::Background(idx)),
                                     ),

@@ -16,24 +16,51 @@ impl ElementCx<'_> {
         }
 
         let current_color = self.style.clone_color();
-        let max_shadow_rect = box_shadow.iter().fold(Rect::ZERO, |prev, shadow| {
-            let x = shadow.base.horizontal.px() as f64 * self.scale;
-            let y = shadow.base.vertical.px() as f64 * self.scale;
-            let blur = shadow.base.blur.px() as f64 * self.scale;
-            let spread = shadow.spread.px() as f64 * self.scale;
-            let offset = spread + blur * 2.5;
+        // When the element paints an opaque solid background covering its full border-box
+        // right after the shadow, the interior cutout clip mask is completely overwritten
+        // and we can skip rasterizing a full-framebuffer mask per shadowed box.
+        let bg_styles = self.style.get_background();
+        let bg_color = bg_styles
+            .background_color
+            .resolve_to_absolute(&current_color)
+            .as_srgb_color();
+        let bg_clips_border = bg_styles
+            .background_clip
+            .0
+            .last()
+            .copied()
+            .unwrap_or(
+                style::properties::generated::longhands::background_clip::single_value::computed_value::T::BorderBox,
+            )
+            == style::properties::generated::longhands::background_clip::single_value::computed_value::T::BorderBox;
+        let needs_shadow_clip = !(bg_color.components[3] >= 0.999 && bg_clips_border);
 
-            let rect = self.frame.border_box.inflate(offset, offset) + Vec2::new(x, y);
+        let max_shadow_rect = if needs_shadow_clip {
+            box_shadow.iter().fold(Rect::ZERO, |prev, shadow| {
+                let x = shadow.base.horizontal.px() as f64 * self.scale;
+                let y = shadow.base.vertical.px() as f64 * self.scale;
+                let blur = shadow.base.blur.px() as f64 * self.scale;
+                let spread = shadow.spread.px() as f64 * self.scale;
+                let offset = spread + blur * 2.5;
 
-            prev.union(rect)
-        });
+                let rect = self.frame.border_box.inflate(offset, offset) + Vec2::new(x, y);
+
+                prev.union(rect)
+            })
+        } else {
+            Rect::ZERO
+        };
 
         self.context.layer_manager.maybe_with_layer(
             scene,
-            has_outset_shadow,
+            needs_shadow_clip,
             1.0,
             self.transform,
-            &self.frame.shadow_clip(max_shadow_rect),
+            &if needs_shadow_clip {
+                self.frame.shadow_clip(max_shadow_rect)
+            } else {
+                kurbo::BezPath::new()
+            },
             |scene| {
                 for shadow in box_shadow.iter().filter(|s| !s.inset).rev() {
                     let shadow_color = shadow

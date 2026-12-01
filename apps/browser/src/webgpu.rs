@@ -103,7 +103,7 @@ pub(crate) fn host_call(ctx: &mut dyn HostCtx, args: &[String]) -> Result<String
         }
     })?;
     for error in &reply.errors {
-        eprintln!("[WEBGPU] {error}");
+        crate::blog!("[WEBGPU] {error}");
         crate::console::push(crate::console::Level::Error, format!("WebGPU: {error}"));
     }
     if let Some(bytes) = reply.bytes {
@@ -419,7 +419,7 @@ impl GpuHost {
         let limits = if wgpu::Limits::default().check_limits(&adapter.limits()) {
             wgpu::Limits::default()
         } else {
-            eprintln!("[WEBGPU] {} is below WebGPU's default limits: using its own", info.name);
+            crate::blog!("[WEBGPU] {} is below WebGPU's default limits: using its own", info.name);
             adapter.limits()
         };
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -428,7 +428,7 @@ impl GpuHost {
             ..Default::default()
         }))
         .map_err(|e| e.to_string())?;
-        device.on_uncaptured_error(Arc::new(|e| eprintln!("[WEBGPU] {e}")));
+        device.on_uncaptured_error(Arc::new(|e| crate::blog!("[WEBGPU] {e}")));
         self.device = Some((device, queue));
         let info = serde_json::json!({ "name": info.name, "vendor": format!("{:?}", info.backend) }).to_string();
         self.adapter_info = Some(info.clone());

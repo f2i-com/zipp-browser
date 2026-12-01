@@ -17,6 +17,16 @@ pub(super) fn collect_list_item_children(
     reversed: bool,
     node_id: usize,
 ) {
+    // Fast zero-allocation skip for the ~98% of elements that have no list-item children.
+    let has_list_work = doc.nodes[node_id].children.iter().any(|&cid| {
+        let n = &doc.nodes[cid];
+        n.primary_styles()
+            .is_some_and(|s| s.get_box().display.is_list_item())
+            || n.element_data().is_some_and(|el| el.list_item_data.is_some())
+    });
+    if !has_list_work {
+        return;
+    }
     let mut children = doc.nodes[node_id].children.clone();
     if reversed {
         children.reverse();

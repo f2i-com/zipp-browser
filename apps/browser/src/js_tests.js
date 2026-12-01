@@ -387,6 +387,46 @@ A("Dynamic <link rel=stylesheet> fires load event, updates head extras, and HTML
     return didLoad && hasCss && ifrOk;
 });
 
+T("CSSStyleSheet parses CSSOM rules, toStringTag, style mutations, and deleteRule", function() {
+    var sheet = new CSSStyleSheet();
+    sheet.replaceSync(
+        '@layer base, theme;\n' +
+        '@font-face { font-family: "Demo a1"; src: url("x.woff2"); }\n' +
+        '@keyframes spin-a1 { from { transform: rotate(0deg); appearance: base; } to { transform: rotate(360deg); } }\n' +
+        ':where([data-softn-app="a1"] *) .hero { color: red !important; view-transition-name: bad; &:hover { opacity: 0.8; } }\n' +
+        '@media (max-width: 640px) { :where([data-softn-app="a1"] *) .hero { padding: 8px; } }\n' +
+        '@import url("https://evil.example/x.css");'
+    );
+    var tag = function (r) { return Object.prototype.toString.call(r).slice(8, -1); };
+    var tagsOk = sheet.cssRules.length === 6
+        && tag(sheet.cssRules[0]) === "CSSLayerStatementRule"
+        && tag(sheet.cssRules[1]) === "CSSFontFaceRule"
+        && tag(sheet.cssRules[2]) === "CSSKeyframesRule"
+        && tag(sheet.cssRules[3]) === "CSSStyleRule"
+        && tag(sheet.cssRules[4]) === "CSSMediaRule"
+        && tag(sheet.cssRules[5]) === "CSSImportRule";
+    var ffOk = sheet.cssRules[1].style.getPropertyValue("font-family") === '"Demo a1"';
+    var kf = sheet.cssRules[2];
+    var kfRemoved = kf.cssRules[0].style.removeProperty("appearance");
+    var kfOk = kf.name === "spin-a1" && kfRemoved === "base" && kf.cssRules[0].style.getPropertyValue("appearance") === "";
+    var sr = sheet.cssRules[3];
+    var vtRemoved = sr.style.removeProperty("view-transition-name");
+    var srOk = sr.selectorText.indexOf(".hero") >= 0
+        && sr.style.getPropertyValue("color") === "red"
+        && sr.style.getPropertyPriority("color") === "important"
+        && vtRemoved === "bad"
+        && sr.cssRules.length === 1
+        && tag(sr.cssRules[0]) === "CSSStyleRule";
+    sheet.deleteRule(5);
+    var out = Array.from(sheet.cssRules, function (r) { return r.cssText; }).join("\n");
+    return tagsOk && ffOk && kfOk && srOk
+        && sheet.cssRules.length === 5
+        && out.indexOf("@import") < 0
+        && out.indexOf("view-transition-name") < 0
+        && out.indexOf("color: red !important;") >= 0
+        && out.indexOf("@keyframes spin-a1") >= 0;
+});
+
 env.log("info", "");
 env.log("info", "=== JS TEST RESULTS: " + _p + "/" + (_p + _f) + " passed ===");
 if (_f > 0) { env.log("warn", _f + " failures:"); for (var i = 0; i < _e.length; i++) env.log("warn", "  " + _e[i]); }

@@ -123,7 +123,7 @@ where
                     view.doc.inner_mut().resolve(animation_time);
                     let found = view.doc.inner_mut().scroll_to_fragment(&fragment);
                     if !found {
-                        eprintln!("[NAV] No element for #{fragment}; staying put");
+                        crate::log_line(&format!("[NAV] No element for #{fragment}; staying put"));
                     }
                     view.request_redraw();
                 }
@@ -148,12 +148,14 @@ where
                     view.replace_document(doc, retain_scroll_position);
                     let t3 = std::time::Instant::now();
                     view.request_redraw();
-                    eprintln!("[PERF] Nav: config={:.0}ms parse={:.0}ms replace={:.0}ms total={:.0}ms ({} bytes)",
+                    crate::log_line(&format!(
+                        "[PERF] Nav: config={:.0}ms parse={:.0}ms replace={:.0}ms total={:.0}ms ({} bytes)",
                         t1.duration_since(t0).as_millis(),
                         t2.duration_since(t1).as_millis(),
                         t3.duration_since(t2).as_millis(),
                         t3.duration_since(t0).as_millis(),
-                        contents.len());
+                        contents.len()
+                    ));
                 }
             }
             ShellEvent::ResizeWindow { width, height } => {
@@ -307,7 +309,12 @@ where
                 && view.is_visible
             {
                 if now >= anim_due {
-                    view.request_paint_only();
+                    if view.next_frame_needs_resolve {
+                        view.next_frame_needs_resolve = false;
+                        view.request_redraw();
+                    } else {
+                        view.request_paint_only();
+                    }
                 } else {
                     next = Some(next.map_or(anim_due, |n| n.min(anim_due)));
                 }

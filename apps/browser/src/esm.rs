@@ -95,7 +95,7 @@ impl ImportMap {
     /// Add one map's entries (its JSON), resolving against the page.
     pub fn add(&mut self, json: &str, page_url: &str, resolve: &dyn Fn(&str, &str) -> String) {
         let Ok(map) = serde_json::from_str::<serde_json::Value>(json) else {
-            eprintln!("[ESM] import map is not JSON");
+            crate::blog!("[ESM] import map is not JSON");
             return;
         };
         let Some(imports) = map.get("imports").and_then(|i| i.as_object()) else {
@@ -618,7 +618,7 @@ fn collect_pattern_names<'a>(kind: &ox::BindingPattern<'a>, out: &mut Vec<String
 }
 
 /// Maximum parallel HTTP fetches per dependency wave when linking an ES module graph.
-const MAX_PARALLEL_FETCHES: usize = 8;
+const MAX_PARALLEL_FETCHES: usize = 12;
 /// Maximum modules fetched/linked in a single graph pass to prevent unbounded fetch amplification.
 const MAX_LINKED_MODULES: usize = 512;
 
@@ -629,7 +629,7 @@ pub fn link_graph(
     fetch: &(dyn Fn(&str) -> Result<String, String> + Sync),
     resolve: &dyn Fn(&str, &str) -> String,
 ) -> Linked {
-    link_impl(entries, &HashSet::new(), true, true, None, fetch, resolve)
+    link_impl(entries, &[], &HashSet::new(), true, true, None, fetch, resolve)
 }
 
 /// Fetch and link only static dependencies reachable from `entries`, deferring
@@ -638,13 +638,28 @@ pub fn link_graph(
 /// Modern Vite/Webpack SPAs often reference hundreds of code-split route chunks
 /// via literal `import("./Route.js")`. Deferring them avoids downloading and
 /// compiling megabytes of unused routes on initial page load.
+#[allow(dead_code)]
 pub fn link_graph_lazy(
     entries: &[String],
     import_map_fp: u64,
     fetch: &(dyn Fn(&str) -> Result<String, String> + Sync),
     resolve: &dyn Fn(&str, &str) -> String,
 ) -> Linked {
-    link_impl(entries, &HashSet::new(), true, false, Some(import_map_fp), fetch, resolve)
+    link_impl(entries, &[], &HashSet::new(), true, false, Some(import_map_fp), fetch, resolve)
+}
+
+/// Like [`link_graph_lazy`], but also pre-fetches `modulepreloads` (e.g. from
+/// `<link rel="modulepreload">` hints in `<head>`) in parallel alongside wave 0
+/// so bundler chunks (`vendor-react`, `rolldown-runtime`, etc.) land in a single
+/// network round-trip without executing unused hints.
+pub fn link_graph_lazy_with_preloads(
+    entries: &[String],
+    modulepreloads: &[String],
+    import_map_fp: u64,
+    fetch: &(dyn Fn(&str) -> Result<String, String> + Sync),
+    resolve: &dyn Fn(&str, &str) -> String,
+) -> Linked {
+    link_impl(entries, modulepreloads, &HashSet::new(), true, false, Some(import_map_fp), fetch, resolve)
 }
 
 /// [`link_graph`], leaving out the modules in `linked` (the page has them),
@@ -657,7 +672,7 @@ pub fn link_more(
     fetch: &(dyn Fn(&str) -> Result<String, String> + Sync),
     resolve: &dyn Fn(&str, &str) -> String,
 ) -> Linked {
-    link_impl(entries, linked, run, true, None, fetch, resolve)
+    link_impl(entries, &[], linked, run, true, None, fetch, resolve)
 }
 
 /// Lazy counterpart to [`link_more`]: links only static dependencies of
@@ -671,11 +686,13 @@ pub fn link_more_lazy(
     fetch: &(dyn Fn(&str) -> Result<String, String> + Sync),
     resolve: &dyn Fn(&str, &str) -> String,
 ) -> Linked {
-    link_impl(entries, linked, run, false, Some(import_map_fp), fetch, resolve)
+    link_impl(entries, &[], linked, run, false, Some(import_map_fp), fetch, resolve)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn link_impl(
     entries: &[String],
+    modulepreloads: &[String],
     linked: &HashSet<String>,
     run: bool,
     eager_dynamic: bool,
@@ -685,6 +702,13 @@ fn link_impl(
 ) -> Linked {
     let mut wave: Vec<String> = entries.iter().filter(|e| !linked.contains(*e)).cloned().collect();
     let mut seen: HashSet<String> = entries.iter().chain(linked.iter()).cloned().collect();
+    let mut prefetched: HashMap<String, Result<String, String>> = HashMap::new();
+    let mut pending_preloads: Vec<String> = modulepreloads
+        .iter()
+        .filter(|u| !seen.contains(*u) && url_like(u))
+        .take(16)
+        .cloned()
+        .collect();
     let mut modules: Vec<(String, Rewritten)> = Vec::new();
     let mut loaded_modules: Vec<(String, String)> = Vec::new();
     let mut failures: Vec<(String, String)> = Vec::new();
@@ -708,42 +732,62 @@ fn link_impl(
             break;
         }
 
-        // Fetch this BFS wave in parallel (capped at MAX_PARALLEL_FETCHES) so
-        // multi-module SoftN apps and Vite SPAs reuse keep-alive connections
-        // instead of stalling on 50+ sequential round-trips.
-        let fetched: Vec<(String, Result<String, String>)> = if to_fetch.len() <= 1 {
-            to_fetch.into_iter().map(|u| { let r = fetch(&u); (u, r) }).collect()
-        } else {
-            let workers = to_fetch.len().min(MAX_PARALLEL_FETCHES);
+        // Split wave into already-prefetched hits vs URLs that actually need network I/O,
+        // and piggyback `<link rel="modulepreload">` hints onto wave 0 in parallel.
+        let mut network_urls: Vec<String> = Vec::new();
+        for url in &to_fetch {
+            if !prefetched.contains_key(url) {
+                network_urls.push(url.clone());
+            }
+        }
+        let extra_preloads = std::mem::take(&mut pending_preloads);
+        for url in extra_preloads {
+            if !prefetched.contains_key(&url) && !network_urls.contains(&url) {
+                network_urls.push(url);
+            }
+        }
+
+        if network_urls.len() == 1 {
+            let u = network_urls.pop().unwrap();
+            let r = fetch(&u);
+            prefetched.insert(u, r);
+        } else if network_urls.len() > 1 {
+            let workers = network_urls.len().min(MAX_PARALLEL_FETCHES);
             let next_idx = std::sync::atomic::AtomicUsize::new(0);
             let results: Vec<std::sync::Mutex<Option<Result<String, String>>>> =
-                (0..to_fetch.len()).map(|_| std::sync::Mutex::new(None)).collect();
+                (0..network_urls.len()).map(|_| std::sync::Mutex::new(None)).collect();
             std::thread::scope(|s| {
                 for _ in 0..workers {
                     s.spawn(|| {
                         loop {
                             let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if i >= to_fetch.len() {
+                            if i >= network_urls.len() {
                                 break;
                             }
-                            let res = fetch(&to_fetch[i]);
+                            let res = fetch(&network_urls[i]);
                             *results[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
                         }
                     });
                 }
             });
-            to_fetch
-                .into_iter()
-                .zip(results)
-                .map(|(u, slot)| {
-                    let res = slot
-                        .into_inner()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .unwrap_or_else(|| Err("worker did not complete".into()));
-                    (u, res)
-                })
-                .collect()
-        };
+            for (u, slot) in network_urls.into_iter().zip(results) {
+                let res = slot
+                    .into_inner()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or_else(|| Err("worker did not complete".into()));
+                prefetched.insert(u, res);
+            }
+        }
+
+        let fetched: Vec<(String, Result<String, String>)> = to_fetch
+            .into_iter()
+            .map(|u| {
+                let res = prefetched
+                    .remove(&u)
+                    .unwrap_or_else(|| Err("worker did not complete".into()));
+                (u, res)
+            })
+            .collect();
 
         for (url, res) in fetched {
             let source = match res {
@@ -756,7 +800,7 @@ fn link_impl(
             // Same `ZIPP_JS_FROM`/`ZIPP_JS_TO` rewrite the classic-script path has.
             let source = match (&js_from, &js_to) {
                 (Some(from), Some(to)) if source.contains(from.as_str()) => {
-                    eprintln!("[ESM] substituted page source in {url}");
+                    crate::blog!("[ESM] substituted page source in {url}");
                     source.replace(from.as_str(), to.as_str())
                 }
                 _ => source,

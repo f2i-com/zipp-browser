@@ -3335,7 +3335,7 @@ dependencies = [
 
 [[package]]
 name = "zipp-android-webview"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "android_logger",
  "anyrender",
@@ -3384,7 +3384,7 @@ dependencies = [
 
 [[package]]
 name = "zipp-dom"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "app_units",
  "atomic_refcell",
@@ -3473,7 +3473,7 @@ dependencies = [
 
 [[package]]
 name = "zipp-renderer"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyrender",
  "anyrender_svg",

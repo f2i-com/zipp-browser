@@ -105,9 +105,9 @@ jobs:
         shell: pwsh
         run: |
           cargo build --release --bin zipp-browser
-          .\target\release\zipp-browser.exe --test-vm
-          .\target\release\zipp-browser.exe --test-js
-          .\target\release\zipp-browser.exe --test-compat
+          .\target\release\zipp-browser.exe --test-vm | Out-Host; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\target\release\zipp-browser.exe --test-js | Out-Host; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\target\release\zipp-browser.exe --test-compat | Out-Host; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Package portable Windows artifacts (no installer)
         shell: pwsh
         env:

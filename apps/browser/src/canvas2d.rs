@@ -340,7 +340,7 @@ pub(crate) fn host_call(ctx: &mut dyn HostCtx, args: &[String]) -> Result<String
         }
     }
     if let Some(error) = reply.error {
-        eprintln!("[CANVAS] {error}");
+        crate::blog!("[CANVAS] {error}");
         crate::console::push(crate::console::Level::Error, format!("Canvas 2D: {error}"));
     }
     if let Some(bytes) = reply.bytes {

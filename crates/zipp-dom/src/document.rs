@@ -373,6 +373,11 @@ pub struct BaseDocument {
     /// inherited via `clone_config_for_navigation`), avoiding redundant registration and relayouts.
     pub(crate) registered_fonts: HashSet<(String, Option<String>)>,
 
+    /// `@font-face` rules whose `unicode-range` did not match document text yet;
+    /// re-checked on-demand so unused subsets (e.g. Cyrillic/Greek/Vietnamese on
+    /// Latin-only pages) are never downloaded unless matching characters appear.
+    pub(crate) deferred_font_faces: Vec<crate::net::DeferredFontFace>,
+
     // ----- Service providers -----
 
     /// Network provider for fetching remote assets.
@@ -544,6 +549,7 @@ impl BaseDocument {
             pending_critical_resources: HashSet::new(),
             requested_fonts: config.preloaded_fonts.clone(),
             registered_fonts: config.preloaded_fonts,
+            deferred_font_faces: Vec::new(),
             controls_to_form: HashMap::new(),
             net_provider,
             navigation_provider,
@@ -1197,7 +1203,9 @@ impl BaseDocument {
             self.stylist.remove_stylesheet(old, &self.guard.read())
         }
 
-        // Fetch @font-face fonts (deduplicated per (url, family) across the document)
+        // Fetch @font-face fonts whose unicode-range intersects the document's text
+        // (deduplicated per (url, family); unmatched subsets are deferred on-demand).
+        let codepoints = crate::net::DocCodepoints::from_nodes(&self.nodes);
         crate::net::fetch_font_face(
             self.tx.clone(),
             self.id,
@@ -1207,6 +1215,8 @@ impl BaseDocument {
             &self.shell_provider,
             &self.guard.read(),
             Some(&mut self.requested_fonts),
+            Some(&codepoints),
+            Some(&mut self.deferred_font_faces),
         );
 
         // Store data on element (guard in case the node was removed or reused for a non-element)
@@ -1259,6 +1269,76 @@ impl BaseDocument {
     // Message / resource handling
     // -----------------------------------------------------------------------
 
+    /// Check deferred `@font-face` rules against current document text and fetch
+    /// any subset whose `unicode-range` now intersects characters in the DOM.
+    pub(crate) fn check_deferred_fonts(&mut self) {
+        if self.deferred_font_faces.is_empty() {
+            return;
+        }
+        let codepoints = crate::net::DocCodepoints::from_nodes(&self.nodes);
+        let deferred = std::mem::take(&mut self.deferred_font_faces);
+        let mut remaining = Vec::new();
+        for face in deferred {
+            if codepoints.matches_ranges(&face.unicode_ranges) {
+                crate::net::dispatch_font_face(
+                    self.tx.clone(),
+                    self.id,
+                    face.node_id,
+                    face.url,
+                    face.format,
+                    face.family,
+                    &self.net_provider,
+                    &self.shell_provider,
+                    &mut self.requested_fonts,
+                );
+            } else {
+                remaining.push(face);
+            }
+        }
+        self.deferred_font_faces = remaining;
+    }
+
+    /// Register a batch of newly loaded web fonts into `font_ctx` in a single lock,
+    /// single Rayon broadcast, and single inline-context invalidation.
+    fn register_font_batch(&mut self, fonts: Vec<(Blob<u8>, Option<String>)>) {
+        if fonts.is_empty() {
+            return;
+        }
+        let mut global_font_ctx = self.font_ctx.lock().unwrap();
+        for (font, family) in &fonts {
+            let info = parley::fontique::FontInfoOverride {
+                family_name: family.as_deref(),
+                ..Default::default()
+            };
+            global_font_ctx
+                .collection
+                .register_fonts(font.clone(), Some(info));
+        }
+
+        #[cfg(feature = "parallel-construct")]
+        {
+            rayon::broadcast(|_ctx| {
+                let mut font_ctx = self
+                    .thread_font_contexts
+                    .get_or(|| RefCell::new(Box::new(global_font_ctx.clone())))
+                    .borrow_mut();
+                for (font, family) in &fonts {
+                    let info = parley::fontique::FontInfoOverride {
+                        family_name: family.as_deref(),
+                        ..Default::default()
+                    };
+                    font_ctx
+                        .collection
+                        .register_fonts(font.clone(), Some(info));
+                }
+            });
+        }
+        drop(global_font_ctx);
+
+        crate::font_metrics::bump_font_generation();
+        self.invalidate_inline_contexts();
+    }
+
     /// Drain and process all pending messages from the event channel.
     ///
     /// Temporarily takes the [`Receiver`] out of `self` to avoid holding a mutable
@@ -1268,14 +1348,31 @@ impl BaseDocument {
         // without holding a borrow to the Document
         let rx = self.rx.take().unwrap();
         let mut received = false;
+        let mut pending_fonts: Vec<(Blob<u8>, Option<String>)> = Vec::new();
 
         while let Ok(msg) = rx.try_recv() {
             received = true;
-            self.handle_message(msg);
+            match msg {
+                DocumentEvent::ResourceLoad(res) => {
+                    self.pending_critical_resources.remove(&res.request_id);
+                    if let Ok(Resource::Font(bytes, family)) = res.result {
+                        let is_new = match res.resolved_url.as_ref() {
+                            Some(url) => self.registered_fonts.insert((url.clone(), family.clone())),
+                            None => true,
+                        };
+                        if is_new {
+                            pending_fonts.push((Blob::new(Arc::new(bytes)), family));
+                        }
+                    } else {
+                        self.load_resource(res);
+                    }
+                }
+            }
         }
 
-        // Put Receiver back
+        // Put Receiver back before registering fonts
         self.rx = Some(rx);
+        self.register_font_batch(pending_fonts);
         received
     }
 
@@ -1310,10 +1407,65 @@ impl BaseDocument {
         self.pending_critical_resources.remove(&res.request_id);
 
         let Ok(resource) = res.result else {
+            if let Some(url) = res.requested_url.as_ref() {
+                self.pending_images.remove(url);
+            }
             if let Some(url) = res.resolved_url.as_ref() {
                 self.pending_images.remove(url);
             }
             return;
+        };
+
+        let take_waiting_images = |pending: &mut HashMap<String, Vec<(usize, ImageType)>>,
+                                   requested: Option<&str>,
+                                   resolved: &str|
+         -> Vec<(usize, ImageType)> {
+            let mut waiting = Vec::new();
+            if let Some(req) = requested
+                && let Some(nodes) = pending.remove(req)
+            {
+                waiting.extend(nodes);
+            }
+            if let Some(nodes) = pending.remove(resolved) {
+                waiting.extend(nodes);
+            }
+            if waiting.is_empty() {
+                let parsed_resolved = url::Url::parse(resolved).ok();
+                let match_key = pending
+                    .keys()
+                    .find(|k| {
+                        if let (Some(r), Ok(p)) = (&parsed_resolved, url::Url::parse(k)) {
+                            r.origin() == p.origin() && r.path() == p.path() && r.query() == p.query()
+                        } else {
+                            false
+                        }
+                    })
+                    .cloned();
+                if let Some(nodes) = match_key.and_then(|k| pending.remove(&k)) {
+                    waiting.extend(nodes);
+                }
+            }
+            waiting
+        };
+
+        let cache_image = |cache: &mut HashMap<String, ImageData>,
+                           requested: Option<&str>,
+                           resolved: &str,
+                           image: &ImageData| {
+            let mut insert_one = |key: &str| {
+                if cache.len() >= MAX_DOC_IMAGE_CACHE && !cache.contains_key(key) {
+                    if let Some(evict) = cache.keys().next().cloned() {
+                        cache.remove(&evict);
+                    }
+                }
+                cache.insert(key.to_string(), image.clone());
+            };
+            insert_one(resolved);
+            if let Some(req) = requested
+                && req != resolved
+            {
+                insert_one(req);
+            }
         };
 
         match resource {
@@ -1332,33 +1484,35 @@ impl BaseDocument {
                 self.set_svg_css_for_node(node_id, svg_css);
                 self.add_stylesheet_for_node(css, node_id);
             }
-            Resource::StylesheetUpdated => {
+            Resource::StylesheetUpdated(sheet) => {
+                let codepoints = crate::net::DocCodepoints::from_nodes(&self.nodes);
+                crate::net::fetch_font_face(
+                    self.tx.clone(),
+                    self.id,
+                    res.node_id,
+                    &sheet,
+                    &self.net_provider,
+                    &self.shell_provider,
+                    &self.guard.read(),
+                    Some(&mut self.requested_fonts),
+                    Some(&codepoints),
+                    Some(&mut self.deferred_font_faces),
+                );
                 self.stylist
                     .force_stylesheet_origins_dirty(Origin::Author.into());
             }
             Resource::Image(_kind, width, height, image_data) => {
-
                 let image = ImageData::Raster(RasterImageData::new(width, height, image_data));
 
                 let Some(url) = res.resolved_url.as_ref() else {
                     return;
                 };
 
-                // Get all nodes waiting for this image
-                // Try resolved URL first, then fall back to checking all pending entries
-                // (handles redirects where resolved URL differs from original request URL)
-                let waiting_nodes = self.pending_images.remove(url).unwrap_or_else(|| {
-                    // Try to find by matching same-origin (or path+query) for redirects
-                    let resolved = url::Url::parse(url).ok();
-                    let match_key = self.pending_images.keys().find(|k| {
-                        if let (Some(r), Ok(p)) = (&resolved, url::Url::parse(k)) {
-                            r.origin() == p.origin() && r.path() == p.path() && r.query() == p.query()
-                        } else {
-                            false
-                        }
-                    }).cloned();
-                    match_key.and_then(|k| self.pending_images.remove(&k)).unwrap_or_default()
-                });
+                let waiting_nodes = take_waiting_images(
+                    &mut self.pending_images,
+                    res.requested_url.as_deref(),
+                    url,
+                );
 
                 #[cfg(feature = "tracing")]
                 tracing::info!(
@@ -1367,12 +1521,7 @@ impl BaseDocument {
                 );
 
                 // Cache the image (bounded to prevent unbounded RAM growth on long sessions)
-                if self.image_cache.len() >= MAX_DOC_IMAGE_CACHE && !self.image_cache.contains_key(url) {
-                    if let Some(evict) = self.image_cache.keys().next().cloned() {
-                        self.image_cache.remove(&evict);
-                    }
-                }
-                self.image_cache.insert(url.clone(), image.clone());
+                cache_image(&mut self.image_cache, res.requested_url.as_deref(), url, &image);
 
                 // Apply to all waiting nodes
                 for (node_id, image_type) in waiting_nodes {
@@ -1412,19 +1561,11 @@ impl BaseDocument {
                     return;
                 };
 
-                // Get all nodes waiting for this image
-                // Try resolved URL first, then fall back to path matching (handles redirects)
-                let waiting_nodes = self.pending_images.remove(url).unwrap_or_else(|| {
-                    let resolved = url::Url::parse(url).ok();
-                    let match_key = self.pending_images.keys().find(|k| {
-                        if let (Some(r), Ok(p)) = (&resolved, url::Url::parse(k)) {
-                            r.origin() == p.origin() && r.path() == p.path() && r.query() == p.query()
-                        } else {
-                            false
-                        }
-                    }).cloned();
-                    match_key.and_then(|k| self.pending_images.remove(&k)).unwrap_or_default()
-                });
+                let waiting_nodes = take_waiting_images(
+                    &mut self.pending_images,
+                    res.requested_url.as_deref(),
+                    url,
+                );
 
                 #[cfg(feature = "tracing")]
                 tracing::info!(
@@ -1433,12 +1574,7 @@ impl BaseDocument {
                 );
 
                 // Cache the image
-                if self.image_cache.len() >= MAX_DOC_IMAGE_CACHE && !self.image_cache.contains_key(url) {
-                    if let Some(evict) = self.image_cache.keys().next().cloned() {
-                        self.image_cache.remove(&evict);
-                    }
-                }
-                self.image_cache.insert(url.clone(), image.clone());
+                cache_image(&mut self.image_cache, res.requested_url.as_deref(), url, &image);
 
                 // Apply to all waiting nodes
                 for (node_id, image_type) in waiting_nodes {
@@ -1475,33 +1611,7 @@ impl BaseDocument {
                         return;
                     }
                 }
-                let font = Blob::new(Arc::new(bytes));
-                // Under the family name its `@font-face` rule gives it, as a
-                // browser does: the name inside the file is often another
-                // (GitHub's "Mona Sans" is "Mona Sans VF"), and a page asking
-                // for the rule's name got a fallback font.
-                let info = parley::fontique::FontInfoOverride { family_name: family.as_deref(), ..Default::default() };
-
-                // TODO: Investigate eliminating double-box
-                let mut global_font_ctx = self.font_ctx.lock().unwrap();
-                global_font_ctx
-                    .collection
-                    .register_fonts(font.clone(), Some(info));
-
-                #[cfg(feature = "parallel-construct")]
-                {
-                    rayon::broadcast(|_ctx| {
-                        let mut font_ctx = self
-                            .thread_font_contexts
-                            .get_or(|| RefCell::new(Box::new(global_font_ctx.clone())))
-                            .borrow_mut();
-                        font_ctx.collection.register_fonts(font.clone(), Some(info));
-                    });
-                }
-                drop(global_font_ctx);
-
-                // TODO: see if we can only invalidate if resolved fonts may have changed
-                self.invalidate_inline_contexts();
+                self.register_font_batch(vec![(Blob::new(Arc::new(bytes)), family)]);
             }
             Resource::None => {
                 // Do nothing
@@ -2653,5 +2763,48 @@ impl AsRef<BaseDocument> for BaseDocument {
 impl AsMut<BaseDocument> for BaseDocument {
     fn as_mut(&mut self) -> &mut BaseDocument {
         self
+    }
+}
+
+#[cfg(test)]
+mod redirect_image_tests {
+    use super::*;
+    use crate::html_parser::HtmlDocument;
+    use crate::traits_src::shell::{ColorScheme, Viewport};
+
+    #[test]
+    fn load_resource_matches_cross_origin_redirected_image_by_requested_url() {
+        let mut html_doc = HtmlDocument::from_html(
+            r#"<!doctype html><html><body><img id="pic" src="/lance.webp"></body></html>"#,
+            DocumentConfig {
+                base_url: Some("https://lance.name/".into()),
+                viewport: Some(Viewport::new(800, 600, 1.0, ColorScheme::Light)),
+                ..Default::default()
+            },
+        );
+        let doc = html_doc.as_mut();
+        let img_id = doc
+            .get_element_by_id("pic")
+            .expect("img#pic exists");
+
+        // Ensure pending_images tracks the pre-redirect URL.
+        assert!(doc.pending_images.contains_key("https://lance.name/lance.webp"));
+
+        // Deliver a response redirected across host/origin (apex -> www).
+        let rgba = Arc::new(vec![255u8; 4 * 2 * 2]);
+        doc.load_resource(ResourceLoadResponse {
+            request_id: 1,
+            node_id: None,
+            requested_url: Some("https://lance.name/lance.webp".into()),
+            resolved_url: Some("https://www.lance.name/lance.webp".into()),
+            result: Ok(Resource::Image(ImageType::Image, 2, 2, rgba)),
+        });
+
+        assert!(!doc.pending_images.contains_key("https://lance.name/lance.webp"));
+        assert!(doc.image_cache.contains_key("https://www.lance.name/lance.webp"));
+        assert!(doc.image_cache.contains_key("https://lance.name/lance.webp"));
+        let el = doc.get_node(img_id).unwrap().element_data().unwrap();
+        let raster = el.raster_image_data().expect("img#pic should hold decoded raster data");
+        assert_eq!((raster.width, raster.height), (2, 2));
     }
 }

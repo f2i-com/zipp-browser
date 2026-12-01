@@ -643,6 +643,9 @@ pub struct TextLayout {
     pub layout: parley::layout::Layout<TextBrush>,
     /// How far down its box the text is drawn: a button's, centred in it.
     pub v_offset: f32,
+    /// True once `PerformLayout` has committed line breaks into `layout`; while false
+    /// (during initial layout), `ComputeSize` measurements don't need to clone `TextLayout`.
+    pub has_committed_lines: bool,
 }
 
 impl TextLayout {

@@ -77,6 +77,15 @@ pub struct Provider {
     user_agent: String,
     active: Arc<AtomicUsize>,
 }
+struct SharedVec(Arc<Vec<u8>>);
+
+impl AsRef<[u8]> for SharedVec {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
 impl Provider {
     /// Create a new network provider with the default User-Agent.
     pub fn new(waker: Option<Arc<dyn NetWaker>>) -> Self {
@@ -89,6 +98,9 @@ impl Provider {
             .redirect(reqwest::redirect::Policy::limited(10))
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(60))
+            .tcp_nodelay(true)
+            .pool_max_idle_per_host(16)
+            .pool_idle_timeout(Duration::from_secs(90))
             // Certificates are checked unless explicitly opted in via `=1` or `=true`.
             .danger_accept_invalid_certs(accept_invalid_certs());
         // The browser's one jar, which pages and their scripts share.
@@ -150,6 +162,108 @@ static BLOB_RESOLVER: std::sync::OnceLock<BlobResolver> = std::sync::OnceLock::n
 
 pub fn set_blob_resolver(resolver: BlobResolver) {
     let _ = BLOB_RESOLVER.set(resolver);
+}
+
+// ---------------------------------------------------------------------------
+// One-shot per-navigation speculative preload map (HTML preload scanner)
+// ---------------------------------------------------------------------------
+
+type PreloadSlot = Arc<(std::sync::Mutex<Option<Option<(String, Bytes)>>>, std::sync::Condvar)>;
+const MAX_PRELOAD_SLOTS: usize = 32;
+
+static PRELOAD_MAP: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, PreloadSlot>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// RAII handle for an in-flight speculative preload; marks it failed on drop if not finished.
+pub struct PreloadHandle {
+    slot: PreloadSlot,
+    done: bool,
+}
+
+impl PreloadHandle {
+    /// Complete this speculative preload with its final URL and response bytes.
+    pub fn finish(mut self, final_url: String, bytes: Vec<u8>) {
+        self.done = true;
+        let (lock, cvar) = &*self.slot;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(Some((final_url, Bytes::from(bytes))));
+        cvar.notify_all();
+    }
+}
+
+impl Drop for PreloadHandle {
+    fn drop(&mut self) {
+        if !self.done {
+            let (lock, cvar) = &*self.slot;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                *guard = Some(None);
+                cvar.notify_all();
+            }
+        }
+    }
+}
+
+/// Clear any unconsumed speculative preload entries from the previous navigation.
+pub fn begin_page_preload() {
+    let old = std::mem::take(&mut *PRELOAD_MAP.lock().unwrap_or_else(|e| e.into_inner()));
+    for (_, slot) in old {
+        let (lock, cvar) = &*slot;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(None);
+            cvar.notify_all();
+        }
+    }
+}
+
+/// Register a speculative preload for `url`. Returns `None` if already registered or full.
+pub fn register_preload(url: &str) -> Option<PreloadHandle> {
+    let mut map = PRELOAD_MAP.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() >= MAX_PRELOAD_SLOTS || map.contains_key(url) {
+        return None;
+    }
+    let slot: PreloadSlot = Arc::new((std::sync::Mutex::new(None), std::sync::Condvar::new()));
+    map.insert(url.to_string(), Arc::clone(&slot));
+    Some(PreloadHandle { slot, done: false })
+}
+
+async fn take_preloaded(url: &str) -> Option<(String, Bytes)> {
+    let slot = PRELOAD_MAP
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(url)?;
+    // Fast path: already completed before the document requested it.
+    {
+        let (lock, _) = &*slot;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref ready) = *guard {
+            return ready.clone();
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        tokio::task::spawn_blocking(move || {
+            let (lock, cvar) = &*slot;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            while guard.is_none() {
+                let rem = deadline.checked_duration_since(std::time::Instant::now())?;
+                let (next, res) = cvar.wait_timeout(guard, rem).unwrap_or_else(|e| e.into_inner());
+                guard = next;
+                if res.timed_out() {
+                    return None;
+                }
+            }
+            guard.as_ref().and_then(|opt| opt.clone())
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        None
+    }
 }
 
 impl Provider {
@@ -249,10 +363,14 @@ impl Provider {
                 let has_auth = request.headers.contains_key(reqwest::header::AUTHORIZATION);
                 let cache = crate::cache::global();
 
+                if is_get && !has_auth && let Some(hit) = take_preloaded(&url_str).await {
+                    return Ok(hit);
+                }
+
                 let revalidate = if is_get && !has_auth {
                     match cache.lookup("sub", &url_str) {
                         crate::cache::Lookup::Fresh(entry) => {
-                            return Ok((entry.url, Bytes::from(entry.body.as_ref().clone())));
+                            return Ok((entry.url, Bytes::from_owner(SharedVec(entry.body))));
                         }
                         crate::cache::Lookup::Revalidate(entry) => Some(entry),
                         crate::cache::Lookup::Miss => None,
@@ -287,7 +405,7 @@ impl Provider {
                     && let Some(prev) = revalidate
                 {
                     let refreshed = cache.revalidate_304("sub", &url_str, prev, response.headers());
-                    return Ok((refreshed.url, Bytes::from(refreshed.body.as_ref().clone())));
+                    return Ok((refreshed.url, Bytes::from_owner(SharedVec(refreshed.body))));
                 }
                 if !(200..300).contains(&status) {
                     return Err(ProviderError::HttpStatus(status));
@@ -304,7 +422,11 @@ impl Provider {
                 }
                 let final_url = response.url().to_string();
                 let resp_headers = response.headers().clone();
-                let mut buf = Vec::new();
+                let cap = response
+                    .content_length()
+                    .map(|len| (len as usize).min(8 * 1024 * 1024))
+                    .unwrap_or(0);
+                let mut buf = Vec::with_capacity(cap);
                 while let Some(chunk) = response.chunk().await? {
                     if buf.len().saturating_add(chunk.len()) > MAX_RESOURCE_BYTES {
                         return Err(std::io::Error::new(
@@ -403,11 +525,23 @@ impl NetProvider for Provider {
 
             match result {
                 Ok((response_url, bytes)) => {
-                    eprintln!("[NET] Fetched {} ({} bytes)", response_url, bytes.len());
-                    handler.bytes(response_url, bytes);
+                    crate::log_line(&format!("[NET] Fetched {} ({} bytes)", response_url, bytes.len()));
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        // Offload CPU-heavy decoding (CSS parse, WOFF2 decompress, image/SVG decode)
+                        // off Tokio async I/O workers so parallel downloads never stall.
+                        let _ = tokio::task::spawn_blocking(move || {
+                            handler.bytes(response_url, bytes);
+                        })
+                        .await;
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        handler.bytes(response_url, bytes);
+                    }
                 }
                 Err(e) => {
-                    eprintln!("[NET] Fetch error: {e:?}");
+                    crate::log_line(&format!("[NET] Fetch error: {e:?}"));
                     drop(handler);
                 }
             }

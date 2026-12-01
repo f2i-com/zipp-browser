@@ -24,10 +24,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use reqwest::header::HeaderMap;
 
-/// Maximum in-memory cache bytes (32 MiB).
-const MAX_MEM_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum in-memory cache bytes (64 MiB).
+const MAX_MEM_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum in-memory entry count.
-const MAX_MEM_ENTRIES: usize = 512;
+const MAX_MEM_ENTRIES: usize = 1024;
 /// Maximum size of a single cached response (32 MiB — covers large SoftN game bundles).
 const MAX_ENTRY_BYTES: usize = 32 * 1024 * 1024;
 /// Default maximum persistent disk cache bytes (128 MiB).
@@ -150,6 +150,7 @@ pub struct HttpCache {
     dir: Option<PathBuf>,
     mem: Mutex<MemState>,
     disabled: AtomicBool,
+    mobile_ua: AtomicBool,
     max_disk_bytes: AtomicU64,
     writes_since_trim: AtomicU64,
     hits: AtomicU64,
@@ -190,6 +191,12 @@ pub fn set_disabled(disabled: bool) {
 /// Whether caching is currently disabled.
 pub fn is_disabled() -> bool {
     global().is_disabled()
+}
+
+/// Toggle desktop vs mobile User-Agent cache bucketing so `Vary: User-Agent`
+/// responses never collide across view modes.
+pub fn set_mobile_ua(mobile: bool) {
+    global().set_mobile_ua(mobile);
 }
 
 /// Configure the disk cache size ceiling in bytes (minimum 8 MiB) and trim if needed.
@@ -432,8 +439,12 @@ fn header_str(headers: &HeaderMap, name: reqwest::header::HeaderName) -> Option<
         .map(sanitize_header)
 }
 
-/// Because this cache keys solely on `(bucket, url)` and does not store request
-/// headers for content negotiation, only `Vary: Accept-Encoding` is safe to cache.
+/// Because this cache keys on `(bucket, ua_variant, url)` and sends fixed
+/// `Sec-Fetch-*` headers per bucket, `Vary` headers referencing only
+/// `Accept-Encoding`, `Origin`, `User-Agent`, `Sec-Fetch-*`, or
+/// `Upgrade-Insecure-Requests` are safe to cache. Responses varying on
+/// `Cookie`, `Authorization`, `Accept`, `Accept-Language`, `*`, or custom
+/// headers are still rejected so authenticated/negotiated content never leaks.
 fn vary_forbids_cache(headers: &HeaderMap) -> bool {
     for val in headers.get_all(reqwest::header::VARY) {
         let Ok(s) = val.to_str() else { return true };
@@ -442,7 +453,14 @@ fn vary_forbids_cache(headers: &HeaderMap) -> bool {
             if p.is_empty() {
                 continue;
             }
-            if !p.eq_ignore_ascii_case("accept-encoding") {
+            let safe = p.eq_ignore_ascii_case("accept-encoding")
+                || p.eq_ignore_ascii_case("origin")
+                || p.eq_ignore_ascii_case("user-agent")
+                || p.eq_ignore_ascii_case("sec-fetch-dest")
+                || p.eq_ignore_ascii_case("sec-fetch-mode")
+                || p.eq_ignore_ascii_case("sec-fetch-site")
+                || p.eq_ignore_ascii_case("upgrade-insecure-requests");
+            if !safe {
                 return true;
             }
         }
@@ -646,6 +664,7 @@ impl HttpCache {
             dir,
             mem: Mutex::new(MemState::new()),
             disabled: AtomicBool::new(false),
+            mobile_ua: AtomicBool::new(false),
             max_disk_bytes: AtomicU64::new(DEFAULT_MAX_DISK_BYTES),
             writes_since_trim: AtomicU64::new(0),
             hits: AtomicU64::new(0),
@@ -660,6 +679,18 @@ impl HttpCache {
 
     pub fn is_disabled(&self) -> bool {
         self.disabled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_mobile_ua(&self, mobile: bool) {
+        self.mobile_ua.store(mobile, Ordering::Relaxed);
+    }
+
+    fn effective_bucket<'a>(&self, bucket: &'a str) -> std::borrow::Cow<'a, str> {
+        if self.mobile_ua.load(Ordering::Relaxed) {
+            std::borrow::Cow::Owned(format!("{bucket}-m"))
+        } else {
+            std::borrow::Cow::Borrowed(bucket)
+        }
     }
 
     pub fn set_max_disk_bytes(&self, bytes: u64) {
@@ -683,14 +714,15 @@ impl HttpCache {
         if self.is_disabled() || !(url.starts_with("http://") || url.starts_with("https://")) {
             return Lookup::Miss;
         }
-        let key = cache_key(bucket, url);
+        let eff = self.effective_bucket(bucket);
+        let key = cache_key(&eff, url);
         let entry = {
             let mut mem = self.mem.lock().unwrap_or_else(|e| e.into_inner());
-            mem.get(&key).filter(|e| e.url == url && e.bucket == bucket)
+            mem.get(&key).filter(|e| e.url == url && e.bucket == eff.as_ref())
         };
         let entry = match entry {
             Some(e) => e,
-            None => match self.read_disk(&key, bucket, url) {
+            None => match self.read_disk(&key, &eff, url) {
                 Some(e) => {
                     self.mem.lock().unwrap_or_else(|e| e.into_inner()).insert(key, e.clone());
                     e
@@ -723,7 +755,8 @@ impl HttpCache {
         if self.is_disabled() || !(url.starts_with("http://") || url.starts_with("https://")) {
             return;
         }
-        let key = cache_key(bucket, url);
+        let eff = self.effective_bucket(bucket);
+        let key = cache_key(&eff, url);
         if body.len() > MAX_ENTRY_BYTES {
             self.remove_key(&key);
             return;
@@ -744,7 +777,7 @@ impl HttpCache {
 
         let entry = CachedEntry {
             url: url.to_string(),
-            bucket: bucket.to_string(),
+            bucket: eff.into_owned(),
             status,
             content_type,
             etag,
@@ -754,12 +787,12 @@ impl HttpCache {
             must_revalidate: policy.must_revalidate,
             body: Arc::new(body),
         };
+        self.mem.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), entry.clone());
         if policy.disk_persist {
             self.write_disk(&key, &entry);
         } else if let Some(path) = self.disk_path(&key) {
             let _ = std::fs::remove_file(path);
         }
-        self.mem.lock().unwrap_or_else(|e| e.into_inner()).insert(key, entry);
     }
 
     /// Update freshness metadata after a `304 Not Modified` response and return the refreshed entry.
@@ -777,7 +810,8 @@ impl HttpCache {
         let last_modified = header_str(headers, reqwest::header::LAST_MODIFIED)
             .or(previous.last_modified);
         let has_validators = etag.is_some() || last_modified.is_some();
-        let key = cache_key(bucket, url);
+        let eff = self.effective_bucket(bucket);
+        let key = cache_key(&eff, url);
         self.revalidated.fetch_add(1, Ordering::Relaxed);
 
         let Some(policy) =
@@ -820,9 +854,9 @@ impl HttpCache {
         updated
     }
 
-    /// Remove cached entries for `url` across both `"doc"` and `"sub"` buckets.
+    /// Remove cached entries for `url` across desktop and mobile `"doc"`/`"sub"` buckets.
     pub fn invalidate_url(&self, url: &str) {
-        for bucket in ["doc", "sub"] {
+        for bucket in ["doc", "sub", "doc-m", "sub-m"] {
             self.remove_key(&cache_key(bucket, url));
         }
     }
@@ -922,7 +956,11 @@ impl HttpCache {
         }
         let n = self.writes_since_trim.fetch_add(1, Ordering::Relaxed) + 1;
         if n.is_multiple_of(TRIM_EVERY_WRITES) {
-            trim_disk_dir(dir, self.max_disk_bytes());
+            let dir_owned = dir.clone();
+            let limit = self.max_disk_bytes();
+            let _ = std::thread::Builder::new()
+                .name("zipp-cache-trim".into())
+                .spawn(move || trim_disk_dir(&dir_owned, limit));
         }
     }
 }
@@ -1087,6 +1125,47 @@ mod tests {
         cache.invalidate_url(url);
         assert!(matches!(cache.lookup("doc", url), Lookup::Miss));
         assert!(matches!(cache.lookup("sub", url), Lookup::Miss));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vary_user_agent_and_sec_fetch_cache_and_isolate_mobile_mode() {
+        let dir = temp_dir("vary_ua");
+        let cache = HttpCache::with_dir(Some(dir.clone()));
+
+        let js_url = "https://www.lance.name/assets/index.js";
+        let mut h_ua = HeaderMap::new();
+        h_ua.insert(CACHE_CONTROL, HeaderValue::from_static("public, max-age=31536000, immutable"));
+        h_ua.insert(VARY, HeaderValue::from_static("Accept-Encoding, User-Agent"));
+        cache.store("sub", js_url, 200, &h_ua, b"desktop_js".to_vec());
+        match cache.lookup("sub", js_url) {
+            Lookup::Fresh(e) => assert_eq!(e.body.as_slice(), b"desktop_js"),
+            other => panic!("expected Fresh for desktop UA, got {other:?}"),
+        }
+
+        // Switching to mobile UA isolates cached entries so Vary: User-Agent never collides.
+        cache.set_mobile_ua(true);
+        assert!(matches!(cache.lookup("sub", js_url), Lookup::Miss));
+        cache.store("sub", js_url, 200, &h_ua, b"mobile_js".to_vec());
+        match cache.lookup("sub", js_url) {
+            Lookup::Fresh(e) => assert_eq!(e.body.as_slice(), b"mobile_js"),
+            other => panic!("expected Fresh for mobile UA, got {other:?}"),
+        }
+
+        cache.set_mobile_ua(false);
+        match cache.lookup("sub", js_url) {
+            Lookup::Fresh(e) => assert_eq!(e.body.as_slice(), b"desktop_js"),
+            other => panic!("expected desktop copy still intact, got {other:?}"),
+        }
+
+        // Google Fonts style `Vary: Sec-Fetch-Dest, Sec-Fetch-Mode, Sec-Fetch-Site` caches in memory.
+        let css_url = "https://fonts.googleapis.com/css2?family=DM+Sans";
+        let mut h_gf = HeaderMap::new();
+        h_gf.insert(CACHE_CONTROL, HeaderValue::from_static("private, max-age=86400"));
+        h_gf.insert(VARY, HeaderValue::from_static("Sec-Fetch-Dest, Sec-Fetch-Mode, Sec-Fetch-Site"));
+        cache.store("sub", css_url, 200, &h_gf, b"@font-face{}".to_vec());
+        assert!(matches!(cache.lookup("sub", css_url), Lookup::Fresh(_)));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

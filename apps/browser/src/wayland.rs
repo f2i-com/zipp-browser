@@ -350,7 +350,7 @@ fn run(socket: ListeningSocket, commands: Receiver<Command>, wake: Arc<OwnedFd>,
     let mut display = match Display::<State>::new() {
         Ok(display) => display,
         Err(e) => {
-            eprintln!("[wayland] cannot start: {e}");
+            crate::blog!("[wayland] cannot start: {e}");
             return;
         }
     };
@@ -366,7 +366,7 @@ fn run(socket: ListeningSocket, commands: Receiver<Command>, wake: Arc<OwnedFd>,
     let mut state = State::new(dh, screen);
     let disconnected: Arc<Mutex<Vec<ClientId>>> = Arc::new(Mutex::new(Vec::new()));
     let display_fd = display.backend().poll_fd().as_raw_fd();
-    eprintln!("[wayland] listening ({}x{})", screen.0, screen.1);
+    crate::blog!("[wayland] listening ({}x{})", screen.0, screen.1);
     loop {
         let timeout = state.tick.map_or(-1, |t| t.saturating_duration_since(Instant::now()).as_millis().min(1000) as i32);
         let mut fds = [socket.as_raw_fd(), display_fd, wake.as_raw_fd()].map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
@@ -384,16 +384,16 @@ fn run(socket: ListeningSocket, commands: Receiver<Command>, wake: Arc<OwnedFd>,
         }
         while let Ok(Some(stream)) = socket.accept() {
             if state.clients.len() >= MAX_CLIENTS {
-                eprintln!("[wayland] {MAX_CLIENTS} programs have windows: refused another");
+                crate::blog!("[wayland] {MAX_CLIENTS} programs have windows: refused another");
                 continue;
             }
             match display.handle().insert_client(stream, Arc::new(ClientState(disconnected.clone()))) {
                 Ok(client) => state.clients.push(client.id()),
-                Err(e) => eprintln!("[wayland] a client could not connect: {e}"),
+                Err(e) => crate::blog!("[wayland] a client could not connect: {e}"),
             }
         }
         if let Err(e) = display.dispatch_clients(&mut state) {
-            eprintln!("[wayland] {e}");
+            crate::blog!("[wayland] {e}");
         }
         state.flush_dirty_windows();
         while let Ok(command) = commands.try_recv() {

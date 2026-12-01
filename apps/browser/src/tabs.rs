@@ -503,6 +503,21 @@ impl TabManager {
         changed
     }
 
+    fn update_tab_url_if_matches(&mut self, id: u64, expected_url: &str, final_url: &str) -> bool {
+        if expected_url == final_url {
+            return false;
+        }
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else {
+            return false;
+        };
+        if tab.url != expected_url {
+            return false;
+        }
+        tab.url = final_url.to_string();
+        tab.history.replace_current(final_url);
+        true
+    }
+
     fn store_tab_html(&mut self, id: u64, url: &str, html: String, title: Option<&str>) -> bool {
         let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else {
             return false;
@@ -715,6 +730,13 @@ pub fn update_tab_title(id: u64, title: &str) {
     }
 }
 
+pub fn update_tab_url_if_matches(id: u64, expected_url: &str, final_url: &str) {
+    let mut mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+    if mgr.update_tab_url_if_matches(id, expected_url, final_url) {
+        bump_generation();
+    }
+}
+
 pub fn store_tab_html(id: u64, url: &str, html: String, title: Option<&str>) {
     let mut mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
     if mgr.store_tab_html(id, url, html, title) {
@@ -837,5 +859,16 @@ mod tests {
         let target2 = target2.unwrap();
         assert!(!mgr.is_active_nav_gen(target1.id, target1.nav_gen));
         assert!(mgr.is_active_nav_gen(target2.id, target2.nav_gen));
+    }
+
+    #[test]
+    fn redirect_updates_tab_url_and_current_history_entry() {
+        let mut mgr = TabManager::new();
+        let t1 = mgr.init("https://lance.name");
+        assert!(mgr.update_tab_url_if_matches(t1, "https://lance.name", "https://www.lance.name/"));
+        assert_eq!(mgr.active_tab().unwrap().url, "https://www.lance.name/");
+        // Stale redirect update for an old URL does not clobber the tab.
+        assert!(!mgr.update_tab_url_if_matches(t1, "https://lance.name", "https://other.example/"));
+        assert_eq!(mgr.active_tab().unwrap().url, "https://www.lance.name/");
     }
 }

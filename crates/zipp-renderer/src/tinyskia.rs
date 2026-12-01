@@ -1317,26 +1317,66 @@ impl BlurLayer for TinySkiaPainter {
         if w == 0 || h == 0 {
             return;
         }
-        let Some(mut region) = Pixmap::new(w, h) else { return };
-        region.draw_pixmap(
-            -px0,
-            -py0,
-            self.pixmap.as_ref(),
-            &tiny_skia::PixmapPaint::default(),
-            tiny_skia::Transform::identity(),
-            None,
-        );
-        box_blur(&mut region, radius_px);
-        // Write back only the element's own visible box, so the padding used to
-        // feed the blur does not bleed over its neighbours.
-        let keep = tiny_skia::IntRect::from_ltrb(
-            cx0 - px0,
-            cy0 - py0,
-            cx1 - px0,
-            cy1 - py0,
-        );
-        let Some(keep) = keep else { return };
-        let Some(cropped) = region.clone_rect(keep) else { return };
+        let ds: u32 = if radius_px >= 20.0 && w >= 16 && h >= 16 {
+            4
+        } else if radius_px >= 6.0 && w >= 8 && h >= 8 {
+            2
+        } else {
+            1
+        };
+        let cropped = if ds == 1 {
+            let Some(mut region) = Pixmap::new(w, h) else { return };
+            region.draw_pixmap(
+                -px0,
+                -py0,
+                self.pixmap.as_ref(),
+                &tiny_skia::PixmapPaint::default(),
+                tiny_skia::Transform::identity(),
+                None,
+            );
+            box_blur(&mut region, radius_px);
+            let keep = tiny_skia::IntRect::from_ltrb(
+                cx0 - px0,
+                cy0 - py0,
+                cx1 - px0,
+                cy1 - py0,
+            );
+            let Some(keep) = keep else { return };
+            let Some(cropped) = region.clone_rect(keep) else { return };
+            cropped
+        } else {
+            let sw = w.div_ceil(ds).max(1);
+            let sh = h.div_ceil(ds).max(1);
+            let Some(mut small) = Pixmap::new(sw, sh) else { return };
+            let inv_ds = 1.0 / ds as f32;
+            let ds_paint = tiny_skia::PixmapPaint {
+                quality: tiny_skia::FilterQuality::Bilinear,
+                ..Default::default()
+            };
+            small.draw_pixmap(
+                0,
+                0,
+                self.pixmap.as_ref(),
+                &ds_paint,
+                tiny_skia::Transform::from_scale(inv_ds, inv_ds)
+                    .pre_translate(-px0 as f32, -py0 as f32),
+                None,
+            );
+            box_blur(&mut small, radius_px * inv_ds);
+            let cw = (cx1 - cx0) as u32;
+            let ch = (cy1 - cy0) as u32;
+            let Some(mut out) = Pixmap::new(cw, ch) else { return };
+            out.draw_pixmap(
+                0,
+                0,
+                small.as_ref(),
+                &ds_paint,
+                tiny_skia::Transform::from_translate(-(cx0 - px0) as f32, -(cy0 - py0) as f32)
+                    .pre_scale(ds as f32, ds as f32),
+                None,
+            );
+            out
+        };
         // Recorded before the write, respecting the active clip when present.
         let clipped_bounds = Rect::new(cx0 as f64, cy0 as f64, cx1 as f64, cy1 as f64);
         self.mark_dirty(clipped_bounds);
@@ -1379,21 +1419,61 @@ impl BlurLayer for TinySkiaPainter {
         let y0 = d[1].saturating_sub(pad).max(0);
         let x1 = d[2].saturating_add(pad).min(w);
         let y1 = d[3].saturating_add(pad).min(h);
-        if let (Some(rect), true) = (tiny_skia::IntRect::from_ltrb(x0, y0, x1, y1), x1 > x0 && y1 > y0)
-            && let Some(mut region) = layer.clone_rect(rect)
-        {
-            box_blur(&mut region, entry.radius);
+        if let (Some(rect), true) = (tiny_skia::IntRect::from_ltrb(x0, y0, x1, y1), x1 > x0 && y1 > y0) {
+            let rw = (x1 - x0) as u32;
+            let rh = (y1 - y0) as u32;
+            let ds: u32 = if entry.radius >= 20.0 && rw >= 16 && rh >= 16 {
+                4
+            } else if entry.radius >= 6.0 && rw >= 8 && rh >= 8 {
+                2
+            } else {
+                1
+            };
             let region_rect = Rect::new(x0 as f64, y0 as f64, x1 as f64, y1 as f64);
             self.mark_dirty_device(region_rect);
             let mask = self.clip_mask_for(region_rect);
-            self.pixmap.draw_pixmap(
-                x0,
-                y0,
-                region.as_ref(),
-                &tiny_skia::PixmapPaint::default(),
-                tiny_skia::Transform::identity(),
-                mask.as_deref(),
-            );
+            if ds == 1 {
+                if let Some(mut region) = layer.clone_rect(rect) {
+                    box_blur(&mut region, entry.radius);
+                    self.pixmap.draw_pixmap(
+                        x0,
+                        y0,
+                        region.as_ref(),
+                        &tiny_skia::PixmapPaint::default(),
+                        tiny_skia::Transform::identity(),
+                        mask.as_deref(),
+                    );
+                }
+            } else {
+                let sw = rw.div_ceil(ds).max(1);
+                let sh = rh.div_ceil(ds).max(1);
+                if let Some(mut small) = Pixmap::new(sw, sh) {
+                    let inv_ds = 1.0 / ds as f32;
+                    let paint = tiny_skia::PixmapPaint {
+                        quality: tiny_skia::FilterQuality::Bilinear,
+                        ..Default::default()
+                    };
+                    small.draw_pixmap(
+                        0,
+                        0,
+                        layer.as_ref(),
+                        &paint,
+                        tiny_skia::Transform::from_scale(inv_ds, inv_ds)
+                            .pre_translate(-x0 as f32, -y0 as f32),
+                        None,
+                    );
+                    box_blur(&mut small, entry.radius * inv_ds);
+                    self.pixmap.draw_pixmap(
+                        0,
+                        0,
+                        small.as_ref(),
+                        &paint,
+                        tiny_skia::Transform::from_translate(x0 as f32, y0 as f32)
+                            .pre_scale(ds as f32, ds as f32),
+                        mask.as_deref(),
+                    );
+                }
+            }
         }
         if self.blur_pool.len() < 2 {
             self.blur_pool.push((layer, Some(d)));
@@ -1497,7 +1577,8 @@ impl PaintScene for TinySkiaPainter {
                 // panicked on the first frame of any page using opacity. i32 is
                 // wide enough that no intermediate can overflow: the difference
                 // is within ±255 and the product within ±65025.
-                let alpha = (group.alpha * 255.0).round().clamp(0.0, 255.0) as i32;
+                let alpha = (group.alpha * 255.0).round().clamp(0.0, 255.0) as u32;
+                let inv_alpha = 255 - alpha;
                 let stride = self.pixmap.width() as usize * 4;
                 let (lo, hi) = (x0 as usize * 4, x1 as usize * 4);
                 // Disjoint fields: the saved rows are read while the surface is
@@ -1515,9 +1596,7 @@ impl PaintScene for TinySkiaPainter {
                         .iter_mut()
                         .zip(under[lo..hi].iter())
                     {
-                        let under = i32::from(*s);
-                        let current = i32::from(*d);
-                        *d = (under + (current - under) * alpha / 255) as u8;
+                        *d = div255(u32::from(*s) * inv_alpha + u32::from(*d) * alpha) as u8;
                     }
                 }
             }

@@ -128,6 +128,24 @@ pub fn give_keys_to_page() {
     BROWSER_KEYS.store(false, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Optional embedder log sink (e.g. the browser's embedded Output panel).
+static LOG_SINK: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
+
+/// Register a process-wide sink that receives diagnostic lines emitted by `zipp-shell`.
+pub fn set_log_sink(sink: fn(&str)) {
+    let _ = LOG_SINK.set(sink);
+}
+
+/// Emit a diagnostic line to the registered embedder sink, or `stderr` if none is set.
+#[inline]
+pub(crate) fn log_line(msg: &str) {
+    if let Some(sink) = LOG_SINK.get() {
+        sink(msg);
+    } else {
+        eprintln!("{msg}");
+    }
+}
+
 impl WindowShellProvider {
     /// Wraps an existing window handle.
     pub fn new(window: Arc<dyn Window>) -> Self {

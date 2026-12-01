@@ -16,7 +16,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex};
 
-const POOL_THREADS: usize = 8;
+const POOL_THREADS: usize = 12;
 const MAX_QUEUED_JOBS: usize = 1024;
 const MAX_PENDING_PER_SCOPE: usize = 256;
 
@@ -41,11 +41,14 @@ struct Results {
 static NEXT_SCOPE: AtomicU64 = AtomicU64::new(1);
 static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
 
-static RESULTS: LazyLock<Mutex<Results>> = LazyLock::new(|| {
-    Mutex::new(Results {
-        completed: HashMap::new(),
-        pending: HashMap::new(),
-    })
+static RESULTS: LazyLock<(Mutex<Results>, Condvar)> = LazyLock::new(|| {
+    (
+        Mutex::new(Results {
+            completed: HashMap::new(),
+            pending: HashMap::new(),
+        }),
+        Condvar::new(),
+    )
 });
 
 static POOL: LazyLock<(Mutex<PoolQueue>, Condvar)> = LazyLock::new(|| {
@@ -78,6 +81,7 @@ fn worker_loop() {
         // Skip jobs whose document scope was already torn down so dead pages do
         // not starve the shared fetch pool.
         let alive = RESULTS
+            .0
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .pending
@@ -90,7 +94,7 @@ fn worker_loop() {
             Err(_) => Err("Error: fetch worker panicked".into()),
         };
         {
-            let mut state = RESULTS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = RESULTS.0.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(count) = state.pending.get_mut(&job.scope) {
                 *count = count.saturating_sub(1);
                 if *count == 0 {
@@ -104,6 +108,7 @@ fn worker_loop() {
             }
             // If `job.scope` was already dropped via `drop_scope`, discard silently.
         }
+        RESULTS.1.notify_all();
         crate::worker::wake();
     }
 }
@@ -181,7 +186,7 @@ where
     }
     let req_id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
     {
-        let mut state = RESULTS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = RESULTS.0.lock().unwrap_or_else(|e| e.into_inner());
         let entry = state.pending.entry(scope).or_insert(0);
         if *entry >= MAX_PENDING_PER_SCOPE {
             return None;
@@ -193,13 +198,14 @@ where
         let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
         if q.jobs.len() >= MAX_QUEUED_JOBS {
             drop(q);
-            let mut state = RESULTS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = RESULTS.0.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(count) = state.pending.get_mut(&scope) {
                 *count = count.saturating_sub(1);
                 if *count == 0 {
                     state.pending.remove(&scope);
                 }
             }
+            RESULTS.1.notify_all();
             return None;
         }
         q.jobs.push_back(Job {
@@ -217,7 +223,7 @@ pub(crate) fn take_completed(scope: u64) -> Vec<FetchOutcome> {
     if scope == 0 {
         return Vec::new();
     }
-    let mut state = RESULTS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = RESULTS.0.lock().unwrap_or_else(|e| e.into_inner());
     state.completed.remove(&scope).unwrap_or_default()
 }
 
@@ -226,8 +232,24 @@ pub(crate) fn has_pending(scope: u64) -> bool {
     if scope == 0 {
         return false;
     }
-    let state = RESULTS.lock().unwrap_or_else(|e| e.into_inner());
+    let state = RESULTS.0.lock().unwrap_or_else(|e| e.into_inner());
     state.pending.get(&scope).copied().unwrap_or(0) > 0
+}
+
+/// Block until at least one fetch completes for `scope`, no fetches remain pending,
+/// or `timeout` expires. Avoids 8ms polling sleeps during page settle.
+pub(crate) fn wait_for_update(scope: u64, timeout: std::time::Duration) {
+    if scope == 0 || timeout.is_zero() {
+        return;
+    }
+    let (lock, cvar) = &*RESULTS;
+    let state = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let has_ready = state.completed.get(&scope).is_some_and(|v| !v.is_empty());
+    let has_inflight = state.pending.get(&scope).copied().unwrap_or(0) > 0;
+    if has_ready || !has_inflight {
+        return;
+    }
+    let _ = cvar.wait_timeout(state, timeout);
 }
 
 /// Discard queued/pending state for a document that is being torn down.
@@ -236,10 +258,11 @@ pub(crate) fn drop_scope(scope: u64) {
         return;
     }
     {
-        let mut state = RESULTS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = RESULTS.0.lock().unwrap_or_else(|e| e.into_inner());
         state.pending.remove(&scope);
         state.completed.remove(&scope);
     }
+    RESULTS.1.notify_all();
     let (lock, _) = &*POOL;
     let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
     q.jobs.retain(|j| j.scope != scope);
