@@ -427,6 +427,76 @@ T("CSSStyleSheet parses CSSOM rules, toStringTag, style mutations, and deleteRul
         && out.indexOf("@keyframes spin-a1") >= 0;
 });
 
+T("Window APIs are configurable, RegExp subclassing preserves getters, and HTMLScriptElement reflects src/text", function() {
+    var origGcs = window.getComputedStyle;
+    Object.defineProperty(window, "getComputedStyle", {
+        configurable: true,
+        enumerable: true,
+        value: function (el) { return origGcs(el); }
+    });
+    var gcsOk = typeof getComputedStyle === "function" && window.getComputedStyle !== origGcs;
+    Object.defineProperty(window, "getComputedStyle", { configurable: true, enumerable: true, writable: true, value: origGcs });
+
+    var proto = RegExp();
+    var re = /yt[0-9]+/gi;
+    __zippSetProto(re, proto);
+    var reOk = Object.getPrototypeOf(re) === proto
+        && re.source === "yt[0-9]+"
+        && re.flags === "gi"
+        && re.global === true
+        && re.ignoreCase === true;
+
+    var sc = document.createElement("script");
+    sc.setAttribute("src", "/s/app.js");
+    sc.text = "1+1";
+    var scOk = sc.src.indexOf("/s/app.js") >= 0 && sc.text === "1+1" && sc.textContent === "1+1";
+    return gcsOk && reOk && scOk;
+});
+
+T("Element.prototype.animate survives polyfill Animation/KeyframeEffect overrides and <template>.content is inert", function() {
+    var origAnim = window.Animation;
+    var origKf = window.KeyframeEffect;
+    var origAnimate = Element.prototype.animate;
+    var wrappedCalls = 0;
+    try {
+        // Simulate web-animations-next-lite overriding global Animation & KeyframeEffect
+        // and delegating back to the saved native Element.prototype.animate.
+        window.KeyframeEffect = function FakeKF(target, frames, opts) {
+            this.target = target; this._frames = frames; this._opts = opts;
+        };
+        window.Animation = function FakeAnim(effect) {
+            wrappedCalls++;
+            if (wrappedCalls > 4) throw new RangeError("recursion detected");
+            this._inner = origAnimate.call(effect.target, effect._frames, effect._opts);
+            this.playState = this._inner.playState;
+        };
+        var div = document.createElement("div");
+        var wrapped = new window.Animation(new window.KeyframeEffect(div, [{ opacity: "0" }, { opacity: "1" }], { duration: 10 }));
+        var animOk = wrappedCalls === 1 && wrapped._inner && wrapped._inner.playState === "running";
+    } finally {
+        window.Animation = origAnim;
+        window.KeyframeEffect = origKf;
+    }
+
+    var ctorCalls = 0;
+    customElements.define("x-inert-tpl-el", class extends HTMLElement {
+        constructor() { super(); ctorCalls++; }
+    });
+    var tpl = document.createElement("template");
+    tpl.innerHTML = "<x-inert-tpl-el data-k=\"1\"></x-inert-tpl-el>";
+    var inertOwnerOk = tpl.content.ownerDocument !== document
+        && tpl.content.firstChild.ownerDocument === tpl.content.ownerDocument
+        && ctorCalls === 0;
+    var clonedTpl = tpl.cloneNode(true);
+    var cloneInertOk = clonedTpl.content.ownerDocument !== document && ctorCalls === 0;
+    var imported = document.importNode(tpl.content, true);
+    var importUpgradedOk = imported.ownerDocument === document
+        && imported.firstChild.ownerDocument === document
+        && imported.firstChild.getAttribute("data-k") === "1"
+        && ctorCalls === 1;
+    return animOk && inertOwnerOk && cloneInertOk && importUpgradedOk;
+});
+
 env.log("info", "");
 env.log("info", "=== JS TEST RESULTS: " + _p + "/" + (_p + _f) + " passed ===");
 if (_f > 0) { env.log("warn", _f + " failures:"); for (var i = 0; i < _e.length; i++) env.log("warn", "  " + _e[i]); }

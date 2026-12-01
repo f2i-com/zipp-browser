@@ -4959,11 +4959,16 @@ fn run_zipp_js_inner(
             compile_ms = t_compile.elapsed().as_millis();
             init_start = std::time::Instant::now();
             s.set_host_call_ctx(Box::new(browser_host_call_ctx));
-            s.set_unhandled_rejection_sink(Box::new(|reason| {
-                crate::blog!("[JS] Uncaught (in promise) {reason}");
-                console::push(console::Level::Error, format!("Uncaught (in promise) {reason}"));
-            }));
-            s.run_init().map(|_| s)
+            s.run_init()?;
+            if s.set_promise_rejection_hook("__zippOnPromiseRejection").is_err() {
+                s.set_unhandled_rejection_sink(Box::new(|reason| {
+                    crate::blog!("[JS] Uncaught (in promise) {reason}");
+                    console::push(console::Level::Error, format!("Uncaught (in promise) {reason}"));
+                }));
+            } else if std::env::var_os("ZIPP_LOG_ALL_REJECTIONS").is_some() {
+                let _ = s.run_script("__zippLogAllRejections = true;");
+            }
+            Ok(s)
         });
 
         let classic_out = classic_handle.and_then(|h| h.join().ok());

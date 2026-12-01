@@ -108,12 +108,19 @@ fn run_pipeline(source: &str, cfg: Config) -> Option<String> {
     }
 }
 
+fn needs_ast_pass(source: &str) -> bool {
+    source.len() >= 4096
+        || source.contains(".setValue(")
+        || source.contains(".__proto__")
+        || (source.contains("try") && source.contains("function"))
+}
+
 /// Prepare a classic script before handing it to `zipp-vm`.
 ///
-/// Small scripts without `.setValue(` skip parsing completely so there is no
-/// overhead on ordinary pages.
+/// Small scripts without `.setValue(`, `.__proto__`, or `try`+`function` skip
+/// parsing completely so there is no overhead on ordinary pages.
 pub(crate) fn prepare_script(source: &str) -> String {
-    if source.len() < 4096 && !source.contains(".setValue(") {
+    if !needs_ast_pass(source) {
         return source.to_string();
     }
     let key = hash_source(source);
@@ -143,7 +150,7 @@ pub(crate) fn prepare_script(source: &str) -> String {
 /// Owned counterpart to [`prepare_script`] that moves `source` zero-copy when
 /// no AST rewrite is required.
 pub(crate) fn prepare_script_owned(source: String) -> String {
-    if source.len() < 4096 && !source.contains(".setValue(") {
+    if !needs_ast_pass(&source) {
         return source;
     }
     let key = hash_source(&source);
@@ -265,6 +272,28 @@ struct OptVisitor<'a, 'b> {
 }
 
 impl<'a> OptVisitor<'a, '_> {
+    fn wrap_try_block_if_fn_decl(&mut self, block: &ox::BlockStatement<'a>) {
+        if !block.body.iter().any(stmt_is_fn_decl) {
+            return;
+        }
+        let span = block.span();
+        let bytes = self.source.as_bytes();
+        let start = span.start as usize;
+        let end = span.end as usize;
+        if end >= start + 2 && bytes.get(start) == Some(&b'{') && bytes.get(end - 1) == Some(&b'}') {
+            self.edits.push(Edit {
+                start: span.start,
+                end: span.start + 1,
+                text: "{{".to_string(),
+            });
+            self.edits.push(Edit {
+                start: span.end - 1,
+                end: span.end,
+                text: "}}".to_string(),
+            });
+        }
+    }
+
     fn visit_statement_list(&mut self, stmts: &[ox::Statement<'a>]) {
         if self.in_unsafe_control_flow == 0 && stmts.len() >= self.cfg.chunk_trigger_stmts {
             self.saw_large_stmt_list = true;
@@ -491,6 +520,50 @@ impl<'a> Visit<'a> for OptVisitor<'a, '_> {
         self.in_unsafe_control_flow -= 1;
     }
 
+    fn visit_try_statement(&mut self, it: &ox::TryStatement<'a>) {
+        // `zipp-vm v0.0.44` compiles `try`/`catch`/`finally` bodies directly
+        // without running BlockDeclarationInstantiation's function-declaration
+        // hoisting pre-pass, so `async function`, `function*`, and strict-mode
+        // `function` declarations directly inside `try`/`catch`/`finally` fail
+        // with `ReferenceError: <name> is not defined` (e.g. YouTube's `u$r`).
+        // Wrapping such bodies in an inner block (`try {{ ... }}`) routes them
+        // through `Stmt::Block`, which runs full BlockDeclarationInstantiation
+        // while preserving exact lexical scope, hoisting, and completion value.
+        self.wrap_try_block_if_fn_decl(&it.block);
+        if let Some(handler) = &it.handler {
+            self.wrap_try_block_if_fn_decl(&handler.body);
+        }
+        if let Some(finalizer) = &it.finalizer {
+            self.wrap_try_block_if_fn_decl(finalizer);
+        }
+        oxc_ast_visit::walk::walk_try_statement(self, it);
+    }
+
+    fn visit_assignment_expression(&mut self, it: &ox::AssignmentExpression<'a>) {
+        // Route `lhs.__proto__ = rhs` through `__zippSetProto` so RegExp
+        // prototype-chain subclassing (e.g. XRegExp in YouTube's Kevlar bundle)
+        // preserves `source`/`flags`/flag getters in `zipp-vm`.
+        if matches!(it.operator, ox::AssignmentOperator::Assign)
+            && let ox::AssignmentTarget::StaticMemberExpression(mem) = &it.left
+            && mem.property.name == "__proto__"
+        {
+            let span = it.span();
+            let obj_span = mem.object.span();
+            let rhs_span = it.right.span();
+            let obj_txt = &self.source[obj_span.start as usize..obj_span.end as usize];
+            let rhs_txt = &self.source[rhs_span.start as usize..rhs_span.end as usize];
+            if !obj_txt.contains(".__proto__") && !rhs_txt.contains(".__proto__") {
+                self.edits.push(Edit {
+                    start: span.start,
+                    end: span.end,
+                    text: format!("(__zippSetProto(({obj_txt}),({rhs_txt})))"),
+                });
+                return;
+            }
+        }
+        oxc_ast_visit::walk::walk_assignment_expression(self, it);
+    }
+
     fn visit_expression_statement(&mut self, it: &ox::ExpressionStatement<'a>) {
         // Hoist Three.js `StructuredUniform.setValue`: `u.setValue(gl, value[u.id], textures)`.
         if let ox::Expression::CallExpression(call) = &it.expression
@@ -581,6 +654,14 @@ impl<'a> Visit<'a> for OptVisitor<'a, '_> {
             }
         }
         oxc_ast_visit::walk::walk_array_expression(self, it);
+    }
+}
+
+fn stmt_is_fn_decl(stmt: &ox::Statement<'_>) -> bool {
+    match stmt {
+        ox::Statement::FunctionDeclaration(_) => true,
+        ox::Statement::LabeledStatement(lab) => stmt_is_fn_decl(&lab.body),
+        _ => false,
     }
 }
 
@@ -1159,5 +1240,57 @@ mod tests {
         let mut state = compile_script("").expect("empty realm compiles");
         state.run_init().unwrap();
         assert_eq!(state.run_script(&prepared).unwrap(), JsValue::Bool(true));
+    }
+
+    #[test]
+    fn rewrites_dunder_proto_assignment_without_touching_object_literals() {
+        let src = "var p = RegExp(); var r = /abc/g; r.__proto__ = p; var o = { __proto__: p };";
+        let prepared = prepare_script(src);
+        assert!(prepared.contains("__zippSetProto((r),(p))"), "got: {prepared}");
+        assert!(prepared.contains("{ __proto__: p }"), "object literal must stay intact: {prepared}");
+    }
+
+    #[test]
+    fn wraps_try_catch_finally_function_declarations_for_zipp_vm() {
+        let src = r#"
+            "use strict";
+            var out = [];
+            try {
+                out.push(hoisted());
+                function hoisted() { return 1; }
+                function* gen() { yield 2; }
+                out.push(gen().next().value);
+                throw new Error("x");
+            } catch (e) {
+                function* cgen() { yield 3; }
+                out.push(cgen().next().value);
+            } finally {
+                function* fgen() { yield 4; }
+                out.push(fgen().next().value);
+            }
+            async function runAsync() {
+                try {
+                    var v = await C();
+                    async function C() { return 42; }
+                    return v;
+                } finally {}
+            }
+            var asyncOk = 0;
+            var asyncErr = "";
+            runAsync().then(function(v) { asyncOk = v; }, function(e) { asyncErr = String(e); });
+            var syncOut = out.join(",");
+        "#;
+        let prepared = prepare_script(src);
+        assert!(prepared.contains("try {{"), "got: {prepared}");
+        assert!(prepared.contains("catch (e) {{"), "got: {prepared}");
+        assert!(prepared.contains("finally {{"), "got: {prepared}");
+        let mut state = compile_script(&prepared).expect("prepared try/fn script compiles");
+        state.run_init().unwrap();
+        let res = state.run_script("syncOut").expect("syncOut readable");
+        assert_eq!(res, JsValue::String("1,2,3,4".to_string()));
+        let err = state.run_script("asyncErr").expect("asyncErr readable");
+        assert_eq!(err, JsValue::String(String::new()));
+        let ares = state.run_script("asyncOk").expect("asyncOk readable");
+        assert_eq!(ares, JsValue::Number(42.0));
     }
 }

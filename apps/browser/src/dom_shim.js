@@ -418,7 +418,7 @@ function __keepNode(node) {
     if (kept) { __eventHandlers[node._id] = kept; __listenerVersion++; }
 }
 function __inDocument(node) {
-    for (var n = node; n; n = n.parentNode || n.host) if (n.nodeType === 9) return true;
+    for (var n = node; n; n = n._parentNode || n.host) if (n.nodeType === 9) return true;
     return false;
 }
 function __sweepNodes() {
@@ -564,6 +564,100 @@ function __rawInsertBefore(parent, n, ref) {
     __maybeFireLinkLoad(n);
     return n;
 }
+function __rawGetAttribute(el, n) {
+    n = String(n);
+    var a = el._attributes;
+    if (n === "class") return (a && Object.prototype.hasOwnProperty.call(a, "class")) ? a["class"] : (el._className || null);
+    if (n === "id") return (a && Object.prototype.hasOwnProperty.call(a, "id")) ? a["id"] : (el._domId || null);
+    if (n === "style") {
+        if (a && Object.prototype.hasOwnProperty.call(a, "style")) return a.style;
+        if (!el._style) return null;
+        var st = __styleText(el._style);
+        return st || null;
+    }
+    return (a && Object.prototype.hasOwnProperty.call(a, n)) ? a[n] : null;
+}
+function __setOwnerDocTree(node, owner) {
+    if (!node) return;
+    node.ownerDocument = owner;
+    var kids = node._childNodes;
+    for (var i = 0; kids && i < kids.length; i++) __setOwnerDocTree(kids[i], owner);
+}
+function __rawCloneNode(node, deep, targetDoc) {
+    if (!node) return node;
+    var owner = targetDoc || node.ownerDocument || doc;
+    var nt = node.nodeType;
+    if (nt === 3) { var t = new Text(node._d); t._html = node._html; t.ownerDocument = owner; return t; }
+    if (nt === 4) { var cd = new CDATASection(node._d); cd.ownerDocument = owner; return cd; }
+    if (nt === 8) { var cm = new Comment(node._d); cm.ownerDocument = owner; return cm; }
+    if (nt === 7) { var pi = new ProcessingInstruction(node.target, node._d); pi.ownerDocument = owner; return pi; }
+    if (nt === 10) { var dt = new DocumentType(node.name, node.publicId, node.systemId); dt.ownerDocument = owner; return dt; }
+    if (nt === 11) {
+        var f = new DocumentFragment();
+        f.ownerDocument = owner;
+        if (deep) {
+            for (var fi = 0; fi < node._childNodes.length; fi++) {
+                __rawAppendChild(f, __rawCloneNode(node._childNodes[fi], true, owner));
+            }
+        }
+        return f;
+    }
+    if (nt === 1) {
+        var ns = node.namespaceURI;
+        var ltag = node.localName;
+        var c;
+        if (ns && ns !== "http://www.w3.org/1999/xhtml") {
+            c = ns === "http://www.w3.org/2000/svg" ? new SVGElement(ltag, ns) : new Element(ltag, ns);
+        } else {
+            c = new (__htmlInterfaces[ltag] || __HTMLElementClass)(ltag);
+        }
+        c.ownerDocument = owner;
+        if (node._className) { c._className = node._className; }
+        if (node._domId) {
+            c._domId = node._domId;
+            if (owner === doc) __idCacheSet(c, "", node._domId);
+        }
+        var srcAttrs = node._attributes;
+        if (srcAttrs) {
+            var dstAttrs = c.attributes;
+            for (var k in srcAttrs) {
+                if (k === "style" || k === "class" || k === "id") continue;
+                dstAttrs[k] = srcAttrs[k];
+            }
+        }
+        var st = __elementStyleAttr(node);
+        if (st) {
+            c.attributes.style = st;
+            if (c._style) { __clearStyle(c._style); c._ps(st); }
+        }
+        if (deep) {
+            if (ltag === "template") {
+                var srcFrag = node.content;
+                var dstFrag = c.content;
+                var tplOwner = dstFrag.ownerDocument;
+                for (var ti = 0; ti < srcFrag._childNodes.length; ti++) {
+                    __rawAppendChild(dstFrag, __rawCloneNode(srcFrag._childNodes[ti], true, tplOwner));
+                }
+            } else {
+                for (var ei = 0; ei < node._childNodes.length; ei++) {
+                    __rawAppendChild(c, __rawCloneNode(node._childNodes[ei], true, owner));
+                }
+            }
+        }
+        if ((owner === doc || owner.defaultView) && c.namespaceURI === "http://www.w3.org/1999/xhtml" && customElements._defs[ltag]) {
+            __ceUpgrade(c);
+        }
+        return c;
+    }
+    var g = new DOMNode(nt, node.nodeName);
+    g.ownerDocument = owner;
+    if (deep) {
+        for (var gi = 0; gi < node._childNodes.length; gi++) {
+            __rawAppendChild(g, __rawCloneNode(node._childNodes[gi], true, owner));
+        }
+    }
+    return g;
+}
 
 var DOMNode = class DOMNode extends EventTarget {
     constructor(nodeType, nodeName) {
@@ -651,7 +745,7 @@ var DOMNode = class DOMNode extends EventTarget {
         if (i === b.length) return 8 | 2;
         return a[i - 1]._findChild(a[i]) < a[i - 1]._findChild(b[i]) ? 4 : 2;
     }
-    cloneNode(deep) { var c=new DOMNode(this.nodeType,this.nodeName); if(deep) for(var i=0;i<this.childNodes.length;i++) c.appendChild(this.childNodes[i].cloneNode(true)); return c; }
+    cloneNode(deep) { return __rawCloneNode(this, !!deep); }
     addEventListener(t,fn,opts) {
         if (!fn) return;
         var cap = typeof opts === "boolean" ? opts : !!(opts && opts.capture);
@@ -707,8 +801,8 @@ var DOMNode = class DOMNode extends EventTarget {
         }
         return !ev.defaultPrevented;
     }
-    get isConnected() { var n=this; while(n){if(n.nodeType===9)return true; n=n.parentNode||n.host;} return false; }
-    getRootNode(opts) { var n=this; while(n.parentNode||(opts&&opts.composed&&n.host)) n=n.parentNode||n.host; return n; }
+    get isConnected() { var n=this; while(n){if(n.nodeType===9)return true; n=n._parentNode||n.host;} return false; }
+    getRootNode(opts) { var n=this; while(n._parentNode||(opts&&opts.composed&&n.host)) n=n._parentNode||n.host; return n; }
     hasChildNodes() { return this.childNodes.length>0; }
     normalize() {}
 };
@@ -896,7 +990,7 @@ var Element = class Element extends DOMNode {
     // turned a harmless call into a dead page.
     setAttribute(n,v) {
         n=String(n); v=String(v);
-        var old = (__ceCount > 0 || __moCount > 0) ? this.getAttribute(n) : null;
+        var old = (__ceCount > 0 || __moCount > 0) ? __rawGetAttribute(this, n) : null;
         if (n === "class") {
             if (this._className !== v) __markMut(this);
             this._className = v;
@@ -916,22 +1010,10 @@ var Element = class Element extends DOMNode {
         if (__moCount > 0) __moNotify(this, "attributes", n, old, null, null);
         if (__ceCount > 0) __ceAttributeChanged(this, n, old, v);
     }
-    getAttribute(n) {
-        n = String(n);
-        var a = this._attributes;
-        if (n === "class") return (a && Object.prototype.hasOwnProperty.call(a, "class")) ? a["class"] : (this._className || null);
-        if (n === "id") return (a && Object.prototype.hasOwnProperty.call(a, "id")) ? a["id"] : (this._domId || null);
-        if (n === "style") {
-            if (a && Object.prototype.hasOwnProperty.call(a, "style")) return a.style;
-            if (!this._style) return null;
-            var st = __styleText(this._style);
-            return st || null;
-        }
-        return (a && Object.prototype.hasOwnProperty.call(a, n)) ? a[n] : null;
-    }
+    getAttribute(n) { return __rawGetAttribute(this, n); }
     removeAttribute(n) {
         n = String(n);
-        var old = this.getAttribute(n);
+        var old = __rawGetAttribute(this, n);
         if (old === null) return;
         __markMut(this);
         if (this._attributes) delete this._attributes[n];
@@ -1012,9 +1094,9 @@ var Element = class Element extends DOMNode {
     scrollIntoViewIfNeeded() {}
     matches(sel) { return _sm(this,sel); }
     closest(sel) { var el=this; while(el){if(el.nodeType===1&&el.matches(sel))return el; el=el.parentNode;} return null; }
-    cloneNode(deep) { var c=doc.createElementNS(this.namespaceURI,this.localName); c.className=this.className; c.id=this.id; for(var k in this.attributes) { if(k==="style") continue; c.attributes[k]=this.attributes[k]; } var st=__elementStyleAttr(this); if(st) c.setAttribute("style", st); if(deep) for(var i=0;i<this.childNodes.length;i++) c.appendChild(this.childNodes[i].cloneNode(true)); return c; }
+    cloneNode(deep) { return __rawCloneNode(this, !!deep); }
     _ps(s) { __parseCssDecls(this.style, s); }
-    get isConnected() { var n=this; while(n){if(n.nodeType===9)return true; n=n.parentNode||n.host;} return false; }
+    get isConnected() { var n=this; while(n){if(n.nodeType===9)return true; n=n._parentNode||n.host;} return false; }
     // Remembered, for the host to give the element focus (`__zippTakeFocus`):
     // a game's canvas, focused on mousedown, then reads the keys.
     focus() { doc._focusRequest = this; doc._activeElement = this; }
@@ -1038,8 +1120,8 @@ var Element = class Element extends DOMNode {
     getAttributeNames() { return __attrNames(this.attributes); }
     toggleAttribute(name,force) { if(force!==undefined){if(force)this.setAttribute(name,"");else this.removeAttribute(name);return force;} if(this.hasAttribute(name)){this.removeAttribute(name);return false;} this.setAttribute(name,""); return true; }
     animate(keyframes, options) {
-        var effect = new KeyframeEffect(this, keyframes, options);
-        var anim = new Animation(effect, (this.ownerDocument && this.ownerDocument.timeline) || doc.timeline);
+        var effect = new __NativeKeyframeEffect(this, keyframes, options);
+        var anim = new __NativeAnimation(effect, (this.ownerDocument && this.ownerDocument.timeline) || doc.timeline);
         if (options && typeof options === "object" && options.id !== undefined) anim.id = String(options.id);
         if (!this._animations) this._animations = [];
         this._animations.push(anim);
@@ -1199,6 +1281,10 @@ Animation.prototype.cancel = function () {
     this._emit("cancel");
 };
 
+var __NativeDocumentTimeline = DocumentTimeline;
+var __NativeKeyframeEffect = KeyframeEffect;
+var __NativeAnimation = Animation;
+
 var CharacterData = class CharacterData extends DOMNode {
     constructor(type, name, d) { super(type, name); this._d = String(d == null ? "" : d); }
     // `data`, `nodeValue` and `textContent` are one text, as in the DOM. They
@@ -1283,7 +1369,7 @@ var DocumentFragment = class DocumentFragment extends DOMNode {
     querySelector(s) { return _qs(this,s,false); }
     querySelectorAll(s) { return _qs(this,s,true); }
     getElementById(id) { var r=null; (function w(n){for(var i=0;i<n.childNodes.length&&!r;i++){var c=n.childNodes[i]; if(c.nodeType===1&&c.id===id){r=c;return;} w(c);}})(this); return r; }
-    cloneNode(deep) { var c=new DocumentFragment(); c.ownerDocument=this.ownerDocument; if(deep) for(var i=0;i<this.childNodes.length;i++) c.appendChild(this.childNodes[i].cloneNode(true)); return c; }
+    cloneNode(deep) { return __rawCloneNode(this, !!deep); }
 };
 
 // `Node` is the base of the node hierarchy, which here is DOMNode — Element,
@@ -1603,10 +1689,17 @@ function __absoluteAttr(el, attr) {
         set: function (v) { this.setAttribute("href", String(v)); }
     });
 });
-Object.defineProperty(HTMLIFrameElement.prototype, "src", {
+[HTMLIFrameElement, HTMLScriptElement, HTMLSourceElement, HTMLEmbedElement, HTMLTrackElement].forEach(function (cls) {
+    Object.defineProperty(cls.prototype, "src", {
+        configurable: true, enumerable: true,
+        get: function () { return __absoluteAttr(this, "src"); },
+        set: function (v) { this.setAttribute("src", String(v)); }
+    });
+});
+Object.defineProperty(HTMLScriptElement.prototype, "text", {
     configurable: true, enumerable: true,
-    get: function () { return __absoluteAttr(this, "src"); },
-    set: function (v) { this.setAttribute("src", String(v)); }
+    get: function () { return this.textContent; },
+    set: function (v) { this.textContent = v == null ? "" : String(v); }
 });
 Object.defineProperty(HTMLIFrameElement.prototype, "contentWindow", {
     configurable: true,
@@ -1641,9 +1734,9 @@ Object.defineProperty(HTMLFormElement.prototype, "action", {
     var __NS_MAP = { s: "http://www.w3.org/2000/svg", m: "http://www.w3.org/1998/Math/MathML" };
     function __hydrateTree(n, parent, ownerDoc, inert) {
         if (typeof n === "string") {
-            var t = doc.createTextNode(n);
+            var t = new Text(n);
             t.ownerDocument = ownerDoc;
-            parent.appendChild(t);
+            __rawAppendChild(parent, t);
             return;
         }
         var el;
@@ -1660,8 +1753,9 @@ Object.defineProperty(HTMLFormElement.prototype, "action", {
         for (var i = 0; i < a.length; i += 2) el.setAttribute(a[i], a[i + 1]);
         var isTpl = el.localName === "template";
         var target = isTpl ? el.content : el;
-        for (var j = 0; j < c.length; j++) __hydrateTree(c[j], target, ownerDoc, inert || isTpl);
-        parent.appendChild(el);
+        var childOwner = isTpl ? target.ownerDocument : ownerDoc;
+        for (var j = 0; j < c.length; j++) __hydrateTree(c[j], target, childOwner, inert || isTpl);
+        __rawAppendChild(parent, el);
     }
     function __createDetachedDocument(kind, withHtmlSkeleton) {
         var d = new Document(9, "#document");
@@ -2421,13 +2515,23 @@ HTMLElement.prototype.attachInternals = function () {
 // HTML5 template mode (preserving `<style>`, `<tr>`, `<option>`, and nested
 // `<template>` order) into `template.content`, and `cloneNode(true)` clones
 // `content` too, as Polymer / Web Components rely on both.
+var __templateDoc = null;
+function __getTemplateDocument() {
+    if (!__templateDoc) {
+        __templateDoc = __createDetachedDocument("text/html", false);
+    }
+    return __templateDoc;
+}
 function __hydrateTemplateHtml(tpl, html) {
     var frag = tpl.content;
-    while (frag.childNodes.length) frag.removeChild(frag.childNodes[frag.childNodes.length - 1]);
+    while (frag._childNodes.length) __rawRemoveChild(frag, frag._childNodes[frag._childNodes.length - 1]);
     var s = String(html == null ? "" : html);
     if (!s) return;
+    var owner = frag.ownerDocument || __getTemplateDocument();
     if (s.indexOf("<") < 0 && s.indexOf("&") < 0) {
-        frag.appendChild((tpl.ownerDocument || doc).createTextNode(s));
+        var tn = new Text(s);
+        tn.ownerDocument = owner;
+        __rawAppendChild(frag, tn);
         return;
     }
     var raw = "";
@@ -2439,22 +2543,27 @@ function __hydrateTemplateHtml(tpl, html) {
                 ? tree[2][0][2]
                 : (tree[1] && tree[1].length && tree[1][0] && tree[1][0][0] === "template" ? tree[1][0][2] : null);
             if (nodes) {
-                var owner = tpl.ownerDocument || doc;
                 for (var i = 0; i < nodes.length; i++) __hydrateTree(nodes[i], frag, owner, true);
                 return;
             }
         } catch (e) {}
     }
-    frag.appendChild(__markupText(s));
+    var mt = __markupText(s);
+    mt.ownerDocument = owner;
+    __rawAppendChild(frag, mt);
 }
 Object.defineProperty(HTMLTemplateElement.prototype, "content", {
     configurable: true,
     get: function () {
         if (!this._content) {
+            var tdoc = __getTemplateDocument();
             this._content = new DocumentFragment();
-            this._content.ownerDocument = this.ownerDocument || doc;
-            var kids = this.childNodes.slice();
-            for (var i = 0; i < kids.length; i++) this._content.appendChild(kids[i]);
+            this._content.ownerDocument = tdoc;
+            var kids = this._childNodes.slice();
+            for (var i = 0; i < kids.length; i++) {
+                __rawAppendChild(this._content, kids[i]);
+                __setOwnerDocTree(kids[i], tdoc);
+            }
         }
         return this._content;
     }
@@ -2465,15 +2574,7 @@ Object.defineProperty(HTMLTemplateElement.prototype, "innerHTML", {
     set: function (v) { __hydrateTemplateHtml(this, v); }
 });
 HTMLTemplateElement.prototype.cloneNode = function (deep) {
-    var copy = Element.prototype.cloneNode.call(this, false);
-    if (deep) {
-        var src = this.content;
-        var dst = copy.content;
-        for (var i = 0; i < src.childNodes.length; i++) {
-            dst.appendChild(src.childNodes[i].cloneNode(true));
-        }
-    }
-    return copy;
+    return __rawCloneNode(this, !!deep);
 };
 
 // The document's fonts. The page's are loaded with it, so `ready` has
@@ -2554,7 +2655,7 @@ var CustomElementRegistry = class CustomElementRegistry {
         var observed = ctor.observedAttributes;
         this._defs[name] = { name: name, ctor: ctor, observed: observed ? Array.from(observed, String) : [] };
         __ceCount++;
-        __ceWalk(doc, __ceUpgrade);
+        __ceUpgradeByName(doc, name);
         var w = this._waiting[name];
         if (w) { delete this._waiting[name]; w(ctor); }
     }
@@ -2573,9 +2674,20 @@ var CustomElementRegistry = class CustomElementRegistry {
 };
 var customElements = new CustomElementRegistry();
 function __ceWalk(node, fn) {
-    if (node.nodeType === 1) fn(node);
-    var c = node.childNodes;
+    if (node.nodeType === 1) {
+        fn(node);
+        if (node._shadowRoot) __ceWalk(node._shadowRoot, fn);
+    }
+    var c = node._childNodes;
     for (var i = 0; c && i < c.length; i++) __ceWalk(c[i], fn);
+}
+function __ceUpgradeByName(node, name) {
+    if (node.nodeType === 1) {
+        if (node.localName === name) __ceUpgrade(node);
+        if (node._shadowRoot) __ceUpgradeByName(node._shadowRoot, name);
+    }
+    var c = node._childNodes;
+    for (var i = 0; c && i < c.length; i++) __ceUpgradeByName(c[i], name);
 }
 function __ceCall(el, method, args) {
     var f = el[method];
@@ -3133,7 +3245,7 @@ function __moNotify(target, type, attrName, oldValue, addedNodes, removedNodes) 
             }
             var hit = (reg.target === target);
             if (!hit && o.subtree) {
-                for (var p = target.parentNode; p; p = p.parentNode) {
+                for (var p = target._parentNode; p; p = p._parentNode) {
                     if (p === reg.target) { hit = true; break; }
                 }
             }
@@ -3717,7 +3829,8 @@ var Document = class Document extends DOMNode {
     get activeElement() { return this._activeElement || this.body || null; }
     createElement(tag) {
         __createElement_count++;
-        var name = String(tag).toLowerCase(), def = customElements._defs[name];
+        var name = String(tag).toLowerCase();
+        var def = (this === doc || this.defaultView) ? customElements._defs[name] : null;
         if ((name === "audio" || name === "video") && typeof globalThis.__zippLoadShim === "function") {
             globalThis.__zippLoadShim("webaudio");
         }
@@ -3789,10 +3902,7 @@ var Document = class Document extends DOMNode {
         return node;
     }
     importNode(node, deep) {
-        var cloned = node.cloneNode(!!deep);
-        var target = this;
-        (function setOwner(n) { if (!n) return; n.ownerDocument = target; for (var i = 0; n.childNodes && i < n.childNodes.length; i++) setOwner(n.childNodes[i]); })(cloned);
-        return cloned;
+        return __rawCloneNode(node, !!deep, this);
     }
     hasFocus() { return true; }
     getAnimations() { return []; }
@@ -5916,22 +6026,95 @@ var document = doc;
 // `self` is the window: three.js drives its animation loop through
 // `self.requestAnimationFrame`, and without a binding `self` threw.
 var self = window;
-var setTimeout = window.setTimeout;
-var clearTimeout = window.clearTimeout;
-var setInterval = window.setInterval;
-var clearInterval = window.clearInterval;
-var requestAnimationFrame = window.requestAnimationFrame;
-var cancelAnimationFrame = window.cancelAnimationFrame;
-var queueMicrotask = window.queueMicrotask;
-var Node = window.Node;
-var structuredClone = window.structuredClone;
-var btoa = window.btoa;
-var atob = window.atob;
-var crypto = window.crypto;
-var screen = window.screen;
 var globalThis = window;
-var fetch = window.fetch;
 var location = loc;
+
+// Work around `zipp-vm` RegExp prototype-chain lookup quirk: when a RegExp's
+// prototype is changed to another RegExp instance (as XRegExp 3.x does via
+// `ha.prototype = RegExp(); ma.__proto__ = ha.prototype` in YouTube's Kevlar
+// bundle), `source`/`flags`/flag getters read as `undefined`. Preserve them as
+// own non-enumerable properties on both `Object.setPrototypeOf` and rewritten
+// `lhs.__proto__ = rhs` assignments (`__zippSetProto`).
+var __origSetProto = Object.setPrototypeOf;
+var __reProtoProps = ["source", "flags", "global", "ignoreCase", "multiline", "dotAll", "unicode", "sticky"];
+var __objToStrFn = Object.prototype.toString;
+function __preserveRegExpSetProto(obj, proto) {
+    if (
+        obj &&
+        proto &&
+        proto !== RegExp.prototype &&
+        __objToStrFn.call(obj) === "[object RegExp]" &&
+        __objToStrFn.call(proto) === "[object RegExp]"
+    ) {
+        var saved = [];
+        for (var i = 0; i < __reProtoProps.length; i++) saved[i] = obj[__reProtoProps[i]];
+        var res = __origSetProto.call(Object, obj, proto);
+        for (var j = 0; j < __reProtoProps.length; j++) {
+            if (saved[j] !== undefined && obj[__reProtoProps[j]] === undefined) {
+                try {
+                    Object.defineProperty(obj, __reProtoProps[j], {
+                        value: saved[j],
+                        configurable: true,
+                        enumerable: false,
+                        writable: false
+                    });
+                } catch (e) {}
+            }
+        }
+        return res;
+    }
+    return __origSetProto.call(Object, obj, proto);
+}
+if (typeof __origSetProto === "function") {
+    Object.setPrototypeOf = function setPrototypeOf(obj, proto) {
+        return __preserveRegExpSetProto(obj, proto);
+    };
+}
+function __zippSetProto(obj, proto) {
+    if (obj === null || obj === undefined) {
+        throw new TypeError("Cannot set properties of " + obj + " (setting '__proto__')");
+    }
+    if (
+        (typeof obj === "object" || typeof obj === "function") &&
+        proto &&
+        proto !== RegExp.prototype &&
+        __objToStrFn.call(obj) === "[object RegExp]" &&
+        __objToStrFn.call(proto) === "[object RegExp]"
+    ) {
+        __preserveRegExpSetProto(obj, proto);
+        return proto;
+    }
+    obj.__proto__ = proto;
+    return proto;
+}
+
+// HTML HostPromiseRejectionTracker callback (`set_promise_rejection_hook`):
+// dispatches standard `unhandledrejection` / `rejectionhandled` events on
+// `window` and logs unhandled rejections WITH `.stack` so stack traces aren't
+// lost in the console.
+var __NativePromiseRejectionEvent = PromiseRejectionEvent;
+var __zippLogAllRejections = false;
+function __zippOnPromiseRejection(kind, promise, reason) {
+    var ev = new __NativePromiseRejectionEvent(kind, {
+        promise: promise,
+        reason: reason,
+        cancelable: kind === "unhandledrejection"
+    });
+    try { window.dispatchEvent(ev); } catch (e) {}
+    var prop = window["on" + kind];
+    if (typeof prop === "function") {
+        try {
+            var r = prop.call(window, ev);
+            if (r === false && ev.cancelable) ev.preventDefault();
+        } catch (e) {}
+    }
+    if (kind === "unhandledrejection" && (!ev.defaultPrevented || __zippLogAllRejections)) {
+        var msg = (reason && typeof reason === "object" && reason.stack)
+            ? String(reason.stack)
+            : String(reason);
+        env.log("error", "Uncaught (in promise) " + msg);
+    }
+}
 
 // Tag compiled WebAssembly.Modules with a host blob URL so `worker.postMessage`
 // can structured-clone compiled Wasm modules across Worker threads.
@@ -5965,24 +6148,15 @@ if (typeof WebAssembly === "object" && typeof WebAssembly.compile === "function"
     }
 }
 
-// Re-export `window`'s API surface as bare globals.
-//
-// In a browser these two spellings are the same binding, and page code always
-// writes the bare one — `new IntersectionObserver(...)`, `getComputedStyle(el)`.
-// Reaching them only through `window.` made the shim look like it implemented
-// them while every real use threw a ReferenceError.
-//
-// This has to be a list of `var` declarations rather than a loop copying
-// `window` onto `globalThis`: bare identifiers are resolved to global SLOTS at
-// COMPILE time, so a property created at runtime is never seen by them. The
-// property really was on `globalThis` and the bare read still threw.
-var innerWidth = window.innerWidth;
-var innerHeight = window.innerHeight;
+// Keep `window`'s API surface as configurable own properties on `globalThis`
+// (installed by the `window -> g` copy above) instead of non-configurable
+// top-level `var` declarations so polyfills like `web-animations-next-lite`,
+// ShadyCSS, and Zone.js can cleanly `Object.defineProperty(window, "getComputedStyle", ...)`.
 // The viewport is now this size (the host calls it: a new screen mode, a
 // resized window): what the page reads of it, and a `resize` event.
 function __zippViewportResized(w, h) {
-    window.innerWidth = window.outerWidth = innerWidth = outerWidth = w;
-    window.innerHeight = window.outerHeight = innerHeight = outerHeight = h;
+    window.innerWidth = window.outerWidth = w;
+    window.innerHeight = window.outerHeight = h;
     var s = window.screen;
     s.width = s.availWidth = w;
     s.height = s.availHeight = h;
@@ -6038,40 +6212,6 @@ function __zippSetMobileMode(on) {
         }
     }
 }
-var outerWidth = window.outerWidth;
-var outerHeight = window.outerHeight;
-var devicePixelRatio = window.devicePixelRatio;
-var scrollX = window.scrollX;
-var scrollY = window.scrollY;
-var pageXOffset = window.pageXOffset;
-var pageYOffset = window.pageYOffset;
-var screenX = window.screenX;
-var screenY = window.screenY;
-var screenLeft = window.screenLeft;
-var screenTop = window.screenTop;
-var isSecureContext = window.isSecureContext;
-var history = window.history;
-var getComputedStyle = window.getComputedStyle;
-var matchMedia = window.matchMedia;
-var getSelection = window.getSelection;
-var scrollTo = window.scrollTo;
-var scroll = window.scroll;
-var scrollBy = window.scrollBy;
-var addEventListener = window.addEventListener;
-var removeEventListener = window.removeEventListener;
-var dispatchEvent = window.dispatchEvent;
-var postMessage = window.postMessage;
-var alert = window.alert;
-var confirm = window.confirm;
-var prompt = window.prompt;
-var open = window.open;
-var close = window.close;
-var focus = window.focus;
-var blur = window.blur;
-var print = window.print;
-var requestIdleCallback = window.requestIdleCallback;
-var cancelIdleCallback = window.cancelIdleCallback;
-var IntersectionObserver = window.IntersectionObserver;
 // NOTE: Do NOT define setImmediate - it causes infinite recursion in React's scheduler.
 // React will fall through to MessageChannel which has proper queue-draining.
 
