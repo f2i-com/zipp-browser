@@ -1304,6 +1304,36 @@ T("document.dir, __zid resilience, Shadow CSS (:host-context/::part/::slotted/di
     return dirGetOk && dirSetOk && zidOk && shadowCssOk && dedupOk && nestedOk && slotFwdOk;
 });
 
+T("HTMLSelectElement.add/remove/item/namedItem/length and options.add", function () {
+    var sel = document.createElement("select");
+    sel.add(new Option("Alpha", "a"));
+    sel.add(new Option("Gamma", "g"));
+    sel.add(new Option("Beta", "b"), 1);
+    sel.options.add(new Option("Delta", "d"));
+    sel.options[0].id = "opt-alpha";
+
+    var orderOk = sel.length === 4
+        && sel.item(0).value === "a"
+        && sel.item(1).value === "b"
+        && sel.item(2).value === "g"
+        && sel.item(3).value === "d"
+        && sel.namedItem("opt-alpha") === sel.options[0];
+
+    sel.remove(1);
+    var removeIdxOk = sel.length === 3 && sel.item(1).value === "g";
+
+    sel.length = 2;
+    var truncOk = sel.length === 2 && sel.item(1).value === "g";
+
+    // Zero-arg Element.prototype.remove() detaches the <select> itself.
+    var wrap = document.createElement("div");
+    wrap.appendChild(sel);
+    sel.remove();
+    var detachOk = sel.parentNode === null && wrap.childNodes.length === 0;
+
+    return orderOk && removeIdxOk && truncOk && detachOk;
+});
+
 env.log("info", "");
 env.log("info", "=== JS TEST RESULTS: " + _p + "/" + (_p + _f) + " passed ===");
 if (_f > 0) { env.log("warn", _f + " failures:"); for (var i = 0; i < _e.length; i++) env.log("warn", "  " + _e[i]); }

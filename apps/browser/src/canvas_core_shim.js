@@ -107,9 +107,11 @@ var __zippVideoSync = function (json) {
     blob._url = url;
     setTimeout(function () { callback(blob); }, 0);
   };
-  Element.prototype.setPointerCapture = function () {};
-  Element.prototype.releasePointerCapture = function () {};
-  Element.prototype.hasPointerCapture = function () { return false; };
+  if (typeof Element.prototype.setPointerCapture !== "function") {
+    Element.prototype.setPointerCapture = function () {};
+    Element.prototype.releasePointerCapture = function () {};
+    Element.prototype.hasPointerCapture = function () { return false; };
+  }
 
   // ---- <img>: `src` loads, then `onload` ------------------------------------
   function imageSize(img) {

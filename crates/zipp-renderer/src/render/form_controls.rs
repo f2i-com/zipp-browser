@@ -72,7 +72,21 @@ impl ElementCx<'_> {
 
     pub(super) fn draw_input(&self, scene: &mut impl PaintScene) {
         let local = self.node.local_name();
-        if self.style.get_box().appearance == Appearance::None {
+        let appearance_none = self.style.get_box().appearance == Appearance::None;
+
+        if local == "input"
+            && self
+                .node
+                .attr(local_name!("type"))
+                .is_some_and(|t| t.eq_ignore_ascii_case("color"))
+        {
+            // Like Chrome/Firefox (`::-webkit-color-swatch` / `::-moz-color-swatch`),
+            // `<input type="color">` still renders its inner color swatch inside the
+            // content box when `appearance: none` strips only the outer chrome.
+            self.draw_color_input(scene);
+            return;
+        }
+        if appearance_none {
             return;
         }
 
@@ -129,9 +143,6 @@ impl ElementCx<'_> {
             }
             Some("range") => {
                 self.draw_range_slider(scene, accent_color, disabled);
-            }
-            Some("color") => {
-                self.draw_color_input(scene);
             }
             _ => {}
         }
@@ -212,7 +223,8 @@ impl ElementCx<'_> {
             .attr(local_name!("value"))
             .and_then(parse_hex_color)
             .unwrap_or(Color::BLACK);
-        let rr = swatch_rect.to_rounded_rect(2.0 * self.scale);
+        let radius = (4.0 * self.scale).min(swatch_rect.width().min(swatch_rect.height()) * 0.25);
+        let rr = swatch_rect.to_rounded_rect(radius);
         scene.fill(Fill::NonZero, self.transform, color, None, &rr);
     }
 

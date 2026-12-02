@@ -2151,4 +2151,48 @@ mod tests {
             "freshly inserted element must receive computed styles after resolve"
         );
     }
+
+    #[test]
+    fn closed_details_hides_non_summary_panel_even_with_author_display_grid() {
+        let html = r#"<!doctype html><html><head><style>
+            .menu-panel { display: grid; gap: 8px; }
+        </style></head><body>
+            <details id="d">
+                <summary>Menu</summary>
+                <div id="panel" class="menu-panel">Hidden when closed</div>
+            </details>
+        </body></html>"#;
+        let mut doc = HtmlDocument::from_html(html, DocumentConfig::default());
+        doc.set_viewport(Viewport::new(800, 600, 1.0, Default::default()));
+        doc.resolve(0.0);
+
+        let panel_id = doc.get_element_by_id("panel").expect("#panel");
+        let closed_display = doc.nodes[panel_id]
+            .primary_styles()
+            .expect("panel styles")
+            .get_box()
+            .clone_display();
+        assert!(
+            closed_display.is_none(),
+            "closed <details> must keep .menu-panel display:none despite author display:grid, got {closed_display:?}"
+        );
+
+        let details_id = doc.get_element_by_id("d").expect("#d");
+        doc.mutate().set_attribute(
+            details_id,
+            markup5ever::QualName::new(None, markup5ever::ns!(), markup5ever::local_name!("open")),
+            "",
+        );
+        doc.resolve(0.0);
+
+        let open_display = doc.nodes[panel_id]
+            .primary_styles()
+            .expect("panel styles when open")
+            .get_box()
+            .clone_display();
+        assert!(
+            !open_display.is_none(),
+            "open <details open> must show .menu-panel, got {open_display:?}"
+        );
+    }
 }

@@ -937,7 +937,7 @@ details[open]>summary:first-of-type {
 }
 
 details:not([open])>:not(summary) {
-    display: none;
+    display: none !important;
 }
 
 /* media elements */

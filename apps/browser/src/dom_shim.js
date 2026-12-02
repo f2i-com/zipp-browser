@@ -1424,7 +1424,18 @@ var Element = class Element extends DOMNode {
     /// The `<option>` elements under a `<select>`, in document order.
     get options() {
         if (this.tagName !== "SELECT") return undefined;
-        return this.getElementsByTagName("option");
+        var sel = this;
+        var list = this.getElementsByTagName("option");
+        list.add = function (el, before) { sel.add(el, before); };
+        list.remove = function (idx) { sel.remove(idx); };
+        list.item = function (idx) { return (idx >= 0 && idx < list.length) ? list[idx] : null; };
+        list.namedItem = function (name) { return sel.namedItem(name); };
+        Object.defineProperty(list, "selectedIndex", {
+            configurable: true,
+            get: function () { return sel.selectedIndex; },
+            set: function (v) { sel.selectedIndex = v; }
+        });
+        return list;
     }
     get textContent() { var t=""; for(var i=0;i<this._childNodes.length;i++){var c=this._childNodes[i]; if(c.nodeType===3)t+=c.data; else if(c.nodeType===1)t+=c.textContent;} return t; }
     set textContent(v) { __clearChildren(this); if(v !== null && v !== undefined && String(v) !== "") __rawAppendChild(this, new Text(String(v))); }
@@ -2379,7 +2390,66 @@ var HTMLPreElement = class HTMLPreElement extends HTMLElement {};
 var HTMLProgressElement = class HTMLProgressElement extends HTMLElement {};
 var HTMLQuoteElement = class HTMLQuoteElement extends HTMLElement {};
 var HTMLScriptElement = class HTMLScriptElement extends HTMLElement {};
-var HTMLSelectElement = class HTMLSelectElement extends HTMLElement {};
+var HTMLSelectElement = class HTMLSelectElement extends HTMLElement {
+    add(element, before) {
+        if (!element) return;
+        if (before == null) {
+            this.appendChild(element);
+            return;
+        }
+        if (typeof before === "number") {
+            var opts = this.options;
+            var ref = (before >= 0 && before < opts.length) ? opts[before] : null;
+            if (ref && ref.parentNode) {
+                ref.parentNode.insertBefore(element, ref);
+            } else {
+                this.appendChild(element);
+            }
+            return;
+        }
+        if (before.parentNode === this) {
+            this.insertBefore(element, before);
+        } else if (before.parentNode && this.contains(before)) {
+            before.parentNode.insertBefore(element, before);
+        } else {
+            this.appendChild(element);
+        }
+    }
+    remove(index) {
+        if (arguments.length === 0) {
+            return super.remove();
+        }
+        var i = Number(index);
+        var opts = this.options;
+        if (i >= 0 && i < opts.length && opts[i].parentNode) {
+            opts[i].parentNode.removeChild(opts[i]);
+        }
+    }
+    item(index) {
+        var opts = this.options;
+        var i = Number(index);
+        return (i >= 0 && i < opts.length) ? opts[i] : null;
+    }
+    namedItem(name) {
+        var opts = this.options;
+        var s = String(name);
+        for (var i = 0; i < opts.length; i++) {
+            if (opts[i].id === s || opts[i].getAttribute("name") === s) return opts[i];
+        }
+        return null;
+    }
+    get length() { return this.options.length; }
+    set length(n) {
+        n = Math.max(0, Number(n) || 0);
+        var opts = this.options;
+        while (opts.length > n) {
+            var last = opts[opts.length - 1];
+            if (last && last.parentNode) last.parentNode.removeChild(last);
+            else break;
+            opts = this.options;
+        }
+    }
+};
 function __findAssignedSlot(node) {
     if (!node || (node.nodeType !== 1 && node.nodeType !== 3)) return null;
     var p = node._parentNode;
