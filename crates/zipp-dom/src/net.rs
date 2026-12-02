@@ -61,7 +61,7 @@ pub enum Resource {
     Font(Bytes, Option<String>),
     /// A nested `@import` stylesheet was applied in-place; author stylist needs invalidation
     /// and its `@font-face` rules can be checked against document codepoints.
-    StylesheetUpdated(ServoArc<Stylesheet>),
+    StylesheetUpdated(ServoArc<Stylesheet>, String),
     /// Placeholder for requests that complete but produce no usable resource.
     None,
 }
@@ -207,27 +207,60 @@ pub struct ResourceLoadResponse {
 pub struct StylesheetHandler {
     /// The URL this stylesheet was fetched from (used as the base for relative URLs within the CSS).
     pub source_url: Url,
+    /// Optional HTML `media="..."` attribute from the `<link>` element.
+    pub media: Option<String>,
     /// The Stylo shared lock used for stylesheet parsing.
     pub guard: SharedRwLock,
     /// The network provider, needed for fetching nested `@import` rules.
     pub net_provider: Arc<dyn NetProvider>,
 }
 
+/// Decode CSS bytes per CSS Syntax Level 3 §3.2:
+/// 1. BOM (`UTF-8`, `UTF-16LE`, `UTF-16BE`)
+/// 2. Leading `@charset "...";` rule in ASCII bytes
+/// 3. Fallback UTF-8 (lossy — never drops an entire stylesheet over one non-UTF-8 byte).
+pub(crate) fn decode_css_bytes(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+    if let Some((enc, bom_len)) = encoding_rs::Encoding::for_bom(bytes) {
+        let (cow, _) = enc.decode_without_bom_handling(&bytes[bom_len..]);
+        return cow;
+    }
+    // Exact CSS Syntax Level 3 `@charset "<label>";` byte prefix at byte 0.
+    const PREFIX: &[u8] = b"@charset \"";
+    if bytes.starts_with(PREFIX) {
+        let rest = &bytes[PREFIX.len()..bytes.len().min(PREFIX.len() + 64)];
+        if let Some(end) = rest.windows(2).position(|w| w == b"\";") {
+            if let Some(enc) = encoding_rs::Encoding::for_label(&rest[..end]) {
+                // CSS Syntax §3.2: UTF-16 labels in @charset decode as UTF-8.
+                let enc = if enc == encoding_rs::UTF_16LE || enc == encoding_rs::UTF_16BE {
+                    encoding_rs::UTF_8
+                } else {
+                    enc
+                };
+                let (cow, _) = enc.decode_without_bom_handling(bytes);
+                return cow;
+            }
+        }
+    }
+    let (cow, _) = encoding_rs::UTF_8.decode_without_bom_handling(bytes);
+    cow
+}
+
 impl NetHandler for ResourceHandler<StylesheetHandler> {
     fn bytes(self: Box<Self>, resolved_url: String, bytes: Bytes) {
-        let Ok(css) = std::str::from_utf8(&bytes) else {
-            return self.respond(resolved_url, Err(String::from("Invalid UTF8")));
-        };
-
+        let css = decode_css_bytes(&bytes);
+        let effective_url = Url::parse(&resolved_url).unwrap_or_else(|_| self.data.source_url.clone());
+        let url_extra: UrlExtraData = effective_url.into();
+        let media_list = crate::document::parse_media_list(self.data.media.as_deref(), &url_extra);
         let sheet = Stylesheet::from_str(
-            css,
-            self.data.source_url.clone().into(),
+            css.as_ref(),
+            url_extra,
             Origin::Author,
-            ServoArc::new(self.data.guard.wrap(MediaList::empty())),
+            ServoArc::new(self.data.guard.wrap(media_list)),
             self.data.guard.clone(),
             Some(&StylesheetLoader {
                 tx: self.tx.clone(),
                 doc_id: self.doc_id,
+                node_id: self.node_id,
                 net_provider: self.data.net_provider.clone(),
                 shell_provider: self.shell_provider.clone(),
                 import_depth: 0,
@@ -237,7 +270,7 @@ impl NetHandler for ResourceHandler<StylesheetHandler> {
             AllowImportRules::Yes,
         );
 
-        let svg_css = crate::util::extract_svg_css_rules(css);
+        let svg_css = crate::util::extract_svg_css_rules(css.as_ref());
         self.respond(
             resolved_url,
             Ok(Resource::Css(DocumentStyleSheet(ServoArc::new(sheet)), svg_css)),
@@ -259,6 +292,7 @@ const MAX_CSS_IMPORT_DEPTH: u8 = 16;
 pub(crate) struct StylesheetLoader {
     pub(crate) tx: Sender<DocumentEvent>,
     pub(crate) doc_id: usize,
+    pub(crate) node_id: Option<usize>,
     pub(crate) net_provider: Arc<dyn NetProvider>,
     pub(crate) shell_provider: Arc<dyn ShellProvider>,
     pub(crate) import_depth: u8,
@@ -310,7 +344,7 @@ impl ServoStylesheetLoader for StylesheetLoader {
             ResourceHandler::boxed(
                 self.tx.clone(),
                 self.doc_id,
-                None, // node_id
+                self.node_id,
                 self.shell_provider.clone(),
                 NestedStylesheetHandler {
                     url: resolved,
@@ -341,13 +375,14 @@ struct NestedStylesheetHandler {
 
 impl NetHandler for ResourceHandler<NestedStylesheetHandler> {
     fn bytes(self: Box<Self>, resolved_url: String, bytes: Bytes) {
-        let Ok(css) = std::str::from_utf8(&bytes) else {
-            return self.respond(resolved_url, Err(String::from("Invalid UTF8")));
-        };
+        let css = decode_css_bytes(&bytes);
+        let url_extra = Url::parse(&resolved_url)
+            .map(UrlExtraData::from)
+            .unwrap_or_else(|_| UrlExtraData(self.data.url.clone()));
 
         let sheet = ServoArc::new(Stylesheet::from_str(
-            css,
-            UrlExtraData(self.data.url.clone()),
+            css.as_ref(),
+            url_extra,
             Origin::Author,
             self.data.media.clone(),
             self.data.lock.clone(),
@@ -361,7 +396,8 @@ impl NetHandler for ResourceHandler<NestedStylesheetHandler> {
         self.data.import_rule.write_with(&mut guard).stylesheet = ImportSheet::Sheet(sheet.clone());
         drop(guard);
 
-        self.respond(resolved_url, Ok(Resource::StylesheetUpdated(sheet)))
+        let svg_css = crate::util::extract_svg_css_rules(css.as_ref());
+        self.respond(resolved_url, Ok(Resource::StylesheetUpdated(sheet, svg_css)))
     }
 }
 
@@ -511,11 +547,65 @@ pub(crate) struct DocCodepoints {
     has_any_text: bool,
 }
 
+impl Default for DocCodepoints {
+    fn default() -> Self {
+        Self {
+            ascii: [false; 128],
+            non_ascii: HashSet::new(),
+            has_any_text: false,
+        }
+    }
+}
+
 impl DocCodepoints {
+    /// Record all codepoints in `text`; returns `true` iff at least one previously
+    /// unseen codepoint was added.
+    #[inline]
+    pub(crate) fn insert_str(&mut self, text: &str) -> bool {
+        let mut added = false;
+        for ch in text.chars() {
+            let cp = ch as u32;
+            if cp < 128 {
+                if cp >= 0x20 {
+                    let slot = &mut self.ascii[cp as usize];
+                    if !*slot {
+                        *slot = true;
+                        added = true;
+                    }
+                    if !self.has_any_text {
+                        self.has_any_text = true;
+                        added = true;
+                    }
+                }
+            } else {
+                if self.non_ascii.insert(cp) {
+                    added = true;
+                }
+                if !self.has_any_text {
+                    self.has_any_text = true;
+                    added = true;
+                }
+            }
+        }
+        added
+    }
+
+    pub(crate) fn merge_from(&mut self, other: &Self) {
+        if other.has_any_text {
+            self.has_any_text = true;
+        }
+        for i in 0x20..128 {
+            if other.ascii[i] {
+                self.ascii[i] = true;
+            }
+        }
+        for &cp in &other.non_ascii {
+            self.non_ascii.insert(cp);
+        }
+    }
+
     pub(crate) fn from_nodes(nodes: &slab::Slab<crate::Node>) -> Self {
-        let mut ascii = [false; 128];
-        let mut non_ascii = HashSet::new();
-        let mut has_any_text = false;
+        let mut out = Self::default();
         for (_, node) in nodes.iter() {
             match &node.data {
                 crate::NodeData::Text(t) => {
@@ -534,43 +624,17 @@ impl DocCodepoints {
                     if in_non_rendered {
                         continue;
                     }
-                    for ch in t.content.chars() {
-                        let cp = ch as u32;
-                        if cp < 128 {
-                            if cp >= 0x20 {
-                                ascii[cp as usize] = true;
-                                has_any_text = true;
-                            }
-                        } else {
-                            non_ascii.insert(cp);
-                            has_any_text = true;
-                        }
-                    }
+                    out.insert_str(&t.content);
                 }
                 crate::NodeData::Element(el) => {
                     if let Some(ti) = el.text_input_data() {
-                        for ch in ti.editor.raw_text().chars() {
-                            let cp = ch as u32;
-                            if cp < 128 {
-                                if cp >= 0x20 {
-                                    ascii[cp as usize] = true;
-                                    has_any_text = true;
-                                }
-                            } else {
-                                non_ascii.insert(cp);
-                                has_any_text = true;
-                            }
-                        }
+                        out.insert_str(ti.editor.raw_text());
                     }
                 }
                 _ => {}
             }
         }
-        Self {
-            ascii,
-            non_ascii,
-            has_any_text,
-        }
+        out
     }
 
     pub(crate) fn matches_ranges(&self, ranges: &[(u32, u32)]) -> bool {
@@ -660,6 +724,7 @@ pub(crate) fn fetch_font_face_for_nodes(
     read_guard: &SharedRwLockReadGuard,
     seen_fonts: Option<&mut HashSet<(String, Option<String>)>>,
     nodes: &slab::Slab<crate::Node>,
+    seen_codepoints: &mut DocCodepoints,
     deferred: Option<&mut Vec<DeferredFontFace>>,
 ) -> bool {
     let has_font_face = sheet
@@ -671,6 +736,7 @@ pub(crate) fn fetch_font_face_for_nodes(
         return false;
     }
     let codepoints = DocCodepoints::from_nodes(nodes);
+    seen_codepoints.merge_from(&codepoints);
     fetch_font_face(
         tx,
         doc_id,
@@ -680,7 +746,7 @@ pub(crate) fn fetch_font_face_for_nodes(
         shell_provider,
         read_guard,
         seen_fonts,
-        Some(&codepoints),
+        Some(seen_codepoints),
         deferred,
     );
     true
@@ -1047,5 +1113,22 @@ mod tests {
         // Once Cyrillic text appears, Cyrillic range matches
         cp.non_ascii.insert('П' as u32);
         assert!(cp.matches_ranges(&[(0x0400, 0x045F)]));
+    }
+
+    #[test]
+    fn round3_decode_css_bytes_handles_charset_bom_and_invalid_utf8() {
+        // @charset "windows-1252"; decodes 0xE9 -> 'é'
+        let css = b"@charset \"windows-1252\";\n.a::after { content: \"caf\xe9\"; }";
+        let decoded = decode_css_bytes(css);
+        assert!(decoded.contains("café"), "got: {decoded}");
+
+        // UTF-8 BOM is stripped
+        let bom_css = b"\xEF\xBB\xBFbody { color: red; }";
+        assert_eq!(decode_css_bytes(bom_css), "body { color: red; }");
+
+        // Invalid UTF-8 bytes never drop the entire stylesheet
+        let bad_css = b"/* \xff\xfe */ .ok { display: flex; }";
+        let lossy = decode_css_bytes(bad_css);
+        assert!(lossy.contains(".ok { display: flex; }"), "got: {lossy}");
     }
 }

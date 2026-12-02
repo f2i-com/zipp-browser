@@ -31,7 +31,7 @@ use std::task::Waker;
 use std::time::Instant;
 use winit::event::{ButtonSource, ElementState, MouseButton};
 use winit::event_loop::ActiveEventLoop;
-use winit::window::{Theme, WindowAttributes, WindowId};
+use winit::window::{CursorGrabMode, Theme, WindowAttributes, WindowId};
 use winit::{event::Modifiers, event::WindowEvent, keyboard::KeyCode, window::Window};
 
 #[cfg(feature = "accessibility")]
@@ -84,6 +84,12 @@ pub struct View<Rend: WindowRenderer> {
     pub keyboard_modifiers: Modifiers,
     pub buttons: MouseEventButtons,
     pub pointer_pos: PhysicalPosition<f64>,
+    /// Previous logical pointer position (for unlocked `movementX`/`movementY` deltas).
+    last_pointer_logical: Option<(f32, f32)>,
+    /// Shared with [`WindowShellProvider`]: true while OS pointer lock is active.
+    pub pointer_locked: Arc<AtomicBool>,
+    /// Whether this OS window currently has input focus.
+    pub is_focused: bool,
     pub animation_timer: Option<Instant>,
     pub is_visible: bool,
     pub safe_area_insets: PhysicalInsets<u32>,
@@ -105,6 +111,10 @@ pub struct View<Rend: WindowRenderer> {
     pending_pointer_move: Option<PointerEvent>,
     /// Coalesced wheel scroll delta waiting to be flushed before paint/interaction.
     pending_wheel: Option<WheelEvent>,
+    /// True when `flush_pending_input` delivered queued pointer/wheel input during
+    /// `redraw()` so `about_to_wait()` still runs document tasks (e.g. React
+    /// `IntersectionObserver` commits triggered by scrolling).
+    had_input_since_tasks: bool,
 
     #[cfg(feature = "accessibility")]
     /// Accessibility adapter for `accesskit`.
@@ -165,10 +175,12 @@ where
         // Create shell provider
         let needs_resolve = Arc::new(AtomicBool::new(true));
         let needs_paint = Arc::new(AtomicBool::new(true));
+        let pointer_locked = Arc::new(AtomicBool::new(false));
         let shell_provider = WindowShellProvider::with_flags(
             winit_window.clone(),
             needs_resolve.clone(),
             needs_paint.clone(),
+            pointer_locked.clone(),
         );
 
         let mut doc = config.doc;
@@ -213,7 +225,11 @@ where
             last_viewport_scroll: (f64::NAN, f64::NAN),
             pending_pointer_move: None,
             pending_wheel: None,
+            had_input_since_tasks: false,
             pointer_pos: Default::default(),
+            last_pointer_logical: None,
+            pointer_locked,
+            is_focused: winit_window.has_focus(),
             is_visible: winit_window.is_visible().unwrap_or(true),
             #[cfg(feature = "accessibility")]
             accessibility,
@@ -224,6 +240,11 @@ where
     }
 
     pub fn replace_document(&mut self, new_doc: Box<dyn Document>, retain_scroll_position: bool) {
+        if self.pointer_locked.swap(false, Ordering::AcqRel) {
+            let _ = self.window.set_cursor_grab(CursorGrabMode::None);
+            self.window.set_cursor_visible(true);
+            self.pending_pointer_move = None;
+        }
         let inner = self.doc.inner();
         let scroll = inner.viewport_scroll();
         let viewport = inner.viewport().clone();
@@ -254,6 +275,52 @@ where
 
         if retain_scroll_position {
             self.doc.inner_mut().set_viewport_scroll(scroll);
+        }
+    }
+
+    #[inline]
+    pub fn is_pointer_locked(&self) -> bool {
+        self.pointer_locked.load(Ordering::Acquire)
+    }
+
+    /// Release OS cursor lock, show the cursor, and inform the active document.
+    pub fn release_pointer_lock(&mut self) {
+        if self.pointer_locked.swap(false, Ordering::AcqRel) {
+            let _ = self.window.set_cursor_grab(CursorGrabMode::None);
+            self.window.set_cursor_visible(true);
+            self.pending_pointer_move = None;
+            self.last_pointer_logical = None;
+            self.doc.handle_ui_event(UiEvent::PointerLockLost);
+            self.request_redraw();
+        }
+    }
+
+    /// Accumulate raw OS mouse motion deltas (`DeviceEvent::PointerMotion`) while
+    /// pointer lock is active so camera look stays smooth across high-Hz mice.
+    pub fn handle_raw_pointer_motion(&mut self, dx: f64, dy: f64) {
+        self.last_pointer_logical = None;
+        let dx = if dx.is_finite() { dx as f32 } else { 0.0 };
+        let dy = if dy.is_finite() { dy as f32 } else { 0.0 };
+        if dx == 0.0 && dy == 0.0 {
+            return;
+        }
+        if let Some(prev) = self.pending_pointer_move.as_mut() {
+            prev.movement_x += dx;
+            prev.movement_y += dy;
+            prev.buttons = self.buttons;
+            prev.mods = winit_modifiers_to_kbt_modifiers(self.keyboard_modifiers.state());
+        } else {
+            self.pending_pointer_move = Some(PointerEvent {
+                id: PointerId::Mouse,
+                is_primary: true,
+                coords: self.pointer_coords(self.pointer_pos),
+                button: Default::default(),
+                buttons: self.buttons,
+                mods: winit_modifiers_to_kbt_modifiers(self.keyboard_modifiers.state()),
+                details: PointerDetails::default(),
+                movement_x: dx,
+                movement_y: dy,
+            });
         }
     }
 
@@ -400,7 +467,15 @@ where
             self.request_paint_only();
             flushed = true;
         }
+        if flushed {
+            self.had_input_since_tasks = true;
+        }
         flushed
+    }
+
+    /// Take whether queued pointer/wheel input was flushed since the last task pass.
+    pub fn take_had_input_since_tasks(&mut self) -> bool {
+        std::mem::replace(&mut self.had_input_since_tasks, false)
     }
 
     pub fn redraw(&mut self) {
@@ -663,6 +738,13 @@ where
             WindowEvent::KeyboardInput { event, .. } => {
 
                 if let PhysicalKey::Code(key_code) = event.physical_key && event.state.is_pressed() {
+                        // Escape exits active OS Pointer Lock (matching Chrome/Firefox:
+                        // consumes the unlock Escape so the game detects unlock via
+                        // `pointerlockchange` without double-toggling pause).
+                        if key_code == KeyCode::Escape && self.is_pointer_locked() {
+                            self.release_pointer_lock();
+                            return;
+                        }
                         let ctrl = self.keyboard_modifiers.state().control_key();
                         let meta = self.keyboard_modifiers.state().meta_key();
                         let alt = self.keyboard_modifiers.state().alt_key();
@@ -670,8 +752,10 @@ where
                         // A kiosk's or an app's page is the whole program:
                         // the keys of a browser around it are its own (Ctrl+R
                         // in vim, in a terminal on ZIPP OS, reloaded the
-                        // desktop and every window with it).
-                        let browser = crate::browser_keys();
+                        // desktop and every window with it). Also suppress
+                        // browser shortcuts (like Ctrl+W crouch+forward!) while
+                        // pointer lock is active in a game.
+                        let browser = crate::browser_keys() && !self.is_pointer_locked();
 
                         // History, reload and cache clear, as in any browser.
                         // Consumed here: the page does not also see them.
@@ -794,26 +878,56 @@ where
                 self.doc.handle_ui_event(event);
             }
             WindowEvent::PointerEntered { /*device_id*/.. } => {}
-            WindowEvent::PointerLeft { /*device_id*/.. } => {}
+            WindowEvent::PointerLeft { /*device_id*/.. } => {
+                self.last_pointer_logical = None;
+            }
             WindowEvent::PointerMoved { position, source, primary, .. } => {
+                // While pointer lock is active, OS cursor warping emits synthetic
+                // PointerMoved events; relative motion comes cleanly from
+                // `DeviceEvent::PointerMotion` instead.
+                if self.is_pointer_locked() {
+                    return;
+                }
                 self.pointer_pos = position;
-                let event = PointerEvent {
-                    id: pointer_source_to_dom(&source),
-                    is_primary: primary,
-                    coords: self.pointer_coords(position),
-                    button: Default::default(),
-                    buttons: self.buttons,
-                    mods: winit_modifiers_to_kbt_modifiers(self.keyboard_modifiers.state()),
-                    details: pointer_source_to_dom_details(&source)
+                let coords = self.pointer_coords(position);
+                let (dx, dy) = match self.last_pointer_logical {
+                    Some((lx, ly)) => (coords.screen_x - lx, coords.screen_y - ly),
+                    None => (0.0, 0.0),
                 };
-                // Coalesce rapid OS pointer packets (125-1000Hz) and flush once per
-                // event-loop turn (`about_to_wait`) or before clicks/keys/redraws.
-                self.pending_pointer_move = Some(event);
+                self.last_pointer_logical = Some((coords.screen_x, coords.screen_y));
+                let mods = winit_modifiers_to_kbt_modifiers(self.keyboard_modifiers.state());
+                let details = pointer_source_to_dom_details(&source);
+                let id = pointer_source_to_dom(&source);
+                // Coalesce rapid OS pointer packets (125-1000Hz) while accumulating
+                // `movement_x`/`movement_y` so drag-to-look never loses deltas.
+                if let Some(prev) = self.pending_pointer_move.as_mut()
+                    && prev.id == id
+                    && prev.is_primary == primary
+                {
+                    prev.coords = coords;
+                    prev.buttons = self.buttons;
+                    prev.mods = mods;
+                    prev.details = details;
+                    prev.movement_x += dx;
+                    prev.movement_y += dy;
+                } else {
+                    self.pending_pointer_move = Some(PointerEvent {
+                        id,
+                        is_primary: primary,
+                        coords,
+                        button: Default::default(),
+                        buttons: self.buttons,
+                        mods,
+                        details,
+                        movement_x: dx,
+                        movement_y: dy,
+                    });
+                }
             }
             WindowEvent::PointerButton { button, state, primary, position, .. } => {
                 self.flush_pending_input();
                 // The mouse's own back/forward buttons.
-                if crate::browser_keys() && state == ElementState::Pressed {
+                if crate::browser_keys() && !self.is_pointer_locked() && state == ElementState::Pressed {
                     let command = match &button {
                         ButtonSource::Mouse(MouseButton::Back) => Some("back"),
                         ButtonSource::Mouse(MouseButton::Forward) => Some("forward"),
@@ -825,8 +939,11 @@ where
                     }
                 }
                 let id = button_source_to_dom(&button);
-                let coords = self.pointer_coords(position);
-                self.pointer_pos = position;
+                let effective_pos = if self.is_pointer_locked() { self.pointer_pos } else { position };
+                let coords = self.pointer_coords(effective_pos);
+                if !self.is_pointer_locked() {
+                    self.pointer_pos = position;
+                }
                 let button = match &button {
                     ButtonSource::Mouse(mouse_button) => match mouse_button {
                         MouseButton::Left => MouseEventButton::Main,
@@ -855,7 +972,9 @@ where
                         button: Default::default(),
                         buttons: self.buttons,
                         mods: winit_modifiers_to_kbt_modifiers(self.keyboard_modifiers.state()),
-                        details: PointerDetails::default()
+                        details: PointerDetails::default(),
+                        movement_x: 0.0,
+                        movement_y: 0.0,
                     });
                     self.doc.handle_ui_event(event);
                 }
@@ -870,6 +989,8 @@ where
 
                     // TODO: details for pointer up/down events
                     details: PointerDetails::default(),
+                    movement_x: 0.0,
+                    movement_y: 0.0,
                 };
 
                 let event = match state {
@@ -955,7 +1076,15 @@ where
                     });
                 }
             }
-            WindowEvent::Focused(_) => {}
+            WindowEvent::Focused(focused) => {
+                self.is_focused = focused;
+                if !focused {
+                    self.buttons = MouseEventButtons::None;
+                    self.last_pointer_logical = None;
+                    self.release_pointer_lock();
+                    self.doc.handle_ui_event(UiEvent::WindowBlur);
+                }
+            }
             WindowEvent::TouchpadPressure { .. } => {}
             WindowEvent::PinchGesture { .. } => {},
             WindowEvent::PanGesture { .. } => {},

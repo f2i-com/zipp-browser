@@ -45,8 +45,8 @@ pub fn resolve_2d_transform(
     let translate = match &box_styles.translate {
         Translate::None => None,
         Translate::Translate(x, y, _z) => Some(Vec2 {
-            x: x.resolve(reference_box.width()).px() as f64,
-            y: y.resolve(reference_box.height()).px() as f64,
+            x: x.resolve(reference_box.width()).px() as f64 * scale,
+            y: y.resolve(reference_box.height()).px() as f64 * scale,
         }),
     };
 
@@ -119,11 +119,13 @@ pub fn resolve_2d_transform(
         x: transform_origin
             .horizontal
             .resolve(reference_box.width())
-            .px() as f64,
+            .px() as f64
+            * scale,
         y: transform_origin
             .vertical
             .resolve(reference_box.height())
-            .px() as f64,
+            .px() as f64
+            * scale,
     });
 
     // CSS Transforms Level 2 CTM order:

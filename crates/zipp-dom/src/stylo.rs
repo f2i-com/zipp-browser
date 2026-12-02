@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 use crate::layout::damage::compute_layout_damage;
 use crate::node::Node;
 use crate::node::NodeData;
-use markup5ever::{LocalName, LocalNameStaticSet, Namespace, NamespaceStaticSet, local_name};
+use markup5ever::{LocalName, LocalNameStaticSet, Namespace, NamespaceStaticSet, local_name, ns};
 use selectors::bloom::BLOOM_HASH_MASK;
 use selectors::{
     Element, OpaqueElement,
@@ -86,6 +86,9 @@ impl crate::document::BaseDocument {
         self.focus_node_id = None;
         self.active_node_id = None;
         self.mousedown_node_id = None;
+        if self.pointer_lock_node_id.take().is_some() {
+            self.shell_provider.set_pointer_lock(false);
+        }
         self.changed_nodes.clear();
     }
 
@@ -113,11 +116,15 @@ impl crate::document::BaseDocument {
             .flush(&guards)
             .process_style(root, Some(&self.snapshots));
 
-        // Mark actively animating nodes as dirty (skipping dropped or finished nodes).
+        // Mark actively animating nodes as dirty (skipping dropped or finished nodes)
+        // and sync `NodeFlags::HAS_ANIMATIONS` so static elements skip lock contention.
         let mut sets = self.animations.sets.write();
         sets.retain(|key, _| self.nodes.contains(key.node.id()));
         for (key, set) in sets.iter_mut() {
             let node_id = key.node.id();
+            if let Some(node) = self.nodes.get_mut(node_id) {
+                node.flags.insert(crate::node::NodeFlags::HAS_ANIMATIONS);
+            }
             let was_active = set.needs_animation_ticks();
 
             for animation in set.animations.iter_mut() {
@@ -189,7 +196,8 @@ impl crate::document::BaseDocument {
         self.snapshots.clear();
 
         let mut sets = self.animations.sets.write();
-        for set in sets.values_mut() {
+        let mut removed_anim_nodes = Vec::new();
+        for (key, set) in sets.iter_mut() {
             set.clear_canceled_animations();
             for animation in set.animations.iter_mut() {
                 animation.is_new = false;
@@ -197,8 +205,21 @@ impl crate::document::BaseDocument {
             for transition in set.transitions.iter_mut() {
                 transition.is_new = false;
             }
+            if set.is_empty() {
+                removed_anim_nodes.push(key.node.id());
+            } else if let Some(node) = self.nodes.get_mut(key.node.id()) {
+                node.flags.insert(crate::node::NodeFlags::HAS_ANIMATIONS);
+            }
         }
         sets.retain(|_, state| !state.is_empty());
+        for node_id in removed_anim_nodes {
+            let still_has = sets.keys().any(|k| k.node.id() == node_id);
+            if !still_has
+                && let Some(node) = self.nodes.get_mut(node_id)
+            {
+                node.flags.remove(crate::node::NodeFlags::HAS_ANIMATIONS);
+            }
+        }
         self.has_active_animations = sets.values().any(|state| state.needs_animation_ticks());
 
         // Maybe run garbage collection. Stylo has internal to determine whether to run or not.
@@ -434,7 +455,7 @@ impl selectors::Element for DomNode<'_> {
 
 #[inline]
     fn is_html_element_in_html_document(&self) -> bool {
-        true // self.has_namespace(ns!(html))
+        self.has_namespace(&ns!(html))
     }
 
 #[inline]
@@ -532,7 +553,7 @@ impl selectors::Element for DomNode<'_> {
         pseudo_class: &<Self::Impl as selectors::SelectorImpl>::NonTSPseudoClass,
         _context: &mut MatchingContext<Self::Impl>,
     ) -> bool {
-        match *pseudo_class {
+        match pseudo_class {
             NonTSPseudoClass::Active => self.element_state.contains(ElementState::ACTIVE),
             NonTSPseudoClass::AnyLink => self
                 .data
@@ -549,16 +570,53 @@ impl selectors::Element for DomNode<'_> {
                 .unwrap_or(false),
             NonTSPseudoClass::Valid => false,
             NonTSPseudoClass::Invalid => false,
-            NonTSPseudoClass::Defined => false,
+            NonTSPseudoClass::Defined => self
+                .data
+                .downcast_element()
+                .map(|elem| {
+                    // Standard HTML/SVG elements (no hyphen) are always defined;
+                    // custom elements default to defined unless explicitly marked.
+                    !elem.name.local.contains('-')
+                        || elem
+                            .attr(markup5ever::LocalName::from("data-zipp-undefined"))
+                            .is_none()
+                })
+                .unwrap_or(true),
             NonTSPseudoClass::Disabled => self.element_state.contains(ElementState::DISABLED),
             NonTSPseudoClass::Enabled => self.element_state.contains(ElementState::ENABLED),
             NonTSPseudoClass::Focus => self.element_state.contains(ElementState::FOCUS),
-            NonTSPseudoClass::FocusWithin => false,
-            NonTSPseudoClass::FocusVisible => false,
+            NonTSPseudoClass::FocusWithin => {
+                self.element_state.contains(ElementState::FOCUS_WITHIN)
+                    || self.element_state.contains(ElementState::FOCUS)
+            }
+            NonTSPseudoClass::FocusVisible => {
+                self.element_state.contains(ElementState::FOCUSRING)
+                    || self.element_state.contains(ElementState::FOCUS)
+            }
             NonTSPseudoClass::Fullscreen => false,
             NonTSPseudoClass::Hover => self.element_state.contains(ElementState::HOVER),
-            NonTSPseudoClass::Indeterminate => false,
-            NonTSPseudoClass::Lang(_) => false,
+            NonTSPseudoClass::Indeterminate => self.element_state.contains(ElementState::INDETERMINATE),
+            NonTSPseudoClass::Lang(lang_arg) => {
+                // CSS Selectors 4: walk nearest ancestor (including self) with a `lang` attribute.
+                let target: &str = lang_arg;
+                let mut cur: Option<&Node> = Some(self);
+                let mut found = false;
+                while let Some(n) = cur {
+                    if let Some(elem) = n.data.downcast_element() {
+                        if let Some(val) = elem.attr(local_name!("lang")) {
+                            let v = val.trim();
+                            found = v.eq_ignore_ascii_case(target)
+                                || (v.len() > target.len()
+                                    && v.get(..target.len())
+                                        .is_some_and(|p| p.eq_ignore_ascii_case(target))
+                                    && v.as_bytes().get(target.len()) == Some(&b'-'));
+                            break;
+                        }
+                    }
+                    cur = n.parent_node();
+                }
+                found
+            }
             NonTSPseudoClass::CustomState(_) => false,
             NonTSPseudoClass::Link => self
                 .data
@@ -568,22 +626,111 @@ impl selectors::Element for DomNode<'_> {
                         && elem.attr(local_name!("href")).is_some()
                 })
                 .unwrap_or(false),
-            NonTSPseudoClass::PlaceholderShown => false,
-            NonTSPseudoClass::ReadWrite => false,
-            NonTSPseudoClass::ReadOnly => false,
-            NonTSPseudoClass::ServoNonZeroBorder => false,
-            NonTSPseudoClass::Target => false,
+            NonTSPseudoClass::PlaceholderShown => self
+                .data
+                .downcast_element()
+                .map(|elem| {
+                    let is_text_ctrl = elem.name.local == local_name!("textarea")
+                        || (elem.name.local == local_name!("input")
+                            && !matches!(
+                                elem.attr(local_name!("type")),
+                                Some("checkbox" | "radio" | "submit" | "reset" | "button" | "hidden" | "file" | "range" | "color" | "image")
+                            ));
+                    if !is_text_ctrl {
+                        return false;
+                    }
+                    let has_placeholder = elem
+                        .attr(local_name!("placeholder"))
+                        .is_some_and(|p| !p.is_empty());
+                    if !has_placeholder {
+                        return false;
+                    }
+                    if let Some(ti) = elem.text_input_data() {
+                        ti.editor.raw_text().is_empty()
+                    } else {
+                        elem.attr(local_name!("value")).is_none_or(|v| v.is_empty())
+                    }
+                })
+                .unwrap_or(false),
+            NonTSPseudoClass::ReadWrite => self
+                .data
+                .downcast_element()
+                .map(|elem| {
+                    if let Some(ce) = elem.attr(local_name!("contenteditable")) {
+                        return !ce.eq_ignore_ascii_case("false");
+                    }
+                    let editable_ctrl = elem.name.local == local_name!("textarea")
+                        || (elem.name.local == local_name!("input")
+                            && !matches!(
+                                elem.attr(local_name!("type")),
+                                Some("checkbox" | "radio" | "submit" | "reset" | "button" | "hidden" | "file" | "range" | "color" | "image")
+                            ));
+                    editable_ctrl
+                        && elem.attr(local_name!("readonly")).is_none()
+                        && elem.attr(local_name!("disabled")).is_none()
+                })
+                .unwrap_or(false),
+            NonTSPseudoClass::ReadOnly => self
+                .data
+                .downcast_element()
+                .map(|elem| {
+                    if let Some(ce) = elem.attr(local_name!("contenteditable")) {
+                        return ce.eq_ignore_ascii_case("false");
+                    }
+                    let editable_ctrl = elem.name.local == local_name!("textarea")
+                        || (elem.name.local == local_name!("input")
+                            && !matches!(
+                                elem.attr(local_name!("type")),
+                                Some("checkbox" | "radio" | "submit" | "reset" | "button" | "hidden" | "file" | "range" | "color" | "image")
+                            ));
+                    !(editable_ctrl
+                        && elem.attr(local_name!("readonly")).is_none()
+                        && elem.attr(local_name!("disabled")).is_none())
+                })
+                .unwrap_or(true),
+            NonTSPseudoClass::ServoNonZeroBorder => self
+                .data
+                .downcast_element()
+                .and_then(|el| el.attr(local_name!("border")))
+                .is_some_and(|b| b.trim().is_empty() || b.trim().parse::<f32>().unwrap_or(1.0) > 0.0),
+            NonTSPseudoClass::Target => self.element_state.contains(ElementState::URLTARGET),
             NonTSPseudoClass::Visited => false,
             NonTSPseudoClass::Autofill => false,
             NonTSPseudoClass::Default => false,
 
             NonTSPseudoClass::InRange => false,
             NonTSPseudoClass::Modal => false,
-            NonTSPseudoClass::Open => false,
-            NonTSPseudoClass::Optional => false,
+            NonTSPseudoClass::Open => self
+                .data
+                .downcast_element()
+                .map(|elem| {
+                    (elem.name.local == local_name!("details")
+                        || elem.name.local == local_name!("dialog"))
+                        && elem.attr(local_name!("open")).is_some()
+                })
+                .unwrap_or(false),
+            NonTSPseudoClass::Optional => self
+                .data
+                .downcast_element()
+                .map(|elem| {
+                    matches!(
+                        elem.name.local,
+                        local_name!("input") | local_name!("select") | local_name!("textarea")
+                    ) && elem.attr(local_name!("required")).is_none()
+                })
+                .unwrap_or(false),
             NonTSPseudoClass::OutOfRange => false,
             NonTSPseudoClass::PopoverOpen => false,
-            NonTSPseudoClass::Required => false,
+            NonTSPseudoClass::Required => self
+                .data
+                .downcast_element()
+                .map(|elem| {
+                    matches!(
+                        elem.name.local,
+                        local_name!("input") | local_name!("select") | local_name!("textarea")
+                    ) && elem.attr(local_name!("required")).is_some()
+                })
+                .unwrap_or(false),
             NonTSPseudoClass::UserInvalid => false,
             NonTSPseudoClass::UserValid => false,
             NonTSPseudoClass::MozMeterOptimum => false,
@@ -742,7 +889,7 @@ impl<'a> TElement for DomNode<'a> {
     // need to check the namespace
 #[inline]
     fn is_svg_element(&self) -> bool {
-        false
+        self.has_namespace(&ns!(svg))
     }
 
 #[inline]
@@ -756,7 +903,75 @@ impl<'a> TElement for DomNode<'a> {
 
 #[inline]
     fn state(&self) -> ElementState {
-        self.element_state
+        let mut state = self.element_state;
+        if let Some(elem) = self.data.downcast_element() {
+            let local = &elem.name.local;
+            let has_attrs = !elem.attrs.is_empty();
+            if has_attrs
+                && (*local == local_name!("details") || *local == local_name!("dialog"))
+                && elem.attr(local_name!("open")).is_some()
+            {
+                state.insert(ElementState::OPEN);
+            }
+            if matches!(
+                *local,
+                local_name!("input") | local_name!("select") | local_name!("textarea")
+            ) {
+                if has_attrs && elem.attr(local_name!("required")).is_some() {
+                    state.insert(ElementState::REQUIRED);
+                } else {
+                    state.insert(ElementState::OPTIONAL_);
+                }
+            }
+            let is_text_ctrl = *local == local_name!("textarea")
+                || (*local == local_name!("input")
+                    && (!has_attrs
+                        || !matches!(
+                            elem.attr(local_name!("type")),
+                            Some(
+                                "checkbox"
+                                    | "radio"
+                                    | "submit"
+                                    | "reset"
+                                    | "button"
+                                    | "hidden"
+                                    | "file"
+                                    | "range"
+                                    | "color"
+                                    | "image"
+                            )
+                        )));
+            let is_rw = if has_attrs
+                && let Some(ce) = elem.attr(local_name!("contenteditable"))
+            {
+                !ce.eq_ignore_ascii_case("false")
+            } else {
+                is_text_ctrl
+                    && (!has_attrs
+                        || (elem.attr(local_name!("readonly")).is_none()
+                            && elem.attr(local_name!("disabled")).is_none()))
+            };
+            if is_rw {
+                state.insert(ElementState::READWRITE);
+            } else {
+                state.insert(ElementState::READONLY);
+            }
+            if is_text_ctrl
+                && elem
+                    .attr(local_name!("placeholder"))
+                    .is_some_and(|p| !p.is_empty())
+            {
+                let empty = if let Some(ti) = elem.text_input_data() {
+                    ti.editor.raw_text().is_empty()
+                } else {
+                    elem.attr(local_name!("value")).is_none_or(|v| v.is_empty())
+                };
+                if empty {
+                    state.insert(ElementState::PLACEHOLDER_SHOWN);
+                }
+            }
+        }
+        state
     }
 
 #[inline]
@@ -793,7 +1008,7 @@ impl<'a> TElement for DomNode<'a> {
     {
         if let Some(attrs) = self.data.attrs() {
             for attr in attrs.iter() {
-                callback(&GenericAtomIdent(attr.name.local.clone()));
+                callback(GenericAtomIdent::cast(&attr.name.local));
             }
         }
     }
@@ -868,7 +1083,7 @@ impl<'a> TElement for DomNode<'a> {
 
 #[inline]
     fn may_have_animations(&self) -> bool {
-        true
+        self.flags.has_animations()
     }
 
 #[inline]
@@ -1111,6 +1326,38 @@ impl<'a> TElement for DomNode<'a> {
                 use style::values::specified::Display;
                 push_style(PropertyDeclaration::Display(Display::None));
             }
+
+            if *name == local_name!("dir") {
+                use style::properties::longhands::direction::SpecifiedValue as StyloDir;
+                if value.eq_ignore_ascii_case("rtl") {
+                    push_style(PropertyDeclaration::Direction(StyloDir::Rtl));
+                } else if value.eq_ignore_ascii_case("ltr") {
+                    push_style(PropertyDeclaration::Direction(StyloDir::Ltr));
+                }
+            }
+
+            // HTML `<table border="1">` / `<table border>` presentational hint
+            if *name == local_name!("border") && *tag == local_name!("table") {
+                use style::values::specified::border::BorderSideWidth;
+                let trimmed = value.trim();
+                let px = if trimmed.is_empty() {
+                    1.0
+                } else {
+                    trimmed.parse::<f32>().unwrap_or(0.0).max(0.0)
+                };
+                if px > 0.0 {
+                    let w = BorderSideWidth::from_px(px);
+                    push_style(PropertyDeclaration::BorderTopWidth(w.clone()));
+                    push_style(PropertyDeclaration::BorderRightWidth(w.clone()));
+                    push_style(PropertyDeclaration::BorderBottomWidth(w.clone()));
+                    push_style(PropertyDeclaration::BorderLeftWidth(w));
+                    use style::values::specified::BorderStyle;
+                    push_style(PropertyDeclaration::BorderTopStyle(BorderStyle::Outset));
+                    push_style(PropertyDeclaration::BorderRightStyle(BorderStyle::Outset));
+                    push_style(PropertyDeclaration::BorderBottomStyle(BorderStyle::Outset));
+                    push_style(PropertyDeclaration::BorderLeftStyle(BorderStyle::Outset));
+                }
+            }
         }
     }
 
@@ -1129,9 +1376,14 @@ impl<'a> TElement for DomNode<'a> {
         &self,
         display: &style::values::specified::Display,
     ) -> euclid::default::Size2D<Option<app_units::Au>> {
-        // Size containment does not apply to an inline box, nor to one that
-        // generates no box: such an element is no size container.
-        if display.is_none() || display.is_contents() || display.outside() == style::values::specified::box_::DisplayOutside::Inline {
+        // Size containment does not apply to a non-atomic inline box (`display: inline`),
+        // nor to one that generates no box. Atomic inline containers (`inline-block`,
+        // `inline-flex`, `inline-grid`) DO qualify as size containers per CSS Containment 3.
+        if display.is_none()
+            || display.is_contents()
+            || (display.outside() == style::values::specified::box_::DisplayOutside::Inline
+                && display.inside() == style::values::specified::box_::DisplayInside::Flow)
+        {
             return Default::default();
         }
         // Recorded after each layout (`update_container_sizes`).

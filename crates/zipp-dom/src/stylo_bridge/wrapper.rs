@@ -168,6 +168,11 @@ impl<T: Deref<Target = ComputedValues>> taffy::BlockContainerStyle for TaffyStyl
     fn text_align(&self) -> taffy::TextAlign {
         convert::text_align(self.0.clone_text_align())
     }
+
+    #[inline]
+    fn establishes_bfc(&self) -> bool {
+        convert::establishes_bfc(&self.0)
+    }
 }
 
 // BlockItemStyle impl
@@ -176,6 +181,11 @@ impl<T: Deref<Target = ComputedValues>> taffy::BlockItemStyle for TaffyStyloStyl
     #[inline]
     fn is_table(&self) -> bool {
         convert::is_table(self.0.clone_display())
+    }
+
+    #[inline]
+    fn establishes_bfc(&self) -> bool {
+        convert::establishes_bfc(&self.0)
     }
 
     #[inline]

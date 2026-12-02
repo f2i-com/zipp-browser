@@ -27,6 +27,9 @@ where
         Some(data) => data,
         None => return false,
     };
+    if !data.has_styles() {
+        return false;
+    }
 
     if data.hint.will_recascade_subtree() {
         debug!("invalidate_recursively: {:?} was already invalid", element);

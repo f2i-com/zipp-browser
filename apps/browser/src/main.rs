@@ -96,10 +96,26 @@ fn read_response_capped(
     label: &str,
 ) -> Result<Vec<u8>, String> {
     use std::io::Read as _;
-    if resp.content_length().is_some_and(|len| len > max_bytes as u64) {
+    // 204 No Content and 304 Not Modified must not carry a message body (RFC 9110);
+    // reading them through reqwest's auto-decompression can otherwise error out when
+    // CDNs like Azure Front Door attach Content-Encoding headers to empty 204 replies.
+    if resp.status() == reqwest::StatusCode::NO_CONTENT
+        || resp.status() == reqwest::StatusCode::NOT_MODIFIED
+    {
+        return Ok(Vec::new());
+    }
+    let cl = resp.content_length();
+    if cl == Some(0) {
+        return Ok(Vec::new());
+    }
+    if cl.is_some_and(|len| len > max_bytes as u64) {
         return Err(format!("Error: {label}: response exceeds {} MiB limit", max_bytes / (1024 * 1024)));
     }
-    let mut bytes = Vec::new();
+    let cap = cl
+        .unwrap_or(0)
+        .min(max_bytes as u64)
+        .min(16 * 1024 * 1024) as usize;
+    let mut bytes = Vec::with_capacity(cap);
     resp.take((max_bytes as u64).saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|e| format!("Error: reading {label}: {e}"))?;
@@ -109,63 +125,177 @@ fn read_response_capped(
     Ok(bytes)
 }
 
+type PageCacheEntry = (u64, u64, std::time::Instant, String, String);
+type FetchBodyEntry = (u64, u64, String, Arc<Vec<u8>>);
+
 lazy_static::lazy_static! {
     /// The URL of the page currently loaded, so a relative `window.open` or
     /// `location.assign` from the page can be resolved against it.
     static ref CURRENT_URL: Mutex<String> = Mutex::new(String::new());
     /// Pages as fetched, before their JS runs, tagged with the cookie jar
-    /// generation and post-redirect final URL at fetch time so any login/logout/cookie
-    /// change automatically invalidates stale HTML snapshots. Bounded to 24 entries.
-    static ref PAGE_CACHE: Mutex<HashMap<String, (u64, String, String)>> = Mutex::new(HashMap::new());
-    /// Shared blocking HTTP clients -- unified across desktop, mobile, and
+    /// generation, active User-Agent tag, timestamp (60s TTL), and post-redirect
+    /// final URL so login/logout, UA switches, and stale snapshots never collide.
+    static ref PAGE_CACHE: Mutex<HashMap<String, PageCacheEntry>> =
+        Mutex::new(HashMap::new());
+    /// Shared blocking HTTP client -- unified across desktop, mobile, and
     /// custom User-Agent modes so warm HTTP/2 connections are never split across
     /// per-UA pools. The active `User-Agent` header is attached dynamically per
     /// request via [`active_user_agent()`].
-    static ref ANONYMOUS_CLIENT: reqwest::blocking::Client = reqwest::blocking::Client::builder()
-        .redirect(reqwest::redirect::Policy::limited(10))
-        .connect_timeout(std::time::Duration::from_secs(15))
-        .timeout(std::time::Duration::from_secs(60))
-        .tcp_nodelay(true)
-        .tcp_keepalive(Some(std::time::Duration::from_secs(60)))
-        .http2_adaptive_window(true)
-        .pool_max_idle_per_host(16)
-        .pool_idle_timeout(std::time::Duration::from_secs(90))
-        .danger_accept_invalid_certs(accept_invalid_certs())
-        .build()
-        .expect("http client");
     static ref HTTP_CLIENT: reqwest::blocking::Client = reqwest::blocking::Client::builder()
-        .redirect(reqwest::redirect::Policy::limited(10))
+        .redirect(reqwest::redirect::Policy::limited(20))
         .connect_timeout(std::time::Duration::from_secs(15))
         .timeout(std::time::Duration::from_secs(60))
         .tcp_nodelay(true)
         .tcp_keepalive(Some(std::time::Duration::from_secs(60)))
         .http2_adaptive_window(true)
+        .tcp_keepalive_interval(Some(std::time::Duration::from_secs(30)))
         .pool_max_idle_per_host(16)
         .pool_idle_timeout(std::time::Duration::from_secs(90))
-        // A proxy on the path that signs what it passes on is told apart by
-        // asking for it (`ZIPP_ACCEPT_INVALID_CERTS=1`), not by trusting anyone.
         .danger_accept_invalid_certs(accept_invalid_certs())
-        // Every `fetch()` the page's JS makes goes through this client. Without
-        // a cookie store it discarded every `Set-Cookie` the server sent, so a
-        // login POST succeeded and the session it established was thrown away
-        // immediately -- the next request went out unauthenticated and the app
-        // decided the user was not logged in. Nothing about that looks like a
-        // network failure from inside the page, which is why it surfaced as a
-        // dashboard 404 rather than an error. It is the browser's one jar,
-        // which the page's images and styles, and `document.cookie`, share.
         .cookie_provider(zipp_shell::cookies::jar())
         .build()
         .expect("failed to build HTTP client");
+    /// Manual-redirect, cookie-free, referer-free blocking HTTP/2 client used by
+    /// the unified Fetch/navigation/iframe redirect loops so every hop enforces
+    /// RFC 6265bis `SameSite`, `credentials: "same-origin"` tainting, `Origin: null`,
+    /// `Referer` downgrade protection, and per-hop CORS preflight checks.
+    static ref RAW_HTTP_CLIENT: reqwest::blocking::Client = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .referer(false)
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(60))
+        .tcp_nodelay(true)
+        .tcp_keepalive(Some(std::time::Duration::from_secs(60)))
+        .http2_adaptive_window(true)
+        .tcp_keepalive_interval(Some(std::time::Duration::from_secs(30)))
+        .pool_max_idle_per_host(16)
+        .pool_idle_timeout(std::time::Duration::from_secs(90))
+        .danger_accept_invalid_certs(accept_invalid_certs())
+        .build()
+        .expect("failed to build raw HTTP client");
+    /// HTTP/1.1-only sibling of `RAW_HTTP_CLIENT` used automatically when a host
+    /// rejects HTTP/2 with `RST_STREAM(PROTOCOL_ERROR)` or `GOAWAY` (e.g. YouTube).
+    static ref RAW_HTTP1_CLIENT: reqwest::blocking::Client = reqwest::blocking::Client::builder()
+        .http1_only()
+        .redirect(reqwest::redirect::Policy::none())
+        .referer(false)
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(60))
+        .tcp_nodelay(true)
+        .tcp_keepalive(Some(std::time::Duration::from_secs(60)))
+        .pool_max_idle_per_host(16)
+        .pool_idle_timeout(std::time::Duration::from_secs(90))
+        .danger_accept_invalid_certs(accept_invalid_certs())
+        .build()
+        .expect("failed to build raw HTTP/1.1 client");
+    /// Bounded store of raw response bytes from `fetch()`, keyed by monotonic ID
+    /// and tagged with `(scope, origin)` so `Response.arrayBuffer()` / `blob()` /
+    /// `bytes()` consume the exact fetched bytes without cross-origin or cross-tab
+    /// body leakage.
+    static ref FETCH_BODIES: Mutex<std::collections::VecDeque<FetchBodyEntry>> =
+        Mutex::new(std::collections::VecDeque::new());
+}
+
+static NEXT_FETCH_BODY_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn current_fetch_body_origin() -> String {
+    web_origin(&page_url())
+        .map(|o| o.ascii_serialization())
+        .unwrap_or_else(|| "null".to_string())
+}
+
+fn store_fetch_body_arc_for(scope: u64, origin: &str, bytes: Arc<Vec<u8>>) -> u64 {
+    const MAX_ENTRIES: usize = 96;
+    const MAX_TOTAL_BYTES: usize = 48 * 1024 * 1024;
+    if bytes.len() > MAX_TOTAL_BYTES / 2 {
+        return 0;
+    }
+    let id = NEXT_FETCH_BODY_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut store = FETCH_BODIES.lock().unwrap_or_else(|e| e.into_inner());
+    store.push_back((id, scope, origin.to_string(), bytes));
+    let mut total: usize = store.iter().map(|(_, _, _, b)| b.len()).sum();
+    while store.len() > MAX_ENTRIES || total > MAX_TOTAL_BYTES {
+        if let Some((_, _, _, dropped)) = store.pop_front() {
+            total = total.saturating_sub(dropped.len());
+        } else {
+            break;
+        }
+    }
+    id
+}
+
+fn store_fetch_body_arc(bytes: Arc<Vec<u8>>) -> u64 {
+    let origin = current_fetch_body_origin();
+    store_fetch_body_arc_for(async_fetch::current_scope(), &origin, bytes)
+}
+
+fn store_fetch_body(bytes: Vec<u8>) -> u64 {
+    store_fetch_body_arc(Arc::new(bytes))
+}
+
+fn read_fetch_body(id: u64) -> Option<Arc<Vec<u8>>> {
+    if id == 0 {
+        return None;
+    }
+    let scope = async_fetch::current_scope();
+    let origin = current_fetch_body_origin();
+    let store = FETCH_BODIES.lock().unwrap_or_else(|e| e.into_inner());
+    store
+        .iter()
+        .find(|(k, s, o, _)| *k == id && *s == scope && *o == origin)
+        .map(|(_, _, _, b)| Arc::clone(b))
+}
+
+pub(crate) fn clear_fetch_bodies_for_scope(scope: u64) {
+    if scope == 0 {
+        return;
+    }
+    FETCH_BODIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(_, s, _, _)| *s != scope);
+}
+
+/// Shared manual-redirect HTTP/2 client (no automatic cookies/redirects/Referer).
+pub(crate) fn raw_http_client() -> &'static reqwest::blocking::Client {
+    &RAW_HTTP_CLIENT
+}
+
+pub(crate) fn raw_http1_client() -> &'static reqwest::blocking::Client {
+    &RAW_HTTP1_CLIENT
+}
+
+pub(crate) fn raw_http_client_for(url: &url::Url) -> &'static reqwest::blocking::Client {
+    if zipp_shell::net::prefer_http1(url) {
+        &RAW_HTTP1_CLIENT
+    } else {
+        &RAW_HTTP_CLIENT
+    }
+}
+
+/// Compute a `Referer` header honoring `strict-origin-when-cross-origin`
+/// (and `no-referrer`), stripping fragments/credentials and preventing HTTPS->HTTP leaks.
+pub(crate) fn compute_referer(from: &url::Url, to: &url::Url, no_referrer: bool) -> Option<String> {
+    if no_referrer || !matches!(from.scheme(), "http" | "https") {
+        return None;
+    }
+    if from.scheme().eq_ignore_ascii_case("https") && to.scheme().eq_ignore_ascii_case("http") {
+        return None;
+    }
+    if from.origin() == to.origin() {
+        let mut clean = from.clone();
+        clean.set_fragment(None);
+        let _ = clean.set_username("");
+        let _ = clean.set_password(None);
+        Some(clean.to_string())
+    } else {
+        Some(format!("{}/", from.origin().ascii_serialization()))
+    }
 }
 
 /// Shared cookie-aware HTTP/2 client (attach [`active_user_agent()`] per request).
 pub(crate) fn http_client() -> &'static reqwest::blocking::Client {
     &HTTP_CLIENT
-}
-
-/// Shared anonymous (cookie-free) HTTP/2 client (attach [`active_user_agent()`] per request).
-pub(crate) fn anonymous_http_client() -> &'static reqwest::blocking::Client {
-    &ANONYMOUS_CLIENT
 }
 
 /// Currently active User-Agent string (configured preset/custom, `--user-agent`, or mobile/desktop default).
@@ -223,15 +353,22 @@ fn parse_viewport(spec: &str) -> Option<(u32, u32)> {
 }
 
 const MAX_PAGE_CACHE_ENTRIES: usize = 24;
+const PAGE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
 fn page_cache_get(url: &str) -> Option<(String, String)> {
-    if zipp_shell::cache::global().is_disabled() {
+    let global_cache = zipp_shell::cache::global();
+    if global_cache.is_disabled() {
         return None;
     }
     let cookie_gen = zipp_shell::cookies::generation();
+    let ua_tag = global_cache.ua_tag();
     let mut cache = PAGE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     match cache.get(url) {
-        Some((entry_gen, final_url, html)) if *entry_gen == cookie_gen => {
+        Some((entry_gen, entry_ua, stored_at, final_url, html))
+            if *entry_gen == cookie_gen
+                && *entry_ua == ua_tag
+                && stored_at.elapsed() <= PAGE_CACHE_TTL =>
+        {
             Some((final_url.clone(), html.clone()))
         }
         Some(_) => {
@@ -242,25 +379,22 @@ fn page_cache_get(url: &str) -> Option<(String, String)> {
     }
 }
 
-fn page_cache_put(url: String, final_url: String, html: String) {
-    if zipp_shell::cache::global().is_disabled() {
+fn page_cache_put(url: String, final_url: String, html: String, cacheable: bool) {
+    let global_cache = zipp_shell::cache::global();
+    if !cacheable || global_cache.is_disabled() || final_url != url {
         return;
     }
     let cookie_gen = zipp_shell::cookies::generation();
+    let ua_tag = global_cache.ua_tag();
+    let now = std::time::Instant::now();
     let mut cache = PAGE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let mut insert = |key: String, resolved: String, body: String| {
-        if cache.len() >= MAX_PAGE_CACHE_ENTRIES
-            && !cache.contains_key(&key)
-            && let Some(first) = cache.keys().next().cloned()
-        {
-            cache.remove(&first);
-        }
-        cache.insert(key, (cookie_gen, resolved, body));
-    };
-    if final_url != url {
-        insert(final_url.clone(), final_url.clone(), html.clone());
+    if cache.len() >= MAX_PAGE_CACHE_ENTRIES
+        && !cache.contains_key(&url)
+        && let Some(first) = cache.keys().next().cloned()
+    {
+        cache.remove(&first);
     }
-    insert(url, final_url, html);
+    cache.insert(url, (cookie_gen, ua_tag, now, final_url, html));
 }
 
 fn page_cache_clear() {
@@ -288,6 +422,7 @@ pub(crate) fn clear_all_site_data() -> (usize, u64, usize) {
     let cookies = zipp_shell::cookies::clear_all();
     site_storage::clear_all();
     BLOB_STORE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    FETCH_BODIES.lock().unwrap_or_else(|e| e.into_inner()).clear();
     let msg = format!("Cleared site data ({cookies} cookies + localStorage/sessionStorage/IndexedDB)");
     crate::blog!("[DATA] {msg}");
     console::push(console::Level::Log, msg);
@@ -795,39 +930,51 @@ fn main() {
     async_fetch::allow_on_this_thread();
     worker::allow_on_this_thread();
 
-    // 1-3. Fetch, run the page's JS, post-process. The ScriptState is !Send, so
-    //      this stays on the main thread to keep it alive for event dispatch.
+    // 1-3. Initialize the first tab. For interactive web URLs, open the window
+    //      immediately (~100ms) with a live loading wheel and stream the page
+    //      progressively on a background thread; internal/local/kiosk/app pages
+    //      still load synchronously upfront.
+    set_last_viewport(viewport);
     let initial_tab_id = tabs::init(&url);
-    let t_fetch = std::time::Instant::now();
-    let html = if let Some(internal) = internal_page_html(&url, None, None, None) {
-        internal
+    let progressive_startup = !kiosk
+        && !app
+        && (url.starts_with("http://") || url.starts_with("https://"));
+    let (final_html, event_map_json, js_state) = if progressive_startup {
+        tabs::set_active_loading(true);
+        let placeholder = loading_placeholder_html(&url);
+        let wrapped = render_initial_html(&url, &placeholder, true);
+        (wrapped, None, None)
     } else {
-        let mut fetched = viewers::fetch_document(&url, true);
-        // A kiosk starts with its network: a page on the web may not be
-        // reachable yet (no address, or no clock for TLS until NTP), so it is
-        // asked again for two minutes before the error is what shows.
-        while kiosk && url.starts_with("http") && t_fetch.elapsed() < std::time::Duration::from_secs(120) {
-            let Err(e) = &fetched else { break };
-            crate::blog!("[BROWSER] {url}: {e}; trying again");
-            std::thread::sleep(std::time::Duration::from_secs(3));
-            fetched = viewers::fetch_document(&url, true);
-        }
-        match fetched {
-            Ok(doc) => {
-                if doc.final_url != url {
-                    tabs::update_tab_url_if_matches(initial_tab_id, &url, &doc.final_url);
-                }
-                page_cache_put(url.clone(), doc.final_url.clone(), doc.html.clone());
-                url = doc.final_url;
-                doc.html
+        let t_fetch = std::time::Instant::now();
+        let html = if let Some(internal) = internal_page_html(&url, None, None, None) {
+            internal
+        } else {
+            let mut fetched = viewers::fetch_document(&url, true);
+            // A kiosk starts with its network: a page on the web may not be
+            // reachable yet (no address, or no clock for TLS until NTP), so it is
+            // asked again for two minutes before the error is what shows.
+            while kiosk && url.starts_with("http") && t_fetch.elapsed() < std::time::Duration::from_secs(120) {
+                let Err(e) = &fetched else { break };
+                crate::blog!("[BROWSER] {url}: {e}; trying again");
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                fetched = viewers::fetch_document(&url, true);
             }
-            Err(e) => error_page(&url, &e),
-        }
+            match fetched {
+                Ok(doc) => {
+                    if doc.final_url != url {
+                        tabs::update_tab_url_if_matches(initial_tab_id, &url, &doc.final_url);
+                    }
+                    page_cache_put(url.clone(), doc.final_url.clone(), doc.html.clone(), doc.cacheable);
+                    url = doc.final_url;
+                    doc.html
+                }
+                Err(e) => error_page(&url, &e),
+            }
+        };
+        let fetch_ms = t_fetch.elapsed().as_millis();
+        tabs::store_tab_html(initial_tab_id, &url, html.clone(), history::extract_html_title(&html).as_deref());
+        render_page(&url, &html, viewport, Some(fetch_ms))
     };
-    let fetch_ms = t_fetch.elapsed().as_millis();
-    tabs::store_tab_html(initial_tab_id, &url, html.clone(), history::extract_html_title(&html).as_deref());
-    let (final_html, event_map_json, js_state) =
-        render_page(&url, &html, viewport, Some(fetch_ms));
     crate::blog!("[BROWSER] Ready ({} bytes)", final_html.len());
 
     // 4. Join fonts loaded in parallel
@@ -876,6 +1023,15 @@ fn main() {
     // for (`window.open`, `location.assign`) -- it is a free function with no
     // other route to the shell.
     let _ = NAV_PROVIDER.set(nav_provider.clone() as Arc<dyn NavigationProvider>);
+    if progressive_startup {
+        let (tab_id, nav_gen) = tabs::active_id_and_gen();
+        nav_provider.load_target(tabs::TabTarget {
+            id: tab_id,
+            url: url.clone(),
+            cached_html: None,
+            nav_gen,
+        });
+    }
     // Where the first page asked to go as it loaded (its last request).
     if let Some(to) = EARLY_NAV.lock().unwrap_or_else(|e| e.into_inner()).take() {
         nav_provider.navigate_to(NavigationOptions::new(to, String::from("text/html"), 0));
@@ -900,7 +1056,7 @@ fn main() {
     // Pre-render linked pages in background for instant navigation (skip for local kiosk/app shells).
     // Delay briefly so background link prefetching never competes with the active page's
     // critical stylesheets, fonts, images, and API fetches during initial load.
-    if !kiosk && !app && (url.starts_with("http://") || url.starts_with("https://")) {
+    if !progressive_startup && !kiosk && !app && (url.starts_with("http://") || url.starts_with("https://")) {
         let prerender_url = url.clone();
         let prerender_html = final_html.clone();
         std::thread::Builder::new()
@@ -915,18 +1071,34 @@ fn main() {
 
     // 8. Open window with tiny-skia renderer
     let mut app = ZippApp::new(proxy, receiver);
-    // Navigations come back here, on the main thread, to be built: the page's
-    // JS runs and its event bridge is attached exactly as for the first page.
-    // The fetching thread can do neither -- the script state is not `Send` --
-    // which is why every page reached by a link used to render and then
-    // respond to nothing.
+    // Navigations come back here, on the main thread, to be built: progressive
+    // loads paint initial HTML immediately (~5ms) while scripts fetch/prepare
+    // off the UI thread and execute incrementally in `JsEventBridge::run_tasks`.
     app.set_document_builder(Box::new(|url, html, config, viewport| {
+        set_last_viewport(viewport);
         worker::new_page();
         worker::terminate_stale_pages();
         console::clear();
         system::new_page();
         #[cfg(target_os = "linux")]
         usb::new_page();
+        if let Some(prog) = take_next_progressive_nav() {
+            let final_html = render_initial_html(&url, &html, true);
+            let mut doc = build_document(&final_html, config);
+            let flid_map = event_bridge::build_flid_map(doc.as_ref());
+            let bridge = event_bridge::JsEventBridge::new_progressive(
+                flid_map,
+                &url,
+                prog.tab_id,
+                prog.nav_gen,
+                prog.fetch_scope,
+                prog.has_scripts,
+            );
+            doc.set_event_handler(Box::new(bridge));
+            sync_iframes(doc.as_mut(), &url, 0);
+            focus_newtab_address_bar(&mut doc, &url);
+            return Box::new(doc);
+        }
         let (final_html, event_map_json, js_state) = render_page(&url, &html, viewport, None);
         let mut doc = build_document(&final_html, config);
         attach_event_bridge(&mut doc, event_map_json, js_state, &url);
@@ -1023,6 +1195,10 @@ fn save_profile() {
 /// `--test-js` exercises the DOM surface, `--test-compat` the language surface;
 /// only the source file and how many failures to print differ.
 fn run_js_suite(tag: &str, tests: &str, max_failures: usize) -> bool {
+    let prev_incognito = zipp_shell::profile::is_incognito();
+    zipp_shell::profile::set_incognito(true);
+    let _page_guard = ThreadPageGuard::enter("http://localhost/test");
+
     let dom_shim = &platform_shim(&format!("{}\n{}", include_str!("console_shim.js"), include_str!("dom_shim.js")));
     let shim = dom_shim
         .replace("__PAGE_URL__", "http://localhost/test")
@@ -1041,6 +1217,7 @@ fn run_js_suite(tag: &str, tests: &str, max_failures: usize) -> bool {
         Ok(s) => s,
         Err(e) => {
             crate::blog!("[{tag}] Compile error: {e}");
+            zipp_shell::profile::set_incognito(prev_incognito);
             return false;
         }
     };
@@ -1049,11 +1226,13 @@ fn run_js_suite(tag: &str, tests: &str, max_failures: usize) -> bool {
     if let Err(e) = state.run_init() {
         crate::blog!("[{tag}] Uncaught: {e}");
     }
+    let _ = state.call_global("__zippFinishDocumentLoad", &[]);
     // Asynchronous tests (`A`) finish in the page's event loop.
     event_bridge::run_page_tasks(&mut state, 100, 0, std::time::Duration::from_secs(10));
 
     let passed = state.eval_in_context("_p").ok();
     let failed = state.eval_in_context("_f").ok();
+    zipp_shell::profile::set_incognito(prev_incognito);
     let (Some(JsValue::Number(passed)), Some(JsValue::Number(failed))) = (passed, failed) else {
         crate::blog!("[{tag}] suite did not report counters (_p/_f)");
         return false;
@@ -1180,17 +1359,43 @@ const MAX_PRERENDERED: usize = 8;
 /// the background to cache a rendered snapshot -- a frozen one, which is what a
 /// cached page then showed.
 fn prerender_linked_pages(html: &str, base_url: &str) {
+    // Never speculatively fetch links on authenticated origins: scraping `<a href>`
+    // with cookies would hit `/logout`, `/signout`, or state-changing GET links!
+    if let Ok(parsed) = url::Url::parse(base_url)
+        && zipp_shell::cookies::jar()
+            .cookies_for_context(
+                &parsed,
+                zipp_shell::cookies::CookieRequestContext::TopLevelNavigation {
+                    is_safe_method: true,
+                    is_same_site: true,
+                },
+            )
+            .is_some()
+    {
+        return;
+    }
     let mut links = Vec::new();
     let mut pos = 0;
     while let Some(idx) = html[pos..].find("href=\"") {
         let start = pos + idx + 6;
         if let Some(end) = html[start..].find('"') {
             let href = &html[start..start + end];
-            if href.starts_with("http") && looks_like_page(href) && !links.contains(&href.to_string()) {
+            let lower = href.to_ascii_lowercase();
+            let destructive = lower.contains("logout")
+                || lower.contains("signout")
+                || lower.contains("sign-out")
+                || lower.contains("log-out")
+                || lower.contains("delete")
+                || lower.contains("remove");
+            if !destructive
+                && href.starts_with("http")
+                && looks_like_page(href)
+                && !links.contains(&href.to_string())
+            {
                 links.push(href.to_string());
             }
         }
-        pos = start + 1;
+        pos = start + html[start..].chars().next().map_or(1, char::len_utf8);
     }
 
     let origin = url::Url::parse(base_url).ok().map(|u| u.origin());
@@ -1206,7 +1411,7 @@ fn prerender_linked_pages(html: &str, base_url: &str) {
         crate::blog!("[PRERENDER] {link}");
         // Downloads off: a background prefetch must never write a file.
         if let Ok(doc) = viewers::fetch_document(link, false) {
-            page_cache_put(link.clone(), doc.final_url, doc.html);
+            page_cache_put(link.clone(), doc.final_url, doc.html, doc.cacheable);
         }
     }
     crate::blog!("[PRERENDER] Done -- {} pages cached", PAGE_CACHE.lock().unwrap_or_else(|e| e.into_inner()).len());
@@ -1284,65 +1489,274 @@ pub(crate) fn parse_local_file_url(url: &str) -> Option<std::path::PathBuf> {
     parsed.to_file_path().ok()
 }
 
-fn fetch(url: &str) -> Result<String, String> {
+/// Manual-redirect GET fetcher enforcing per-hop schemeful `SameSite`, monotonic
+/// redirect-chain tainting, `Origin` / `Origin: null`, `Referer` policy, optional
+/// CORS checks, and same-origin-only `"sub"` cache reuse.
+fn fetch_subresource_get_bytes(
+    url: &str,
+    creds: CredentialsMode,
+    enforce_cors: bool,
+    sec_dest: &str,
+) -> Result<(u16, String, String, Vec<u8>), String> {
     if url.starts_with("blob:") {
-        let (_, bytes) = lookup_blob_for_caller(url).ok_or_else(|| format!("blob URL not found: {url}"))?;
-        return Ok(String::from_utf8_lossy(&bytes).into_owned());
+        return match lookup_blob_for_caller(url) {
+            Some((mime, bytes)) => Ok((200, url.to_string(), mime, bytes)),
+            None => Err(format!("TypeError: Failed to fetch: blob URL not found: {url}")),
+        };
     }
     if url.starts_with("data:") {
-        let (_, bytes) = decode_data_url(url).ok_or_else(|| format!("invalid data URL: {url}"))?;
-        return Ok(String::from_utf8_lossy(&bytes).into_owned());
+        return match decode_data_url(url) {
+            Some((mime, bytes)) => Ok((200, url.to_string(), mime, bytes)),
+            None => Err(format!("TypeError: Failed to fetch: invalid data URL: {url}")),
+        };
     }
-    // `file://` — load from disk. Needed to render a local page at all, and it
-    // is what makes a local CSS test corpus possible: comparing against another
-    // browser on hand-written test cases is far more precise than only ever
-    // loading live sites.
     if url.starts_with("file:") {
         let path = parse_local_file_url(url)
-            .ok_or_else(|| format!("invalid or remote file URL: {url}"))?;
+            .ok_or_else(|| format!("Error: GET {url}: invalid or remote file path"))?;
         if !page_may_read(&path) {
             return Err(format!("{} is not this page's to read", path.display()));
         }
-        return std::fs::read_to_string(&path)
-            .map_err(|e| format!("cannot read {}: {e}", path.display()));
+        let bytes = std::fs::read(&path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        return Ok((200, url.to_string(), guess_mime_from_url(url).to_string(), bytes));
     }
 
+    let mut cur_url = url::Url::parse(url)
+        .map_err(|e| format!("TypeError: Failed to fetch: invalid URL {url}: {e}"))?;
+    cur_url.set_fragment(None);
+    if !matches!(cur_url.scheme(), "http" | "https") {
+        return Err(format!("TypeError: Failed to fetch: unsupported scheme {url}"));
+    }
+
+    let page_href = page_url();
+    let page_parsed = url::Url::parse(&page_href).ok();
+    let (page_origin, page_origin_opaque) = match web_origin(&page_href) {
+        Some(o) => (o.ascii_serialization(), false),
+        None => ("null".to_string(), true),
+    };
+    let initial_same_origin = !page_origin_opaque
+        && cur_url.origin().ascii_serialization() == page_origin;
+
+    // Only reuse `"sub"` cache entries when same-origin (or non-CORS classic script)
+    // and credentials are not `"omit"` so cross-origin CORS headers are never bypassed.
     let cache = zipp_shell::cache::global();
-    let revalidate = match cache.lookup("sub", url) {
-        zipp_shell::cache::Lookup::Fresh(entry) => {
-            return Ok(String::from_utf8_lossy(&entry.body).into_owned());
+    let can_use_cache = creds != CredentialsMode::Omit && (!enforce_cors || initial_same_origin);
+    let revalidate = if can_use_cache {
+        match cache.lookup("sub", url) {
+            zipp_shell::cache::Lookup::Fresh(entry) => {
+                return Ok((
+                    entry.status,
+                    entry.url,
+                    entry.content_type,
+                    entry.body.as_ref().clone(),
+                ));
+            }
+            zipp_shell::cache::Lookup::Revalidate(entry) => Some(entry),
+            zipp_shell::cache::Lookup::Miss => None,
         }
-        zipp_shell::cache::Lookup::Revalidate(entry) => Some(entry),
-        zipp_shell::cache::Lookup::Miss => None,
+    } else {
+        None
     };
 
     let ua = active_user_agent();
-    let mut req = http_client()
-        .get(url)
-        .header(reqwest::header::USER_AGENT, ua.as_str());
-    if let Some(ref prev) = revalidate {
-        if let Some(ref etag) = prev.etag {
-            req = req.header(reqwest::header::IF_NONE_MATCH, etag.as_str());
+    let jar = zipp_shell::cookies::jar();
+    let mut origin_to_send = page_origin.clone();
+    let mut tainted_cross_origin = !initial_same_origin;
+    let mut chain_same_site = !page_origin_opaque
+        && page_parsed
+            .as_ref()
+            .is_some_and(|p| zipp_shell::cookies::is_same_site(p, &cur_url));
+    let mut chain_same_origin = initial_same_origin;
+
+    const MAX_REDIRECTS: usize = 20;
+    let mut hops = 0usize;
+    let final_resp = loop {
+        let hop_same_origin = !page_origin_opaque
+            && cur_url.origin().ascii_serialization() == page_origin;
+        if !hop_same_origin {
+            tainted_cross_origin = true;
+            chain_same_origin = false;
         }
-        if let Some(ref lm) = prev.last_modified {
-            req = req.header(reqwest::header::IF_MODIFIED_SINCE, lm.as_str());
+        if page_origin_opaque
+            || !page_parsed
+                .as_ref()
+                .is_some_and(|p| zipp_shell::cookies::is_same_site(p, &cur_url))
+        {
+            chain_same_site = false;
+            chain_same_origin = false;
         }
+
+        let send_creds = match creds {
+            CredentialsMode::Include => true,
+            CredentialsMode::Omit => false,
+            CredentialsMode::SameOrigin => !tainted_cross_origin && hop_same_origin,
+        };
+        let sec_site = if page_origin_opaque || !chain_same_site {
+            "cross-site"
+        } else if chain_same_origin {
+            "same-origin"
+        } else {
+            "same-site"
+        };
+
+        let build_req = |client: &reqwest::blocking::Client| {
+            let mut req = client
+                .get(cur_url.clone())
+                .header(reqwest::header::USER_AGENT, ua.as_str())
+                .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+                .header("Sec-Fetch-Dest", sec_dest)
+                .header("Sec-Fetch-Mode", if enforce_cors { "cors" } else { "no-cors" })
+                .header("Sec-Fetch-Site", sec_site);
+            if enforce_cors && tainted_cross_origin {
+                req = req.header("Origin", origin_to_send.as_str());
+            }
+            if let Some(ref p) = page_parsed
+                && let Some(ref_val) = compute_referer(p, &cur_url, false)
+            {
+                req = req.header("Referer", ref_val);
+            }
+            if send_creds
+                && let Some(cookie_hdr) = jar.cookies_for_context(
+                    &cur_url,
+                    zipp_shell::cookies::CookieRequestContext::Subresource {
+                        is_same_site: chain_same_site,
+                    },
+                )
+            {
+                req = req.header(reqwest::header::COOKIE, cookie_hdr);
+            }
+            if hops == 0
+                && let Some(ref prev) = revalidate
+            {
+                if let Some(ref etag) = prev.etag {
+                    req = req.header(reqwest::header::IF_NONE_MATCH, etag.as_str());
+                }
+                if let Some(ref lm) = prev.last_modified {
+                    req = req.header(reqwest::header::IF_MODIFIED_SINCE, lm.as_str());
+                }
+            }
+            req
+        };
+
+        let first_client = raw_http_client_for(&cur_url);
+        let resp = match build_req(first_client).send() {
+            Ok(r) => r,
+            Err(e) if zipp_shell::net::is_http2_error(&e) => {
+                zipp_shell::net::mark_http1_fallback(&cur_url);
+                build_req(raw_http1_client())
+                    .send()
+                    .map_err(|e2| format!("TypeError: Failed to fetch: GET {cur_url}: {e2}"))?
+            }
+            Err(e) if e.is_connect() || e.is_request() => {
+                build_req(raw_http_client_for(&cur_url))
+                    .send()
+                    .map_err(|e2| format!("TypeError: Failed to fetch: GET {cur_url}: {e2}"))?
+            }
+            Err(e) => return Err(format!("TypeError: Failed to fetch: GET {cur_url}: {e}")),
+        };
+        if send_creds {
+            jar.set_cookies_from_headers(resp.headers(), &cur_url);
+        }
+
+        let status = resp.status().as_u16();
+        if matches!(status, 301 | 302 | 303 | 307 | 308)
+            && let Some(loc) = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+        {
+            if enforce_cors && tainted_cross_origin && !cors_allows(&resp, &origin_to_send, creds) {
+                return Err(format!(
+                    "TypeError: Failed to fetch: redirect at {cur_url} does not allow {origin_to_send}"
+                ));
+            }
+            if hops >= MAX_REDIRECTS {
+                return Err(format!("TypeError: Failed to fetch: too many redirects (> {MAX_REDIRECTS})"));
+            }
+            let mut next_url = cur_url
+                .join(loc.trim())
+                .map_err(|e| format!("TypeError: Failed to fetch: invalid redirect {loc:?}: {e}"))?;
+            next_url.set_fragment(None);
+            if !matches!(next_url.scheme(), "http" | "https") {
+                return Err(format!("TypeError: Failed to fetch: unsupported redirect scheme {next_url}"));
+            }
+            if cur_url.origin() != next_url.origin() {
+                if tainted_cross_origin {
+                    origin_to_send = "null".to_string();
+                }
+                tainted_cross_origin = true;
+                chain_same_origin = false;
+            }
+            if !zipp_shell::cookies::is_same_site(&cur_url, &next_url) {
+                chain_same_site = false;
+                chain_same_origin = false;
+            }
+            cur_url = next_url;
+            hops += 1;
+            continue;
+        }
+
+        break resp;
+    };
+
+    let final_url = cur_url.as_str().to_string();
+    if enforce_cors && tainted_cross_origin && !cors_allows(&final_resp, &origin_to_send, creds) {
+        return Err(format!(
+            "TypeError: Failed to fetch: {final_url} does not allow {origin_to_send} to read it"
+        ));
     }
-    let resp = req.send().map_err(|e| e.to_string())?;
-    let final_url = resp.url().as_str().to_string();
-    let status = resp.status().as_u16();
+    let status = final_resp.status().as_u16();
     if status == 304
+        && hops == 0
         && let Some(prev) = revalidate
     {
-        let refreshed = cache.revalidate_304("sub", url, prev, resp.headers());
-        return Ok(String::from_utf8_lossy(&refreshed.body).into_owned());
+        let refreshed = cache.revalidate_304("sub", url, prev, final_resp.headers());
+        return Ok((
+            refreshed.status,
+            refreshed.url,
+            refreshed.content_type,
+            refreshed.body.as_ref().clone(),
+        ));
     }
-    let resp_headers = resp.headers().clone();
-    let bytes = read_response_capped(resp, MAX_HTTP_RESPONSE_BYTES, url)?;
-    if final_url == url {
+    let resp_headers = final_resp.headers().clone();
+    let raw_ct = resp_headers
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let bytes = read_response_capped(final_resp, MAX_HTTP_RESPONSE_BYTES, &final_url)?;
+    if can_use_cache && hops == 0 && final_url == url && (!enforce_cors || !tainted_cross_origin) {
         cache.store("sub", url, status, &resp_headers, bytes.clone());
     }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    Ok((status, final_url, raw_ct, bytes))
+}
+
+fn fetch_with_final_url(url: &str) -> Result<(String, String), String> {
+    let (status, final_url, raw_ct, bytes) =
+        fetch_subresource_get_bytes(url, CredentialsMode::Include, false, "script")?;
+    if !(200..300).contains(&status) {
+        return Err(format!("HTTP {status} fetching {url}"));
+    }
+    let ct = (!raw_ct.is_empty()).then_some(raw_ct.as_str());
+    let (text, _) = viewers::decode_text_bytes(&bytes, ct, false);
+    Ok((text, final_url))
+}
+
+/// CORS-enforcing ES module fetcher (`mode: "cors"`, `credentials: "same-origin"`
+/// per HTML spec) so cross-origin authenticated endpoints cannot be exfiltrated via `import()`.
+pub(crate) fn fetch_module_with_final_url(url: &str) -> Result<(String, String), String> {
+    let (status, final_url, raw_ct, bytes) =
+        fetch_subresource_get_bytes(url, CredentialsMode::SameOrigin, true, "script")?;
+    if !(200..300).contains(&status) {
+        return Err(format!("HTTP {status} fetching module {url}"));
+    }
+    let ct = (!raw_ct.is_empty()).then_some(raw_ct.as_str());
+    let (text, _) = viewers::decode_text_bytes(&bytes, ct, false);
+    Ok((text, final_url))
+}
+
+fn fetch(url: &str) -> Result<String, String> {
+    fetch_with_final_url(url).map(|(text, _)| text)
 }
 
 // ---------------------------------------------------------------------------
@@ -1573,7 +1987,7 @@ function __zippDispatchEvent(handlerNid, targetNid, type, details) {
     var result = 0;
     // Listeners attached directly on a host's ShadowRoot fire before the host itself.
     if (host && host._shadowRoot) {
-        var srByType = __eventHandlers[host._shadowRoot._id];
+        var srByType = __eventHandlers[host._shadowRoot.__zid];
         var srHandlers = srByType && srByType[type];
         if (srHandlers && srHandlers.length > 0) {
             result = __zippRunListeners(srHandlers, type, target, host._shadowRoot, 3, details);
@@ -1590,7 +2004,7 @@ function __zippDispatchEvent(handlerNid, targetNid, type, details) {
 // The document's listeners (and the window's, which the shim keeps there),
 // after the nodes'. 1: a listener ran; 2: it called preventDefault().
 function __zippDispatchToDocument(targetNid, type, details) {
-    var byType = __eventHandlers[document._id];
+    var byType = __eventHandlers[document.__zid];
     var handlers = byType && byType[type];
     if (!handlers || handlers.length === 0) return 0;
     var target = __nodesById[targetNid] || document.body || document;
@@ -1620,6 +2034,7 @@ function __zippRunListeners(handlers, type, target, currentTarget, phase, detail
         button: 0,
         buttons: 1,
         clientX: 0, clientY: 0, pageX: 0, pageY: 0, screenX: 0, screenY: 0,
+        offsetX: 0, offsetY: 0, movementX: 0, movementY: 0,
         altKey: false, ctrlKey: false, metaKey: false, shiftKey: false,
         get defaultPrevented() { return defaultPrevented; },
         preventDefault: function () { defaultPrevented = true; },
@@ -1645,8 +2060,8 @@ function __zippRunListeners(handlers, type, target, currentTarget, phase, detail
     if (details) {
         var more = JSON.parse(details);
         for (var key in more) ev[key] = more[key];
-        ev.offsetX = ev.clientX; ev.offsetY = ev.clientY;
-        ev.movementX = 0; ev.movementY = 0;
+        if (more.offsetX === undefined) ev.offsetX = ev.clientX;
+        if (more.offsetY === undefined) ev.offsetY = ev.clientY;
     }
     // The list as it was when the event arrived: a listener that adds or
     // removes others (a drag starting or ending) changes the next event's.
@@ -1659,8 +2074,12 @@ function __zippRunListeners(handlers, type, target, currentTarget, phase, detail
         // Swallowing it cost real debugging time on the hamburger menu.
         try {
             var h = handlers[i];
-            if (typeof h === "function") h.call(currentTarget, ev);
-            else if (h && typeof h.handleEvent === "function") h.handleEvent(ev);
+            var fn = (h && typeof h === "object" && h.fn) ? h.fn : h;
+            if (h && typeof h === "object" && h.once && currentTarget && typeof currentTarget.removeEventListener === "function") {
+                currentTarget.removeEventListener(type, h.orig || h.fn, !!h.cap);
+            }
+            if (typeof fn === "function") fn.call(currentTarget, ev);
+            else if (fn && typeof fn.handleEvent === "function") fn.handleEvent(ev);
         } catch (e) {
             env.log('error', 'listener for "' + type + '" threw: ' +
                 ((e && (e.stack || e.message)) || e));
@@ -1690,11 +2109,183 @@ function __zippRunListeners(handlers, type, target, currentTarget, phase, detail
     return (defaultPrevented ? 1 : 0) | (propagationStopped ? 2 : 0);
 }
 
-// What the user typed into a text field, its node's value before its `input`
-// listeners run.
+// Full W3C 3-phase DOM event dispatch (Capture -> Target -> Bubble) in a single
+// Rust->JS call. Runs capture-phase listeners top-down even for non-bubbling
+// events (`focus`, `blur`), shares one `Event` instance across all phases,
+// supports `SubmitEvent.submitter`, and returns:
+//   bit 1 (1): at least one listener ran
+//   bit 2 (2): preventDefault() was called
+//   bit 4 (4): stopPropagation() was called
+function __zippDispatchFullEvent(targetNid, type, details, bubbles, cancelable) {
+    var target = __nodesById[targetNid] || document.body || document;
+    var defaultPrevented = false;
+    var propagationStopped = false;
+    var immediateStopped = false;
+    var ranAny = false;
+    var path = [];
+    for (var n = target; n; n = n.parentNode || n.host || null) {
+        path.push(n);
+    }
+    if (!path.length || path[path.length - 1] !== document) path.push(document);
+    var ev = {
+        type: type,
+        target: target,
+        srcElement: target,
+        currentTarget: null,
+        eventPhase: 0,
+        bubbles: bubbles !== false,
+        cancelable: cancelable !== false,
+        composed: true,
+        isTrusted: true,
+        timeStamp: Date.now ? Date.now() : 0,
+        detail: 1,
+        button: 0,
+        buttons: 1,
+        clientX: 0, clientY: 0, pageX: 0, pageY: 0, screenX: 0, screenY: 0,
+        offsetX: 0, offsetY: 0, movementX: 0, movementY: 0,
+        altKey: false, ctrlKey: false, metaKey: false, shiftKey: false,
+        submitter: null,
+        get defaultPrevented() { return defaultPrevented; },
+        preventDefault: function () { if (this.cancelable !== false) defaultPrevented = true; },
+        stopPropagation: function () { propagationStopped = true; },
+        stopImmediatePropagation: function () {
+            propagationStopped = true;
+            immediateStopped = true;
+        },
+        composedPath: function () {
+            var p = path.slice();
+            if (typeof window !== "undefined") p.push(window);
+            return p;
+        }
+    };
+    ev.nativeEvent = ev;
+    ev.view = typeof window !== "undefined" ? window : null;
+    if (typeof __nativeEventClass === "function") {
+        Object.setPrototypeOf(ev, __nativeEventClass(type).prototype);
+    }
+    if (details) {
+        var more = JSON.parse(details);
+        for (var key in more) {
+            if (key === "submitterFlid") {
+                ev.submitter = __nodesById[more[key]] || null;
+            } else {
+                ev[key] = more[key];
+            }
+        }
+        if (more.offsetX === undefined) ev.offsetX = ev.clientX;
+        if (more.offsetY === undefined) ev.offsetY = ev.clientY;
+    }
+    if (type === "focus" && target && target.nodeType === 1) {
+        document._activeElement = target;
+    } else if (type === "blur" && document._activeElement === target) {
+        document._activeElement = null;
+    }
+
+    function invokeOn(node, phase) {
+        if (!node) return;
+        var byType = __eventHandlers[node.__zid];
+        var list = byType && byType[type];
+        // DOMNode.prototype `on<type>` setters register directly into `__eventHandlers`
+        // (marked via `node._onHandlers[type]`), so only fall back to `node["on" + type]`
+        // when it is NOT already registered via `_onHandlers` (prevents double-firing!).
+        var hasManagedOn = !!(node._onHandlers && node._onHandlers[type]);
+        var propFn = (phase !== 1 && !hasManagedOn && typeof node["on" + type] === "function") ? node["on" + type] : null;
+        if ((!list || list.length === 0) && !propFn) return;
+        ev.currentTarget = node;
+        ev.eventPhase = phase;
+        immediateStopped = false;
+        if (list && list.length > 0) {
+            var snap = list.slice();
+            for (var i = 0; i < snap.length; i++) {
+                var h = snap[i];
+                var isCap = !!(h && (h.__cap || h.cap));
+                if (phase === 1 && !isCap) continue;
+                if (phase === 3 && isCap) continue;
+                var fn = (h && typeof h === "object" && h.fn) ? h.fn : h;
+                if (h && typeof h === "object" && h.once) {
+                    if (typeof node.removeEventListener === "function") {
+                        node.removeEventListener(type, h.orig || h.fn, !!h.cap);
+                    } else {
+                        var idx = list.indexOf(h);
+                        if (idx !== -1) list.splice(idx, 1);
+                    }
+                }
+                ranAny = true;
+                try {
+                    if (typeof fn === "function") fn.call(node, ev);
+                    else if (fn && typeof fn.handleEvent === "function") fn.handleEvent(ev);
+                } catch (e) {
+                    env.log('error', 'listener for "' + type + '" threw: ' +
+                        ((e && (e.stack || e.message)) || e));
+                }
+                if (immediateStopped) break;
+            }
+        }
+        if (propFn && !immediateStopped) {
+            ranAny = true;
+            try {
+                var ret = propFn.call(node, ev);
+                if (ret === false) ev.preventDefault();
+            } catch (e) {
+                env.log('error', 'on' + type + ' handler threw: ' +
+                    ((e && (e.stack || e.message)) || e));
+            }
+        }
+    }
+
+    // Phase 1: CAPTURING_PHASE (top-down: document -> ... -> parent of target)
+    for (var ci = path.length - 1; ci >= 1; ci--) {
+        invokeOn(path[ci], 1);
+        if (propagationStopped) break;
+    }
+    // Phase 2: AT_TARGET
+    if (!propagationStopped) {
+        invokeOn(path[0], 2);
+    }
+    // Phase 3: BUBBLING_PHASE (bottom-up: parent -> ... -> document)
+    if (!propagationStopped && ev.bubbles) {
+        for (var bi = 1; bi < path.length; bi++) {
+            invokeOn(path[bi], 3);
+            if (propagationStopped) break;
+        }
+    }
+    ev.currentTarget = null;
+    ev.eventPhase = 0;
+    return (ranAny ? 1 : 0) | (defaultPrevented ? 2 : 0) | (propagationStopped ? 4 : 0);
+}
+
+// What the user typed into a text field, written directly to the backing field
+// (bypassing React's own-property `_valueTracker` setter so React detects the
+// user edit and fires `onChange`!).
 function __zippSetValue(nid, value) {
     var el = __nodesById[nid];
-    if (el) el.value = value;
+    if (!el) return;
+    el._value = value;
+    __markMut(el);
+}
+
+// Sync native checkbox/radio toggle from the host into JS without tripping
+// React's own-property `checked` tracker, and uncheck sibling radios.
+function __zippSetChecked(nid, checked) {
+    var el = __nodesById[nid];
+    if (!el) return;
+    checked = !!checked;
+    var t = (el.getAttribute && el.getAttribute("type") || "").toLowerCase();
+    if (t === "radio" && checked) {
+        var name = el.getAttribute("name");
+        if (name) {
+            var scope = el.form || document;
+            var radios = scope.querySelectorAll ? scope.querySelectorAll('input[type="radio"]') : [];
+            for (var i = 0; i < radios.length; i++) {
+                var r = radios[i];
+                if (r !== el && r.getAttribute("name") === name && (r.form || document) === scope) {
+                    r._checked = false;
+                }
+            }
+        }
+    }
+    el._checked = checked;
+    __markMut(el);
 }
 
 // Where script scrolled elements since the host last asked: JSON
@@ -1720,6 +2311,7 @@ function __zippScrollMetrics(json) {
         el._scrollWidth = m[2]; el._scrollHeight = m[3];
         el._clientWidth = m[4]; el._clientHeight = m[5];
     }
+    if (typeof __zippOnLayoutUpdated === "function") __zippOnLayoutUpdated();
 }
 
 // The element `focus()` was last called on, since the host last asked, by its
@@ -1727,14 +2319,14 @@ function __zippScrollMetrics(json) {
 function __zippTakeFocus() {
     var node = document._focusRequest;
     document._focusRequest = null;
-    return node && typeof node._id === "number" ? node._id : -1;
+    return node && typeof node.__zid === "number" ? node.__zid : -1;
 }
 
 // An event on `target` and up through its ancestors to the document (which
 // holds the window's listeners too), as the page's own code would see it.
 function __zippFire(target, type) {
     for (var n = target; n; n = n.parentNode) {
-        var byType = __eventHandlers[n._id];
+        var byType = __eventHandlers[n.__zid];
         var handlers = byType && byType[type];
         if (handlers && handlers.length &&
             (__zippRunListeners(handlers, type, target, n, n === target ? 2 : 3, null) & 2)) break;
@@ -1796,6 +2388,33 @@ static EARLY_NAV: std::sync::Mutex<Option<url::Url>> = std::sync::Mutex::new(Non
 /// Set once the window's navigation provider exists; see `browser_host_call`.
 static NAV_PROVIDER: std::sync::OnceLock<Arc<dyn NavigationProvider>> =
     std::sync::OnceLock::new();
+
+/// Navigate directly from the browser's omnibox (`#__zipp_url_input`) without
+/// depending on HTML `<form>` ownership (immune to malformed page HTML with
+/// unclosed `<form>` elements before `</body>`).
+pub(crate) fn navigate_from_address_bar(typed: &str) -> bool {
+    let trimmed = typed.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Some(nav) = NAV_PROVIDER.get() else {
+        return false;
+    };
+    let mut query = String::new();
+    url::form_urlencoded::Serializer::new(&mut query)
+        .append_pair("__zipp_chrome", chrome_token())
+        .append_pair("__nav_url", trimmed);
+    let url_str = format!("zipp:newtab?{query}");
+    let Ok(parsed) = url::Url::parse(&url_str) else {
+        return false;
+    };
+    nav.navigate_to(NavigationOptions::new(
+        parsed,
+        String::from("application/x-www-form-urlencoded"),
+        0,
+    ));
+    true
+}
 
 thread_local! {
     /// A binary body fetched by `http_bytes`, waiting for `take_bytes`.
@@ -2254,18 +2873,6 @@ fn fetch_bytes_for_page(url: &str) -> Result<(u16, Vec<u8>), String> {
 }
 
 fn fetch_bytes_with_mime(url: &str, creds: CredentialsMode) -> Result<(u16, String, Vec<u8>), String> {
-    if url.starts_with("blob:") {
-        return match lookup_blob_for_caller(url) {
-            Some((mime, bytes)) => Ok((200, mime, bytes)),
-            None => Err(format!("TypeError: Failed to fetch: blob URL not found: {url}")),
-        };
-    }
-    if url.starts_with("data:") {
-        return match decode_data_url(url) {
-            Some((mime, bytes)) => Ok((200, mime, bytes)),
-            None => Err(format!("TypeError: Failed to fetch: invalid data URL: {url}")),
-        };
-    }
     if url.starts_with("file:") {
         let path = parse_local_file_url(url)
             .ok_or_else(|| format!("Error: GET {url}: invalid or remote file path"))?;
@@ -2277,60 +2884,8 @@ fn fetch_bytes_with_mime(url: &str, creds: CredentialsMode) -> Result<(u16, Stri
             Err(_) => Ok((404, String::new(), Vec::new())),
         };
     }
-    let page_origin = web_origin(&page_url()).map(|o| o.ascii_serialization());
-    let cache = zipp_shell::cache::global();
-    let revalidate = if creds != CredentialsMode::Omit {
-        match cache.lookup("sub", url) {
-            zipp_shell::cache::Lookup::Fresh(entry) => {
-                return Ok((entry.status, entry.content_type, entry.body.as_ref().clone()));
-            }
-            zipp_shell::cache::Lookup::Revalidate(entry) => Some(entry),
-            zipp_shell::cache::Lookup::Miss => None,
-        }
-    } else {
-        None
-    };
-
-    let ua = active_user_agent();
-    let mut req = client_for_page(url, creds)
-        .get(url)
-        .header(reqwest::header::USER_AGENT, ua.as_str());
-    if let Some(ref origin) = page_origin {
-        req = req.header("Origin", origin.as_str());
-    }
-    if let Some(ref prev) = revalidate {
-        if let Some(ref etag) = prev.etag {
-            req = req.header(reqwest::header::IF_NONE_MATCH, etag.as_str());
-        }
-        if let Some(ref lm) = prev.last_modified {
-            req = req.header(reqwest::header::IF_MODIFIED_SINCE, lm.as_str());
-        }
-    }
-    let resp = req.send().map_err(|e| format!("Error: GET {url}: {e}"))?;
-    let final_url = resp.url().as_str().to_string();
-    if let Some(ref origin) = page_origin
-        && resp.url().origin().ascii_serialization() != *origin
-        && !cors_allows(&resp, origin, creds)
-    {
-        return Err(format!("TypeError: Failed to fetch: {final_url} does not allow {origin} to read it"));
-    }
-    let status = resp.status().as_u16();
-    if status == 304
-        && let Some(prev) = revalidate
-    {
-        let refreshed = cache.revalidate_304("sub", url, prev, resp.headers());
-        return Ok((refreshed.status, refreshed.content_type, refreshed.body.as_ref().clone()));
-    }
-    let resp_headers = resp.headers().clone();
-    let mime = resp_headers
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-    let bytes = read_response_capped(resp, MAX_HTTP_RESPONSE_BYTES, url)?;
-    if creds != CredentialsMode::Omit && final_url == url {
-        cache.store("sub", url, status, &resp_headers, bytes.clone());
-    }
+    let (status, _final_url, mime, bytes) =
+        fetch_subresource_get_bytes(url, creds, true, "empty")?;
     Ok((status, mime, bytes))
 }
 
@@ -2347,14 +2902,6 @@ impl CredentialsMode {
             "omit" => Self::Omit,
             "include" => Self::Include,
             _ => Self::SameOrigin,
-        }
-    }
-
-    fn sends_cookies(self, url: &str) -> bool {
-        match self {
-            Self::Omit => false,
-            Self::SameOrigin => same_origin(url),
-            Self::Include => true,
         }
     }
 
@@ -2377,28 +2924,40 @@ fn same_origin(url: &str) -> bool {
     url::Url::parse(url).is_ok_and(|u| u.origin() == mine)
 }
 
-/// The client for a request by the page: honours `omit`, `same-origin`, and `include`.
-fn client_for_page(url: &str, creds: CredentialsMode) -> &'static reqwest::blocking::Client {
-    if creds.sends_cookies(url) { http_client() } else { anonymous_http_client() }
-}
-
 /// The same-origin rule, for a page on the web reading another site: the
-/// response is the page's to see only if that site says so. Without this, any
-/// page read any site it could reach: the person's mail if logged in, the
-/// router, `127.0.0.1`.
-fn cors_allows(resp: &reqwest::blocking::Response, origin: &str, creds: CredentialsMode) -> bool {
-    let header = |name: &str| resp.headers().get(name).and_then(|v| v.to_str().ok()).unwrap_or("");
-    let allowed = header("access-control-allow-origin").trim();
+/// response is the page's to see only if that site says so. Inspects all
+/// `Access-Control-Allow-Origin` headers (rejecting duplicates per Fetch spec).
+fn cors_allows_headers(headers: &reqwest::header::HeaderMap, origin: &str, creds: CredentialsMode) -> bool {
+    let mut acao_vals = headers
+        .get_all("access-control-allow-origin")
+        .iter()
+        .filter_map(|v| v.to_str().ok().map(str::trim));
+    let Some(allowed) = acao_vals.next() else {
+        return false;
+    };
+    // Duplicate ACAO headers MUST fail CORS per Fetch spec §4.9.
+    if acao_vals.next().is_some() {
+        return false;
+    }
     if creds.is_include() {
-        allowed == origin && header("access-control-allow-credentials").trim() == "true"
+        let acac = headers
+            .get("access-control-allow-credentials")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .unwrap_or("");
+        allowed == origin && acac == "true"
     } else {
         allowed == "*" || allowed == origin
     }
 }
 
-/// A request a form could not make (a PUT, a JSON POST) asks first, so that
-/// a site that never heard of CORS is not sent one by a page elsewhere.
-/// Per the Fetch spec, preflight OPTIONS requests never carry credentials/cookies.
+fn cors_allows(resp: &reqwest::blocking::Response, origin: &str, creds: CredentialsMode) -> bool {
+    cors_allows_headers(resp.headers(), origin, creds)
+}
+
+/// A request a form could not make (a PUT, a JSON POST, custom headers) asks first.
+/// Per Fetch spec §4.9: preflight OPTIONS requests never carry credentials/cookies
+/// and MUST NOT follow redirects (`RAW_HTTP_CLIENT` has `Policy::none()`).
 fn cors_preflight(
     method: &str,
     url: &str,
@@ -2409,10 +2968,10 @@ fn cors_preflight(
 ) -> Result<(), String> {
     let ct_essence = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
     let mut req_headers: Vec<String> = Vec::new();
-    if matches!(method, "POST" | "PUT" | "PATCH" | "DELETE")
+    if !ct_essence.is_empty()
         && !matches!(
             ct_essence.as_str(),
-            "" | "text/plain" | "application/x-www-form-urlencoded" | "multipart/form-data"
+            "text/plain" | "application/x-www-form-urlencoded" | "multipart/form-data"
         )
     {
         req_headers.push("content-type".to_string());
@@ -2428,41 +2987,48 @@ fn cors_preflight(
         }
     }
     let ua = active_user_agent();
-    let mut preflight = anonymous_http_client()
+    let mut preflight = raw_http_client()
         .request(reqwest::Method::OPTIONS, url)
         .header(reqwest::header::USER_AGENT, ua.as_str())
         .header("Origin", origin)
-        .header("Access-Control-Request-Method", method);
+        .header("Access-Control-Request-Method", method)
+        .header("Sec-Fetch-Mode", "cors")
+        .header("Sec-Fetch-Dest", "empty");
     if !req_headers.is_empty() {
         preflight = preflight.header("Access-Control-Request-Headers", req_headers.join(", "));
     }
     let resp = preflight
         .send()
         .map_err(|e| format!("TypeError: Failed to fetch: {method} {url}: {e}"))?;
-    let methods = resp
-        .headers()
-        .get("access-control-allow-methods")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-    let allow_headers_raw = resp
-        .headers()
-        .get("access-control-allow-headers")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let allow_headers: Vec<&str> = allow_headers_raw
-        .split(',')
-        .map(str::trim)
-        .filter(|h| !h.is_empty())
-        .collect();
-    let wildcard_headers = !creds.is_include() && allow_headers.contains(&"*");
+    let mut allow_methods: Vec<String> = Vec::new();
+    for v in resp.headers().get_all("access-control-allow-methods") {
+        if let Ok(s) = v.to_str() {
+            for m in s.split(',') {
+                let t = m.trim();
+                if !t.is_empty() {
+                    allow_methods.push(t.to_string());
+                }
+            }
+        }
+    }
+    let mut allow_headers: Vec<String> = Vec::new();
+    for v in resp.headers().get_all("access-control-allow-headers") {
+        if let Ok(s) = v.to_str() {
+            for h in s.split(',') {
+                let t = h.trim();
+                if !t.is_empty() {
+                    allow_headers.push(t.to_string());
+                }
+            }
+        }
+    }
+    let wildcard_headers = !creds.is_include() && allow_headers.iter().any(|h| h == "*");
     let headers_ok = req_headers.iter().all(|h| {
         (wildcard_headers && !h.eq_ignore_ascii_case("authorization"))
             || allow_headers.iter().any(|ah| ah.eq_ignore_ascii_case(h))
     });
     let method_ok = matches!(method, "GET" | "HEAD" | "POST")
-        || methods.split(',').any(|m| {
-            let m = m.trim();
+        || allow_methods.iter().any(|m| {
             (!creds.is_include() && m == "*") || m.eq_ignore_ascii_case(method)
         });
     let allowed = resp.status().is_success() && cors_allows(&resp, origin, creds) && method_ok && headers_ok;
@@ -2474,8 +3040,19 @@ fn cors_preflight(
 }
 
 /// Whether page script is forbidden from setting a request header per Fetch spec.
-fn is_forbidden_request_header(name: &str) -> bool {
+fn is_forbidden_request_header(name: &str, value: &str) -> bool {
     let low = name.to_ascii_lowercase();
+    if matches!(
+        low.as_str(),
+        "x-http-method" | "x-http-method-override" | "x-method-override"
+    ) && value.split(',').any(|m| {
+        let t = m.trim();
+        t.eq_ignore_ascii_case("connect")
+            || t.eq_ignore_ascii_case("trace")
+            || t.eq_ignore_ascii_case("track")
+    }) {
+        return true;
+    }
     low.starts_with("proxy-")
         || low.starts_with("sec-")
         || matches!(
@@ -2503,12 +3080,53 @@ fn is_forbidden_request_header(name: &str) -> bool {
         )
 }
 
-/// Serialize non-forbidden response headers (filtering out `set-cookie`) to JSON.
-fn safe_response_headers_json(headers: &reqwest::header::HeaderMap) -> serde_json::Value {
+fn is_cors_safelisted_response_header(key: &str) -> bool {
+    matches!(
+        key,
+        "cache-control"
+            | "content-language"
+            | "content-length"
+            | "content-type"
+            | "expires"
+            | "last-modified"
+            | "pragma"
+    )
+}
+
+/// Serialize non-forbidden response headers (filtering out `set-cookie`/`set-cookie2`,
+/// and enforcing `Access-Control-Expose-Headers` for cross-origin responses) to JSON.
+fn safe_response_headers_json(
+    headers: &reqwest::header::HeaderMap,
+    is_cross_origin: bool,
+    creds: CredentialsMode,
+) -> serde_json::Value {
+    let mut expose_wildcard = false;
+    let mut exposed: Vec<String> = Vec::new();
+    if is_cross_origin {
+        for v in headers.get_all("access-control-expose-headers") {
+            if let Ok(s) = v.to_str() {
+                for part in s.split(',') {
+                    let t = part.trim().to_ascii_lowercase();
+                    if t == "*" && !creds.is_include() {
+                        expose_wildcard = true;
+                    } else if !t.is_empty() {
+                        exposed.push(t);
+                    }
+                }
+            }
+        }
+    }
     let mut map = serde_json::Map::new();
     for (name, val) in headers {
         let key = name.as_str().to_ascii_lowercase();
         if key == "set-cookie" || key == "set-cookie2" {
+            continue;
+        }
+        if is_cross_origin
+            && !is_cors_safelisted_response_header(&key)
+            && !expose_wildcard
+            && !exposed.iter().any(|e| e == &key)
+        {
             continue;
         }
         let Ok(v) = val.to_str() else { continue };
@@ -2521,6 +3139,29 @@ fn safe_response_headers_json(headers: &reqwest::header::HeaderMap) -> serde_jso
                 map.insert(key, serde_json::Value::String(v.to_string()));
             }
         }
+    }
+    serde_json::Value::Object(map)
+}
+
+fn safe_cached_headers_json(headers: &[(String, String)], content_type: &str) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    for (k, v) in headers {
+        let key = k.to_ascii_lowercase();
+        if key == "set-cookie" || key == "set-cookie2" {
+            continue;
+        }
+        match map.get_mut(&key) {
+            Some(serde_json::Value::String(existing)) => {
+                existing.push_str(", ");
+                existing.push_str(v);
+            }
+            _ => {
+                map.insert(key, serde_json::Value::String(v.clone()));
+            }
+        }
+    }
+    if !content_type.is_empty() && !map.contains_key("content-type") {
+        map.insert("content-type".to_string(), serde_json::Value::String(content_type.to_string()));
     }
     serde_json::Value::Object(map)
 }
@@ -2581,6 +3222,48 @@ fn browser_host_call_ctx(ctx: &mut dyn HostCtx, kind: &str, args: &[String]) -> 
                 crypto::digest_hex(alg, slice)
             }
         }
+        // `crypto.subtle` HMAC sign/verify (`hash_alg`, `key_hex`, `data_hex`).
+        "crypto_hmac" => {
+            let alg = args.first().map(String::as_str).unwrap_or_default();
+            let key = crypto::hex_to_bytes(args.get(1).map(String::as_str).unwrap_or_default())?;
+            let data = crypto::hex_to_bytes(args.get(2).map(String::as_str).unwrap_or_default())?;
+            crypto::hmac_bytes(alg, &key, &data).map(|b| crypto::bytes_to_hex(&b))
+        }
+        // `crypto.subtle` HKDF (`hash_alg`, `ikm_hex`, `salt_hex`, `info_hex`, `out_bytes`).
+        "crypto_hkdf" => {
+            let alg = args.first().map(String::as_str).unwrap_or_default();
+            let ikm = crypto::hex_to_bytes(args.get(1).map(String::as_str).unwrap_or_default())?;
+            let salt = crypto::hex_to_bytes(args.get(2).map(String::as_str).unwrap_or_default())?;
+            let info = crypto::hex_to_bytes(args.get(3).map(String::as_str).unwrap_or_default())?;
+            let out_len: usize = args.get(4).and_then(|a| a.parse().ok()).unwrap_or(32);
+            crypto::hkdf_bytes(alg, &ikm, &salt, &info, out_len).map(|b| crypto::bytes_to_hex(&b))
+        }
+        // `crypto.subtle` PBKDF2 (`hash_alg`, `pass_hex`, `salt_hex`, `iterations`, `out_bytes`).
+        "crypto_pbkdf2" => {
+            let alg = args.first().map(String::as_str).unwrap_or_default();
+            let pass = crypto::hex_to_bytes(args.get(1).map(String::as_str).unwrap_or_default())?;
+            let salt = crypto::hex_to_bytes(args.get(2).map(String::as_str).unwrap_or_default())?;
+            let iterations: u32 = args.get(3).and_then(|a| a.parse().ok()).unwrap_or(1);
+            let out_len: usize = args.get(4).and_then(|a| a.parse().ok()).unwrap_or(32);
+            crypto::pbkdf2_bytes(alg, &pass, &salt, iterations, out_len)
+                .map(|b| crypto::bytes_to_hex(&b))
+        }
+        // `crypto.subtle` AES-GCM (`encrypt|decrypt`, `key_hex`, `iv_hex`, `aad_hex`, `data_hex`, `tag_bits`).
+        "crypto_aes_gcm" => {
+            let mode = args.first().map(String::as_str).unwrap_or_default();
+            let key = crypto::hex_to_bytes(args.get(1).map(String::as_str).unwrap_or_default())?;
+            let iv = crypto::hex_to_bytes(args.get(2).map(String::as_str).unwrap_or_default())?;
+            let aad = crypto::hex_to_bytes(args.get(3).map(String::as_str).unwrap_or_default())?;
+            let data = crypto::hex_to_bytes(args.get(4).map(String::as_str).unwrap_or_default())?;
+            let tag_bits: u32 = args.get(5).and_then(|a| a.parse().ok()).unwrap_or(128);
+            match mode {
+                "encrypt" => crypto::aes_gcm_encrypt(&key, &iv, &aad, &data, tag_bits)
+                    .map(|b| crypto::bytes_to_hex(&b)),
+                "decrypt" => crypto::aes_gcm_decrypt(&key, &iv, &aad, &data, tag_bits)
+                    .map(|b| crypto::bytes_to_hex(&b)),
+                other => Err(format!("OperationError: unknown AES-GCM mode {other}")),
+            }
+        }
         // Web Workers (worker.rs): start one, post to one, stop one.
         "worker_start" => {
             let url = args.first().map(String::as_str).unwrap_or_default();
@@ -2602,6 +3285,12 @@ fn browser_host_call_ctx(ctx: &mut dyn HostCtx, kind: &str, args: &[String]) -> 
             args.get(1).map(String::as_str).unwrap_or_default(),
             args.get(2).map(String::as_str).unwrap_or_default(),
         ),
+        // Pre-process dynamically loaded `<script>` code through `js_opt::prepare_script`
+        // (same compatibility & register-limit rewrites as static page scripts).
+        "prepare_script" => {
+            let src = args.first().map(String::as_str).unwrap_or_default();
+            Ok(js_opt::prepare_script(src))
+        }
         // A module the page imports as it runs that was not linked up front:
         // it, and what it imports that the page lacks, as script to evaluate.
         "esm_link" => {
@@ -2610,7 +3299,14 @@ fn browser_host_call_ctx(ctx: &mut dyn HostCtx, kind: &str, args: &[String]) -> 
                 serde_json::from_str(args.get(1).map(String::as_str).unwrap_or("[]")).unwrap_or_default();
             let map = IMPORT_MAP.with(|m| m.borrow().clone());
             let resolve_module = |base: &str, spec: &str| map.resolve_specifier(base, spec, &resolve);
-            let out = esm::link_more_lazy(&[url], &linked, false, map.fingerprint(), &fetch, &resolve_module);
+            let out = esm::link_more_lazy_with_redirects(
+                &[url],
+                &linked,
+                false,
+                map.fingerprint(),
+                &fetch_module_with_final_url,
+                &resolve_module,
+            );
             for (mod_url, mod_src) in &out.loaded_modules {
                 devtools::record_script(devtools::ScriptKind::Module, mod_url, mod_src.clone(), None);
             }
@@ -2690,41 +3386,27 @@ fn browser_host_call_ctx(ctx: &mut dyn HostCtx, kind: &str, args: &[String]) -> 
             let html = args.first().map(String::as_str).unwrap_or_default();
             Ok(seed::parse_html_json(html).unwrap_or_else(|| "[[],[],[],[]]".to_string()))
         }
+        // Load stored bytes from a previously completed `fetch()` response into `PENDING_BYTES`
+        // so `Response.arrayBuffer()` / `blob()` / `bytes()` never re-issue a `GET` request.
+        "take_fetch_body" => {
+            let body_id = args
+                .first()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let Some(bytes) = read_fetch_body(body_id) else {
+                return Ok("0".to_string());
+            };
+            let len = bytes.len();
+            PENDING_BYTES.with(|p| *p.borrow_mut() = bytes.as_ref().clone());
+            Ok(len.to_string())
+        }
         // `fetch(url).arrayBuffer()`: fetch the body as bytes and keep it for
         // `take_bytes`; report its status, contentType and length, so the shim
         // can make the scratch array big enough first.
         "http_bytes" => {
             let url = resolve_page_url(args.first().map(String::as_str).unwrap_or_default());
             let creds = CredentialsMode::from_arg(args.get(1).map(String::as_str).unwrap_or_default());
-            let origin = web_origin(&page_url()).map(|o| o.ascii_serialization());
-            let foreign = origin
-                .as_ref()
-                .filter(|_| (url.starts_with("http://") || url.starts_with("https://")) && !same_origin(&url))
-                .cloned();
-            let (status, mime, bytes) = match &foreign {
-                None => fetch_bytes_with_mime(&url, creds)?,
-                Some(origin) => {
-                    let ua = active_user_agent();
-                    let resp = client_for_page(&url, creds)
-                        .get(&url)
-                        .header(reqwest::header::USER_AGENT, ua.as_str())
-                        .header("Origin", origin.as_str())
-                        .send()
-                        .map_err(|e| format!("TypeError: Failed to fetch: GET {url}: {e}"))?;
-                    if !cors_allows(&resp, origin, creds) {
-                        return Err(format!("TypeError: Failed to fetch: {url} does not allow {origin} to read it"));
-                    }
-                    let status = resp.status().as_u16();
-                    let mime = resp
-                        .headers()
-                        .get(reqwest::header::CONTENT_TYPE)
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or("")
-                        .to_string();
-                    let bytes = read_response_capped(resp, MAX_HTTP_RESPONSE_BYTES, &url)?;
-                    (status, mime, bytes)
-                }
-            };
+            let (status, mime, bytes) = fetch_bytes_with_mime(&url, creds)?;
             let len = bytes.len();
             PENDING_BYTES.with(|p| *p.borrow_mut() = bytes);
             Ok(format!(
@@ -2769,6 +3451,23 @@ fn browser_host_call_ctx(ctx: &mut dyn HostCtx, kind: &str, args: &[String]) -> 
                 return Ok("0".into());
             }
             push_window_request(WindowRequest::Fullscreen(on));
+            Ok("1".into())
+        }
+        // `el.requestPointerLock()` (flid string) and `document.exitPointerLock()` ("0").
+        "pointer_lock" => {
+            let arg = args.first().map(String::as_str).unwrap_or("0");
+            let scope = async_fetch::current_scope();
+            if arg == "0" || arg.is_empty() {
+                push_window_request(WindowRequest::PointerLock { scope, flid: None });
+                return Ok("1".into());
+            }
+            if !user_just_acted() {
+                return Ok("0".into());
+            }
+            let Some(flid) = arg.parse::<u32>().ok().filter(|&n| n > 0) else {
+                return Ok("0".into());
+            };
+            push_window_request(WindowRequest::PointerLock { scope, flid: Some(flid) });
             Ok("1".into())
         }
         // An element's box in the viewport (`getBoundingClientRect`).
@@ -2944,6 +3643,20 @@ fn browser_host_call(kind: &str, args: &[String]) -> Result<String, String> {
                 return Ok(String::new());
             }
             let raw = args.first().cloned().unwrap_or_default();
+            let mode = args.get(1).map(String::as_str).unwrap_or("assign");
+            if mode == "reload" {
+                if let Some(provider) = NAV_PROVIDER.get() {
+                    let cur = tabs::active_url();
+                    if let Ok(parsed) = cur.parse::<url::Url>() {
+                        provider.navigate_to(NavigationOptions::new(
+                            parsed,
+                            String::from("application/x-zipp-reload"),
+                            0,
+                        ));
+                    }
+                }
+                return Ok(String::new());
+            }
             if raw.is_empty() {
                 return Ok(String::new());
             }
@@ -2951,8 +3664,6 @@ fn browser_host_call(kind: &str, args: &[String]) -> Result<String, String> {
             let full = resolve(&base, &raw);
             match full.parse::<url::Url>() {
                 Ok(parsed) => {
-                    // Untrusted page scripts may only navigate to normal web/document schemes,
-                    // never internal browser chrome/settings/action URLs (and `file:` only from `file:`).
                     let scheme_ok = match parsed.scheme() {
                         "http" | "https" | "about" => true,
                         "file" => base.starts_with("file:"),
@@ -2962,23 +3673,101 @@ fn browser_host_call(kind: &str, args: &[String]) -> Result<String, String> {
                         crate::blog!("[NAV] refused script navigation to disallowed scheme: {full}");
                         return Ok(String::new());
                     }
-                    crate::blog!("[NAV] page requested {full}");
+                    let ct = if mode == "replace" {
+                        "application/x-zipp-replace"
+                    } else {
+                        "text/html"
+                    };
+                    crate::blog!("[NAV] page requested ({mode}) {full}");
                     match NAV_PROVIDER.get() {
                         Some(provider) => provider.navigate_to(NavigationOptions::new(
                             parsed,
-                            String::from("text/html"),
+                            String::from(ct),
                             0,
                         )),
-                        // The first page's script runs before there is a
-                        // window to navigate: kept until there is (a page
-                        // that sends the reader on at once was left where it
-                        // was, saying nothing).
                         None => *EARLY_NAV.lock().unwrap_or_else(|e| e.into_inner()) = Some(parsed),
                     }
                     Ok(String::new())
                 }
                 Err(e) => Err(format!("Error: bad navigate url {full:?}: {e}")),
             }
+        }
+        // `history.back()`, `history.forward()`, `history.go(delta)`
+        "history_go" => {
+            if is_subdocument() {
+                return Ok(String::new());
+            }
+            let delta = args
+                .first()
+                .and_then(|s| s.parse::<isize>().ok())
+                .unwrap_or(0);
+            if delta == 0 {
+                if let Some(provider) = NAV_PROVIDER.get()
+                    && let Ok(parsed) = tabs::active_url().parse::<url::Url>()
+                {
+                    provider.navigate_to(NavigationOptions::new(
+                        parsed,
+                        String::from("application/x-zipp-reload"),
+                        0,
+                    ));
+                }
+            } else if let Some(provider) = NAV_PROVIDER.get()
+                && let Ok(parsed) = format!("about:zipp-go?delta={delta}").parse::<url::Url>()
+            {
+                provider.navigate_to(NavigationOptions::new(
+                    parsed,
+                    String::from("application/x-zipp-go"),
+                    0,
+                ));
+            }
+            Ok(String::new())
+        }
+        // JS `form.submit()` / `form.requestSubmit()` for HTTP POST forms.
+        "submit_form" => {
+            if is_subdocument() {
+                return Ok(String::new());
+            }
+            let raw_url = args.first().map(String::as_str).unwrap_or_default();
+            let method = args
+                .get(1)
+                .map(String::as_str)
+                .unwrap_or("POST")
+                .to_ascii_uppercase();
+            let enctype = args
+                .get(2)
+                .map(String::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("application/x-www-form-urlencoded");
+            let entries_json = args.get(3).map(String::as_str).unwrap_or("[]");
+            let base = page_url();
+            let full = resolve(&base, raw_url);
+            let parsed = full
+                .parse::<url::Url>()
+                .map_err(|e| format!("Error: bad form url {full:?}: {e}"))?;
+            if !matches!(parsed.scheme(), "http" | "https") {
+                return Ok(String::new());
+            }
+            let mut form_data = zipp_dom::traits_src::net::FormData::new();
+            if let Ok(arr) = serde_json::from_str::<Vec<Vec<String>>>(entries_json) {
+                for pair in arr {
+                    if pair.len() >= 2 {
+                        form_data.0.push(zipp_dom::traits_src::net::Entry {
+                            name: pair[0].clone(),
+                            value: zipp_dom::traits_src::net::EntryValue::String(pair[1].clone()),
+                        });
+                    }
+                }
+            }
+            if let Some(provider) = NAV_PROVIDER.get() {
+                let mut opts = NavigationOptions::new(parsed, enctype.to_string(), 0);
+                if method == "POST" {
+                    opts = opts
+                        .set_method(zipp_dom::traits_src::net::Method::POST)
+                        .set_document_resource(zipp_dom::traits_src::net::Body::Form(form_data));
+                }
+                provider.navigate_to(opts);
+            }
+            Ok(String::new())
         }
         // `window.open(url, target)` when opening a new tab (requires a recent user gesture).
         "open_tab" => {
@@ -3020,17 +3809,32 @@ fn browser_host_call(kind: &str, args: &[String]) -> Result<String, String> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RedirectMode {
+    Follow,
+    Manual,
+    Error,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FetchMode {
+    Cors,
+    NoCors,
+    SameOrigin,
+}
+
 struct PreparedHttpRequest {
-    client: &'static reqwest::blocking::Client,
-    method: String,
+    method: reqwest::Method,
     url: String,
-    body: String,
+    body: Vec<u8>,
     content_type: String,
     creds: CredentialsMode,
+    redirect_mode: RedirectMode,
+    fetch_mode: FetchMode,
     extra_headers: Vec<(String, String)>,
     page_href: String,
-    page_origin: Option<String>,
-    foreign: Option<String>,
+    page_origin: String,
+    page_origin_opaque: bool,
     cacheable_get: bool,
     revalidate: Option<zipp_shell::cache::CachedEntry>,
 }
@@ -3040,81 +3844,161 @@ enum PreparedHttp {
     Network(Box<PreparedHttpRequest>),
 }
 
+fn decode_request_body(raw: &str) -> Vec<u8> {
+    if let Some(b64) = raw.strip_prefix("B64:") {
+        use base64::Engine as _;
+        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
+            return bytes;
+        }
+    }
+    raw.as_bytes().to_vec()
+}
+
 fn prepare_http_request(args: &[String]) -> Result<PreparedHttp, String> {
-    let method = args
+    let method_raw = args
         .first()
         .map(String::as_str)
         .unwrap_or("GET")
-        .trim()
-        .to_ascii_uppercase();
-    if matches!(method.as_str(), "CONNECT" | "TRACE" | "TRACK") {
-        return Err(format!("TypeError: Failed to fetch: forbidden method {method}"));
+        .trim();
+    let method_upper = method_raw.to_ascii_uppercase();
+    if matches!(method_upper.as_str(), "CONNECT" | "TRACE" | "TRACK") {
+        return Err(format!("TypeError: Failed to fetch: forbidden method {method_upper}"));
     }
-    let url = args.get(1).map(String::as_str).unwrap_or_default();
-    let body = args.get(2).cloned().unwrap_or_default();
-    let content_type = args.get(3).map(String::as_str).unwrap_or("");
-    let content_type = if content_type.is_empty() {
-        "application/json".to_string()
-    } else {
-        content_type.to_string()
+    // Normalize standard methods to uppercase per Fetch spec; allow arbitrary valid HTTP tokens.
+    let normalized_method = match method_upper.as_str() {
+        "DELETE" | "GET" | "HEAD" | "OPTIONS" | "POST" | "PUT" | "PATCH" => method_upper.as_str(),
+        _ => method_raw,
     };
+    let method = reqwest::Method::from_bytes(normalized_method.as_bytes())
+        .map_err(|_| format!("TypeError: Failed to fetch: invalid method {method_raw}"))?;
+
+    let url = args.get(1).map(String::as_str).unwrap_or_default();
+    let body_raw = args.get(2).map(String::as_str).unwrap_or_default();
+    let body = decode_request_body(body_raw);
+    let mut content_type = args.get(3).map(String::as_str).unwrap_or("").trim().to_string();
 
     let resolved = resolve_page_url(url);
     let creds = CredentialsMode::from_arg(args.get(4).map(String::as_str).unwrap_or_default());
-    if method == "GET"
+
+    let mut redirect_mode = RedirectMode::Follow;
+    let mut fetch_mode = FetchMode::Cors;
+    let mut cache_mode = String::from("default");
+    if let Some(opts_raw) = args.get(6).filter(|s| !s.is_empty())
+        && let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(opts_raw)
+    {
+        if let Some(r) = map.get("redirect").and_then(|v| v.as_str()) {
+            redirect_mode = match r {
+                "manual" => RedirectMode::Manual,
+                "error" => RedirectMode::Error,
+                _ => RedirectMode::Follow,
+            };
+        }
+        if let Some(m) = map.get("mode").and_then(|v| v.as_str()) {
+            fetch_mode = match m {
+                "no-cors" => FetchMode::NoCors,
+                "same-origin" => FetchMode::SameOrigin,
+                _ => FetchMode::Cors,
+            };
+        }
+        if let Some(c) = map.get("cache").and_then(|v| v.as_str()) {
+            cache_mode = c.to_ascii_lowercase();
+        }
+    }
+
+    if method == reqwest::Method::GET
         && (resolved.starts_with("file:")
             || resolved.starts_with("blob:")
             || resolved.starts_with("data:"))
     {
         let (status, mime, bytes) = fetch_bytes_with_mime(&resolved, creds)?;
+        let body_id = store_fetch_body(bytes.clone());
         return Ok(PreparedHttp::Immediate(format!(
-            "{{\"status\":{status},\"ok\":{},\"contentType\":{},\"headers\":{{\"content-type\":{}}},\"body\":{}}}",
+            "{{\"status\":{status},\"statusText\":\"OK\",\"ok\":{},\"url\":{},\"redirected\":false,\"type\":\"basic\",\"contentType\":{},\"headers\":{{\"content-type\":{}}},\"body\":{},\"bodyId\":{body_id}}}",
             (200..300).contains(&status),
+            json_quote(&resolved),
             json_quote(&mime),
             json_quote(&mime),
             json_quote(&String::from_utf8_lossy(&bytes))
         )));
     }
 
-    let extra_headers: Vec<(String, String)> = args
-        .get(5)
-        .filter(|s| !s.is_empty())
-        .and_then(|s| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(s).ok())
-        .map(|m| {
-            m.into_iter()
-                .filter_map(|(k, v)| {
-                    if is_forbidden_request_header(&k) {
-                        return None;
+    let mut extra_headers: Vec<(String, String)> = Vec::new();
+    if let Some(hdrs_raw) = args.get(5).filter(|s| !s.is_empty())
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(hdrs_raw)
+    {
+        match val {
+            serde_json::Value::Object(m) => {
+                for (k, v) in m {
+                    if let Some(vs) = v.as_str()
+                        && !is_forbidden_request_header(&k, vs)
+                    {
+                        if k.eq_ignore_ascii_case("content-type") {
+                            if content_type.is_empty() {
+                                content_type = vs.to_string();
+                            }
+                        } else {
+                            extra_headers.push((k, vs.to_string()));
+                        }
                     }
-                    Some((k, v.as_str()?.to_string()))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+                }
+            }
+            serde_json::Value::Array(arr) => {
+                for item in arr {
+                    if let Some(pair) = item.as_array()
+                        && pair.len() >= 2
+                        && let (Some(k), Some(v)) = (pair[0].as_str(), pair[1].as_str())
+                        && !is_forbidden_request_header(k, v)
+                    {
+                        if k.eq_ignore_ascii_case("content-type") {
+                            if content_type.is_empty() {
+                                content_type = v.to_string();
+                            }
+                        } else {
+                            extra_headers.push((k.to_string(), v.to_string()));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     let has_auth_header = extra_headers
         .iter()
         .any(|(k, _)| k.eq_ignore_ascii_case("authorization"));
 
     let page_href = page_url();
-    let page_origin = web_origin(&page_href).map(|o| o.ascii_serialization());
-    let foreign = page_origin
-        .as_ref()
-        .filter(|_| !same_origin(&resolved))
-        .cloned();
+    let (page_origin, page_origin_opaque) = match web_origin(&page_href) {
+        Some(o) => (o.ascii_serialization(), false),
+        None => ("null".to_string(), true),
+    };
+    let initial_same_origin = !page_origin_opaque && same_origin(&resolved);
+    if fetch_mode == FetchMode::SameOrigin && !initial_same_origin {
+        return Err(format!(
+            "TypeError: Failed to fetch: {resolved} is cross-origin with mode same-origin"
+        ));
+    }
 
+    let bypass_cache = matches!(cache_mode.as_str(), "no-store" | "reload" | "no-cache");
     let cache = zipp_shell::cache::global();
-    let cacheable_get =
-        method == "GET" && foreign.is_none() && !has_auth_header && creds != CredentialsMode::Omit;
+    let cacheable_get = method == reqwest::Method::GET
+        && initial_same_origin
+        && !has_auth_header
+        && creds != CredentialsMode::Omit
+        && redirect_mode == RedirectMode::Follow
+        && !bypass_cache;
     let revalidate = if cacheable_get {
         match cache.lookup("sub", &resolved) {
             zipp_shell::cache::Lookup::Fresh(entry) => {
-                let body = String::from_utf8_lossy(&entry.body).into_owned();
+                let body_id = store_fetch_body_arc(Arc::clone(&entry.body));
+                let body = String::from_utf8_lossy(&entry.body);
+                let headers_json = safe_cached_headers_json(&entry.headers, &entry.content_type);
                 return Ok(PreparedHttp::Immediate(format!(
-                    "{{\"status\":{},\"ok\":{},\"contentType\":{},\"headers\":{{\"content-type\":{}}},\"body\":{}}}",
+                    "{{\"status\":{},\"statusText\":\"OK\",\"ok\":{},\"url\":{},\"redirected\":false,\"type\":\"basic\",\"contentType\":{},\"headers\":{},\"body\":{},\"bodyId\":{body_id}}}",
                     entry.status,
                     (200..300).contains(&entry.status),
+                    json_quote(&resolved),
                     json_quote(&entry.content_type),
-                    json_quote(&entry.content_type),
+                    headers_json,
                     json_quote(&body)
                 )));
             }
@@ -3125,177 +4009,381 @@ fn prepare_http_request(args: &[String]) -> Result<PreparedHttp, String> {
         None
     };
 
-    let client = client_for_page(&resolved, creds);
     Ok(PreparedHttp::Network(Box::new(PreparedHttpRequest {
-        client,
         method,
         url: resolved,
         body,
         content_type,
         creds,
+        redirect_mode,
+        fetch_mode,
         extra_headers,
         page_href,
         page_origin,
-        foreign,
+        page_origin_opaque,
         cacheable_get,
         revalidate,
     })))
 }
 
+fn is_cors_simple_request(
+    method: &reqwest::Method,
+    content_type: &str,
+    extra_headers: &[(String, String)],
+) -> bool {
+    let has_non_simple_header = extra_headers.iter().any(|(k, _)| {
+        !matches!(
+            k.to_ascii_lowercase().as_str(),
+            "accept" | "accept-language" | "content-language" | "content-type"
+        )
+    });
+    if has_non_simple_header {
+        return false;
+    }
+    let ct_essence = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if !ct_essence.is_empty()
+        && !matches!(
+            ct_essence.as_str(),
+            "text/plain" | "application/x-www-form-urlencoded" | "multipart/form-data"
+        )
+    {
+        return false;
+    }
+    matches!(
+        *method,
+        reqwest::Method::GET | reqwest::Method::HEAD | reqwest::Method::POST
+    )
+}
+
 fn execute_network_http(p: PreparedHttpRequest) -> Result<String, String> {
     let PreparedHttpRequest {
-        client,
-        method,
-        url,
-        body,
-        content_type,
+        method: initial_method,
+        url: initial_url,
+        body: initial_body,
+        content_type: initial_ct,
         creds,
-        extra_headers,
+        redirect_mode,
+        fetch_mode,
+        extra_headers: initial_headers,
         page_href,
         page_origin,
-        foreign,
+        page_origin_opaque,
         cacheable_get,
         revalidate,
     } = p;
-    let method_str = method.as_str();
-    let url_str = url.as_str();
-    let ct_str = content_type.as_str();
-
-    if let Some(origin) = &foreign {
-        let has_non_simple_header = extra_headers.iter().any(|(k, _)| {
-            !matches!(
-                k.to_ascii_lowercase().as_str(),
-                "accept" | "accept-language" | "content-language" | "content-type"
-            )
-        });
-        let ct_essence = ct_str.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-        let simple = !has_non_simple_header
-            && match method_str {
-                "GET" | "HEAD" => true,
-                "POST" => matches!(
-                    ct_essence.as_str(),
-                    "text/plain" | "application/x-www-form-urlencoded" | "multipart/form-data"
-                ),
-                _ => false,
-            };
-        if !simple {
-            let names: Vec<String> = extra_headers.iter().map(|(k, _)| k.clone()).collect();
-            cors_preflight(method_str, url_str, origin, ct_str, &names, creds)?;
-        }
-    }
 
     let ua = active_user_agent();
-    let mut req = match method_str {
-        "POST" => client.post(url_str).header("Content-Type", ct_str).body(body),
-        "PUT" => client.put(url_str).header("Content-Type", ct_str).body(body),
-        "PATCH" => client.patch(url_str).header("Content-Type", ct_str).body(body),
-        "DELETE" => {
-            if body.is_empty() {
-                client.delete(url_str)
-            } else {
-                client.delete(url_str).header("Content-Type", ct_str).body(body)
+    let jar = zipp_shell::cookies::jar();
+    let page_parsed = url::Url::parse(&page_href).ok();
+
+    let mut cur_url = url::Url::parse(&initial_url)
+        .map_err(|e| format!("TypeError: Failed to fetch: invalid URL {initial_url}: {e}"))?;
+    cur_url.set_fragment(None);
+    let mut cur_method = initial_method.clone();
+    let mut cur_body = initial_body;
+    let mut cur_ct = initial_ct;
+    let mut cur_headers = initial_headers;
+    let mut origin_to_send = page_origin.clone();
+    let mut tainted_cross_origin = page_origin_opaque
+        || cur_url.origin().ascii_serialization() != page_origin;
+    let mut chain_same_site = !page_origin_opaque
+        && page_parsed
+            .as_ref()
+            .is_some_and(|p_url| zipp_shell::cookies::is_same_site(p_url, &cur_url));
+    let mut chain_same_origin = !tainted_cross_origin;
+
+    const MAX_REDIRECTS: usize = 20;
+    let mut hops = 0usize;
+
+    let final_resp = loop {
+        let hop_same_origin = !page_origin_opaque
+            && cur_url.origin().ascii_serialization() == page_origin;
+        if !hop_same_origin {
+            tainted_cross_origin = true;
+            chain_same_origin = false;
+        }
+        let cur_same_site = !page_origin_opaque
+            && page_parsed
+                .as_ref()
+                .is_some_and(|p_url| zipp_shell::cookies::is_same_site(p_url, &cur_url));
+        if !cur_same_site {
+            chain_same_site = false;
+            chain_same_origin = false;
+        }
+
+        if fetch_mode == FetchMode::SameOrigin && tainted_cross_origin {
+            return Err(format!(
+                "TypeError: Failed to fetch: {cur_url} violates same-origin mode"
+            ));
+        }
+
+        // Run CORS preflight whenever crossing origins with non-simple method/headers/Content-Type.
+        if tainted_cross_origin
+            && fetch_mode != FetchMode::NoCors
+            && !is_cors_simple_request(&cur_method, &cur_ct, &cur_headers)
+        {
+            let names: Vec<String> = cur_headers.iter().map(|(k, _)| k.clone()).collect();
+            cors_preflight(
+                cur_method.as_str(),
+                cur_url.as_str(),
+                &origin_to_send,
+                &cur_ct,
+                &names,
+                creds,
+            )?;
+        }
+
+        // Per Fetch spec: `same-origin` sends credentials ONLY while every hop stays same-origin.
+        let send_creds = match creds {
+            CredentialsMode::Include => true,
+            CredentialsMode::Omit => false,
+            CredentialsMode::SameOrigin => !tainted_cross_origin && hop_same_origin,
+        };
+
+        let build_req = |client: &reqwest::blocking::Client| {
+            let mut req = client
+                .request(cur_method.clone(), cur_url.clone())
+                .header(reqwest::header::USER_AGENT, ua.as_str());
+
+            if !cur_ct.is_empty() {
+                req = req.header(reqwest::header::CONTENT_TYPE, cur_ct.as_str());
             }
-        }
-        "HEAD" => client.head(url_str),
-        _ => client.get(url_str),
-    }
-    .header(reqwest::header::USER_AGENT, ua.as_str());
-    for (k, v) in &extra_headers {
-        if !k.eq_ignore_ascii_case("content-type") {
-            req = req.header(k.as_str(), v.as_str());
-        }
-    }
-    if let Some(origin) = &foreign {
-        req = req.header("Origin", origin.as_str());
-    } else if matches!(method_str, "POST" | "PUT" | "PATCH" | "DELETE")
-        && let Some(origin) = &page_origin
-    {
-        req = req.header("Origin", origin.as_str());
-    }
-    // strict-origin-when-cross-origin Referer policy:
-    // - Same-origin: send full page URL
-    // - Cross-origin: send origin only (never downgrade HTTPS -> HTTP)
-    if page_href.starts_with("http://") || page_href.starts_with("https://") {
-        let downgrade = page_href.starts_with("https://") && url_str.starts_with("http://");
-        if !downgrade {
-            if foreign.is_none() {
-                req = req.header("Referer", page_href.as_str());
-            } else if let Some(origin) = &page_origin {
-                req = req.header("Referer", format!("{origin}/"));
+            if !cur_body.is_empty() && !matches!(cur_method, reqwest::Method::GET | reqwest::Method::HEAD) {
+                req = req.body(cur_body.clone());
             }
-        }
-    }
-    req = req
-        .header("Sec-Fetch-Mode", "cors")
-        .header("Sec-Fetch-Dest", "empty")
-        .header(
-            "Sec-Fetch-Site",
-            if foreign.is_none() {
+            for (k, v) in &cur_headers {
+                req = req.header(k.as_str(), v.as_str());
+            }
+            if send_creds
+                && let Some(cookie_hdr) = jar.cookies_for_context(
+                    &cur_url,
+                    zipp_shell::cookies::CookieRequestContext::Subresource {
+                        is_same_site: chain_same_site,
+                    },
+                )
+            {
+                req = req.header(reqwest::header::COOKIE, cookie_hdr);
+            }
+
+            let needs_origin = tainted_cross_origin
+                || !matches!(cur_method, reqwest::Method::GET | reqwest::Method::HEAD);
+            if needs_origin {
+                req = req.header("Origin", origin_to_send.as_str());
+            }
+            if let Some(ref from_url) = page_parsed
+                && let Some(ref_hdr) = compute_referer(from_url, &cur_url, false)
+            {
+                req = req.header("Referer", ref_hdr);
+            }
+            let sec_site = if page_origin_opaque || !chain_same_site {
+                "cross-site"
+            } else if chain_same_origin {
                 "same-origin"
             } else {
-                "cross-site"
-            },
-        );
-    if let Some(ref prev) = revalidate {
-        if let Some(ref etag) = prev.etag {
-            req = req.header(reqwest::header::IF_NONE_MATCH, etag.as_str());
+                "same-site"
+            };
+            let sec_mode = match fetch_mode {
+                FetchMode::NoCors => "no-cors",
+                FetchMode::SameOrigin => "same-origin",
+                FetchMode::Cors => "cors",
+            };
+            req = req
+                .header("Sec-Fetch-Mode", sec_mode)
+                .header("Sec-Fetch-Dest", "empty")
+                .header("Sec-Fetch-Site", sec_site);
+
+            if hops == 0
+                && let Some(ref prev) = revalidate
+            {
+                if let Some(ref etag) = prev.etag {
+                    req = req.header(reqwest::header::IF_NONE_MATCH, etag.as_str());
+                }
+                if let Some(ref lm) = prev.last_modified {
+                    req = req.header(reqwest::header::IF_MODIFIED_SINCE, lm.as_str());
+                }
+            }
+            req
+        };
+
+        let first_client = raw_http_client_for(&cur_url);
+        let resp = match build_req(first_client).send() {
+            Ok(r) => r,
+            Err(e) if zipp_shell::net::is_http2_error(&e) => {
+                zipp_shell::net::mark_http1_fallback(&cur_url);
+                build_req(raw_http1_client())
+                    .send()
+                    .map_err(|e2| format!("TypeError: Failed to fetch: {} {}: {e2}", cur_method, cur_url))?
+            }
+            Err(e) => {
+                return Err(format!("TypeError: Failed to fetch: {} {}: {e}", cur_method, cur_url));
+            }
+        };
+
+        // Only persist Set-Cookie when credentials were enabled for this hop!
+        if send_creds {
+            jar.set_cookies_from_headers(resp.headers(), &cur_url);
         }
-        if let Some(ref lm) = prev.last_modified {
-            req = req.header(reqwest::header::IF_MODIFIED_SINCE, lm.as_str());
+
+        let status = resp.status().as_u16();
+        let is_redirect = matches!(status, 301 | 302 | 303 | 307 | 308)
+            && resp.headers().contains_key(reqwest::header::LOCATION);
+
+        if is_redirect {
+            match redirect_mode {
+                RedirectMode::Error => {
+                    return Err(format!(
+                        "TypeError: Failed to fetch: unexpected redirect ({status}) from {cur_url}"
+                    ));
+                }
+                RedirectMode::Manual => {
+                    return Ok(format!(
+                        "{{\"status\":0,\"statusText\":\"\",\"ok\":false,\"url\":{},\"redirected\":false,\"type\":\"opaqueredirect\",\"contentType\":\"\",\"headers\":{{}},\"body\":\"\",\"bodyId\":0}}",
+                        json_quote(&initial_url)
+                    ));
+                }
+                RedirectMode::Follow => {
+                    if tainted_cross_origin
+                        && fetch_mode != FetchMode::NoCors
+                        && !cors_allows(&resp, &origin_to_send, creds)
+                    {
+                        return Err(format!(
+                            "TypeError: Failed to fetch: redirect at {cur_url} does not allow {origin_to_send}"
+                        ));
+                    }
+                    if hops >= MAX_REDIRECTS {
+                        return Err(format!(
+                            "TypeError: Failed to fetch: too many redirects (> {MAX_REDIRECTS})"
+                        ));
+                    }
+                    let loc = resp
+                        .headers()
+                        .get(reqwest::header::LOCATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .trim();
+                    let mut next_url = cur_url
+                        .join(loc)
+                        .map_err(|e| format!("TypeError: Failed to fetch: invalid redirect {loc:?}: {e}"))?;
+                    next_url.set_fragment(None);
+                    if !matches!(next_url.scheme(), "http" | "https") {
+                        return Err(format!(
+                            "TypeError: Failed to fetch: redirect to unsupported scheme {next_url}"
+                        ));
+                    }
+                    let cross_origin_hop = cur_url.origin() != next_url.origin();
+                    if cross_origin_hop {
+                        if tainted_cross_origin {
+                            // Fetch §4.4: cross-origin redirect chain sets Origin to "null".
+                            origin_to_send = "null".to_string();
+                        }
+                        tainted_cross_origin = true;
+                        chain_same_origin = false;
+                        // Strip Authorization and sensitive headers across origins.
+                        cur_headers.retain(|(k, _)| {
+                            !k.eq_ignore_ascii_case("authorization")
+                                && !k.eq_ignore_ascii_case("cookie")
+                        });
+                    }
+                    if !zipp_shell::cookies::is_same_site(&cur_url, &next_url) {
+                        chain_same_site = false;
+                        chain_same_origin = false;
+                    }
+                    if status == 303
+                        || ((status == 301 || status == 302) && cur_method == reqwest::Method::POST)
+                    {
+                        if cur_method != reqwest::Method::HEAD {
+                            cur_method = reqwest::Method::GET;
+                        }
+                        cur_body.clear();
+                        cur_ct.clear();
+                    }
+                    cur_url = next_url;
+                    hops += 1;
+                    continue;
+                }
+            }
+        }
+
+        break resp;
+    };
+
+    let final_url = cur_url.as_str().to_string();
+    let redirected = hops > 0;
+    if tainted_cross_origin {
+        if fetch_mode == FetchMode::NoCors {
+            return Ok(
+                "{\"status\":0,\"statusText\":\"\",\"ok\":false,\"url\":\"\",\"redirected\":false,\"type\":\"opaque\",\"contentType\":\"\",\"headers\":{},\"body\":\"\",\"bodyId\":0}".to_string(),
+            );
+        }
+        if !cors_allows(&final_resp, &origin_to_send, creds) {
+            return Err(format!(
+                "TypeError: Failed to fetch: {final_url} does not allow {origin_to_send} to read it"
+            ));
         }
     }
 
-    let resp = req
-        .send()
-        .map_err(|e| format!("Error: {method_str} {url_str}: {e}"))?;
-    let final_url = resp.url().as_str().to_string();
-    let effective_foreign = foreign.as_deref().or_else(|| {
-        page_origin
-            .as_deref()
-            .filter(|orig| resp.url().origin().ascii_serialization() != *orig)
-    });
-    if let Some(origin) = effective_foreign
-        && !cors_allows(&resp, origin, creds)
-    {
-        return Err(format!(
-            "TypeError: Failed to fetch: {final_url} does not allow {origin} to read it"
-        ));
-    }
+    let response_type = if tainted_cross_origin { "cors" } else { "basic" };
     let cache = zipp_shell::cache::global();
-    let status = resp.status().as_u16();
+    let status = final_resp.status().as_u16();
+    let status_text = final_resp.status().canonical_reason().unwrap_or("");
     if status == 304
+        && hops == 0
         && let Some(prev) = revalidate
     {
-        let refreshed = cache.revalidate_304("sub", url_str, prev, resp.headers());
-        let body = String::from_utf8_lossy(&refreshed.body).into_owned();
-        let headers_json = safe_response_headers_json(resp.headers());
+        let refreshed = cache.revalidate_304("sub", &initial_url, prev, final_resp.headers());
+        let body_id = store_fetch_body_arc_for(
+            async_fetch::current_scope(),
+            &page_origin,
+            Arc::clone(&refreshed.body),
+        );
+        let body = String::from_utf8_lossy(&refreshed.body);
+        let headers_json = safe_cached_headers_json(&refreshed.headers, &refreshed.content_type);
         return Ok(format!(
-            "{{\"status\":{},\"ok\":{},\"contentType\":{},\"headers\":{},\"body\":{}}}",
+            "{{\"status\":{},\"statusText\":\"OK\",\"ok\":{},\"url\":{},\"redirected\":false,\"type\":{},\"contentType\":{},\"headers\":{},\"body\":{},\"bodyId\":{body_id}}}",
             refreshed.status,
             (200..300).contains(&refreshed.status),
+            json_quote(&final_url),
+            json_quote(response_type),
             json_quote(&refreshed.content_type),
             headers_json,
             json_quote(&body)
         ));
     }
-    let ok = resp.status().is_success();
-    let resp_headers = resp.headers().clone();
+    let ok = final_resp.status().is_success();
+    let resp_headers = final_resp.headers().clone();
     let mime = resp_headers
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let headers_json = safe_response_headers_json(&resp_headers);
-    let raw_bytes = read_response_capped(resp, MAX_HTTP_RESPONSE_BYTES, url_str)?;
-    if cacheable_get && final_url == url_str {
-        cache.store("sub", url_str, status, &resp_headers, raw_bytes.clone());
-    } else if matches!(method_str, "POST" | "PUT" | "PATCH" | "DELETE") {
-        cache.invalidate_url(url_str);
+    let headers_json = safe_response_headers_json(&resp_headers, tainted_cross_origin, creds);
+    let raw_bytes = Arc::new(read_response_capped(final_resp, MAX_HTTP_RESPONSE_BYTES, &final_url)?);
+    if cacheable_get && !redirected && !tainted_cross_origin {
+        cache.store_arc("sub", &initial_url, status, &resp_headers, Arc::clone(&raw_bytes));
+    } else if !matches!(initial_method, reqwest::Method::GET | reqwest::Method::HEAD | reqwest::Method::OPTIONS) {
+        cache.invalidate_url(&initial_url);
+        cache.invalidate_url(&final_url);
         page_cache_clear();
     }
-    let body = String::from_utf8_lossy(&raw_bytes);
+    let body_id = store_fetch_body_arc_for(
+        async_fetch::current_scope(),
+        &page_origin,
+        Arc::clone(&raw_bytes),
+    );
+    let raw_ct = resp_headers
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok());
+    let (body, _) = viewers::decode_text_bytes(&raw_bytes, raw_ct, false);
     Ok(format!(
-        "{{\"status\":{status},\"ok\":{ok},\"contentType\":{},\"headers\":{},\"body\":{}}}",
+        "{{\"status\":{status},\"statusText\":{},\"ok\":{ok},\"url\":{},\"redirected\":{redirected},\"type\":{},\"contentType\":{},\"headers\":{},\"body\":{},\"bodyId\":{body_id}}}",
+        json_quote(status_text),
+        json_quote(&final_url),
+        json_quote(response_type),
         json_quote(&mime),
         headers_json,
         json_quote(&body)
@@ -3307,22 +4395,31 @@ fn execute_network_http(p: PreparedHttpRequest) -> Result<String, String> {
 /// `event_bridge` hand-rolls its parser: one string field does not justify a
 /// serde dependency.
 fn json_quote(s: &str) -> String {
+    use std::fmt::Write as _;
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            // Control characters (and U+2028/29, which are newlines to a JS
-            // parser) must be escaped or the JSON is invalid.
-            c if (c as u32) < 0x20 || c == '\u{2028}' || c == '\u{2029}' => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
+    let mut last = 0usize;
+    for (idx, c) in s.char_indices() {
+        let code = c as u32;
+        if c == '"' || c == '\\' || code < 0x20 || c == '\u{2028}' || c == '\u{2029}' {
+            if idx > last {
+                out.push_str(&s[last..idx]);
             }
-            c => out.push(c),
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                _ => {
+                    let _ = write!(out, "\\u{code:04x}");
+                }
+            }
+            last = idx + c.len_utf8();
         }
+    }
+    if last < s.len() {
+        out.push_str(&s[last..]);
     }
     out.push('"');
     out
@@ -3349,7 +4446,8 @@ fn internal_page_html(
 ) -> Option<String> {
     let base = url.split(['?', '#']).next().unwrap_or(url).trim().to_ascii_lowercase();
     match base.as_str() {
-        "zipp:newtab" | "about:newtab" | "about:blank" => Some(
+        "about:blank" => Some("<!DOCTYPE html><html><head></head><body></body></html>".to_string()),
+        "zipp:newtab" | "about:newtab" => Some(
             properties_page::render_newtab(chrome_token()),
         ),
         "zipp:settings" | "zipp:properties" | "about:settings" | "about:properties" => Some(
@@ -3413,15 +4511,9 @@ fn has_script_tag(html: &str) -> bool {
 /// a bundled Vite/Tailwind CSS file) concurrently while page JS executes.
 fn extract_css_import_urls(css_bytes: &[u8], base_url: &str) -> Vec<String> {
     let slice = &css_bytes[..css_bytes.len().min(4096)];
-    let raw = match std::str::from_utf8(slice) {
-        Ok(s) => s,
-        Err(e) => match std::str::from_utf8(&slice[..e.valid_up_to()]) {
-            Ok(s) => s,
-            Err(_) => return Vec::new(),
-        },
-    };
+    let (decoded, _) = viewers::decode_text_bytes(slice, None, false);
     let mut out = Vec::new();
-    let s = raw.trim_start_matches('\u{feff}');
+    let s = decoded.trim_start_matches('\u{feff}');
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() && out.len() < 4 {
@@ -3454,7 +4546,11 @@ fn extract_css_import_urls(css_bytes: &[u8], base_url: &str) -> Vec<String> {
             break;
         }
         let after_kw = rest[7..].trim_start();
-        let target = if after_kw.len() >= 4 && after_kw[..4].eq_ignore_ascii_case("url(") {
+        let target = if after_kw
+            .as_bytes()
+            .get(..4)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"url("))
+        {
             let inner = after_kw[4..].trim_start();
             if let Some(q) = inner.bytes().next().filter(|&b| b == b'"' || b == b'\'') {
                 inner[1..].find(q as char).map(|end| &inner[1..1 + end])
@@ -3492,39 +4588,284 @@ fn looks_like_css_url(url: &str) -> bool {
         .ends_with(".css")
 }
 
-type PreloadJob = (String, zipp_shell::net::PreloadHandle, bool);
-type PreloadQueue = Arc<Mutex<std::collections::VecDeque<PreloadJob>>>;
-
-fn enqueue_css_imports(
-    css_bytes: &[u8],
-    css_url: &str,
-    cache: &zipp_shell::cache::HttpCache,
-    queue: &PreloadQueue,
-) {
-    for imp in extract_css_import_urls(css_bytes, css_url) {
-        if matches!(cache.lookup("sub", &imp), zipp_shell::cache::Lookup::Fresh(_)) {
-            continue;
-        }
-        if let Some(imp_handle) = zipp_shell::net::register_preload(&imp) {
-            queue
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push_back((imp, imp_handle, false));
-        }
+/// Zero-allocation ASCII case-insensitive substring search (needle must be lowercase ASCII).
+fn find_ascii_ci(haystack: &str, needle_lower: &[u8]) -> Option<usize> {
+    let hb = haystack.as_bytes();
+    let nlen = needle_lower.len();
+    if nlen == 0 {
+        return Some(0);
     }
+    if nlen > hb.len() {
+        return None;
+    }
+    let first = needle_lower[0];
+    let first_upper = first.to_ascii_uppercase();
+    let mut i = 0;
+    let limit = hb.len() - nlen;
+    while i <= limit {
+        let b = hb[i];
+        if (b == first || b == first_upper) && hb[i..i + nlen].eq_ignore_ascii_case(needle_lower) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn spawn_single_preload_task(
+    rt: tokio::runtime::Handle,
+    url: String,
+    handle: zipp_shell::net::PreloadHandle,
+    follow_css: bool,
+    ua: String,
+) {
+    let rt_child = rt.clone();
+    rt.spawn(async move {
+        let cache = zipp_shell::cache::global();
+        let revalidate = match cache.lookup_mem_or_disk_hint("sub", &url) {
+            Ok(zipp_shell::cache::Lookup::Fresh(entry)) => {
+                let is_css = follow_css
+                    || entry.content_type.to_ascii_lowercase().starts_with("text/css");
+                if is_css {
+                    for imp in extract_css_import_urls(&entry.body, &url) {
+                        if let Some(imp_handle) = zipp_shell::net::register_preload(&imp) {
+                            spawn_single_preload_task(
+                                rt_child.clone(),
+                                imp,
+                                imp_handle,
+                                false,
+                                ua.clone(),
+                            );
+                        }
+                    }
+                }
+                handle.finish_arc(url, entry.body);
+                return;
+            }
+            Ok(zipp_shell::cache::Lookup::Revalidate(prev)) => Some(prev),
+            Ok(zipp_shell::cache::Lookup::Miss) => None,
+            Err((eff_bucket, disk_key)) => {
+                let url_disk = url.clone();
+                let disk_res = tokio::task::spawn_blocking(move || {
+                    zipp_shell::cache::global().lookup_disk_resolved(
+                        &disk_key,
+                        &eff_bucket,
+                        &url_disk,
+                    )
+                })
+                .await
+                .unwrap_or(zipp_shell::cache::Lookup::Miss);
+                match disk_res {
+                    zipp_shell::cache::Lookup::Fresh(entry) => {
+                        let is_css = follow_css
+                            || entry.content_type.to_ascii_lowercase().starts_with("text/css");
+                        if is_css {
+                            for imp in extract_css_import_urls(&entry.body, &url) {
+                                if let Some(imp_handle) = zipp_shell::net::register_preload(&imp) {
+                                    spawn_single_preload_task(
+                                        rt_child.clone(),
+                                        imp,
+                                        imp_handle,
+                                        false,
+                                        ua.clone(),
+                                    );
+                                }
+                            }
+                        }
+                        handle.finish_arc(url, entry.body);
+                        return;
+                    }
+                    zipp_shell::cache::Lookup::Revalidate(prev) => Some(prev),
+                    zipp_shell::cache::Lookup::Miss => None,
+                }
+            }
+        };
+
+        let Ok(mut cur_url) = url::Url::parse(&url) else {
+            return;
+        };
+        cur_url.set_fragment(None);
+        let jar = zipp_shell::cookies::jar();
+        let initiator = zipp_shell::cookies::active_document_url();
+        let mut chain_same_site = initiator
+            .as_ref()
+            .is_none_or(|doc| zipp_shell::cookies::is_same_site(doc, &cur_url));
+        let mut chain_same_origin = initiator
+            .as_ref()
+            .is_none_or(|doc| doc.origin() == cur_url.origin());
+        let mut hops = 0u8;
+        let mut resp = loop {
+            if let Some(ref doc) = initiator {
+                if !zipp_shell::cookies::is_same_site(doc, &cur_url) {
+                    chain_same_site = false;
+                    chain_same_origin = false;
+                } else if doc.origin() != cur_url.origin() {
+                    chain_same_origin = false;
+                }
+            }
+            let sec_site = if initiator.is_none() {
+                "none"
+            } else if chain_same_origin {
+                "same-origin"
+            } else if chain_same_site {
+                "same-site"
+            } else {
+                "cross-site"
+            };
+            let build_pre_req = |client: reqwest::Client| {
+                let mut req = client
+                    .get(cur_url.clone())
+                    .header(reqwest::header::USER_AGENT, ua.as_str())
+                    .header(reqwest::header::ACCEPT, "*/*")
+                    .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+                    .header("Sec-Fetch-Site", sec_site);
+                if let Some(cookie_hdr) = jar.cookies_for_context(
+                    &cur_url,
+                    zipp_shell::cookies::CookieRequestContext::Subresource {
+                        is_same_site: chain_same_site,
+                    },
+                ) {
+                    req = req.header(reqwest::header::COOKIE, cookie_hdr);
+                }
+                if hops == 0
+                    && let Some(ref prev) = revalidate
+                {
+                    if let Some(ref etag) = prev.etag {
+                        req = req.header(reqwest::header::IF_NONE_MATCH, etag.as_str());
+                    }
+                    if let Some(ref lm) = prev.last_modified {
+                        req = req.header(reqwest::header::IF_MODIFIED_SINCE, lm.as_str());
+                    }
+                }
+                req
+            };
+            let r = match build_pre_req(zipp_shell::net::raw_async_client_for(&cur_url)).send().await {
+                Ok(r) => r,
+                Err(e) if zipp_shell::net::is_http2_error(&e) => {
+                    zipp_shell::net::mark_http1_fallback(&cur_url);
+                    let Ok(r2) = build_pre_req(zipp_shell::net::raw_async_http1_client()).send().await else {
+                        return;
+                    };
+                    r2
+                }
+                Err(_) => return,
+            };
+            jar.set_cookies_from_headers(r.headers(), &cur_url);
+            let st = r.status().as_u16();
+            if matches!(st, 301 | 302 | 303 | 307 | 308)
+                && hops < 20
+                && let Some(loc) = r
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+            {
+                let Ok(mut next_url) = cur_url.join(loc.trim()) else {
+                    return;
+                };
+                next_url.set_fragment(None);
+                if !matches!(next_url.scheme(), "http" | "https") {
+                    return;
+                }
+                if !zipp_shell::cookies::is_same_site(&cur_url, &next_url) {
+                    chain_same_site = false;
+                    chain_same_origin = false;
+                } else if cur_url.origin() != next_url.origin() {
+                    chain_same_origin = false;
+                }
+                cur_url = next_url;
+                hops += 1;
+                continue;
+            }
+            break r;
+        };
+        let status = resp.status().as_u16();
+        if status == 304
+            && hops == 0
+            && let Some(prev) = revalidate
+        {
+            if !zipp_shell::cache::is_preload_safe_response(resp.headers()) {
+                return;
+            }
+            let refreshed = cache.revalidate_304("sub", &url, prev, resp.headers());
+            let is_css = follow_css
+                || refreshed.content_type.to_ascii_lowercase().starts_with("text/css");
+            if is_css {
+                for imp in extract_css_import_urls(&refreshed.body, &url) {
+                    if let Some(imp_handle) = zipp_shell::net::register_preload(&imp) {
+                        spawn_single_preload_task(
+                            rt_child.clone(),
+                            imp,
+                            imp_handle,
+                            false,
+                            ua.clone(),
+                        );
+                    }
+                }
+            }
+            handle.finish_arc(url, refreshed.body);
+            return;
+        }
+        if !(200..300).contains(&status) {
+            return;
+        }
+        if resp
+            .content_length()
+            .is_some_and(|n| n > MAX_HTTP_RESPONSE_BYTES as u64)
+        {
+            return;
+        }
+        let final_url = cur_url.as_str().to_string();
+        let headers = resp.headers().clone();
+        if !zipp_shell::cache::is_preload_safe_response(&headers) {
+            return;
+        }
+        let is_css = follow_css
+            || headers
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("text/css"));
+        let cap = resp
+            .content_length()
+            .map(|n| (n as usize).min(4 * 1024 * 1024))
+            .unwrap_or(0);
+        let mut raw = Vec::with_capacity(cap);
+        while let Ok(Some(chunk)) = resp.chunk().await {
+            if raw.len().saturating_add(chunk.len()) > MAX_HTTP_RESPONSE_BYTES {
+                return;
+            }
+            raw.extend_from_slice(&chunk);
+        }
+        let bytes = Arc::new(raw);
+        if is_css {
+            for imp in extract_css_import_urls(&bytes, &final_url) {
+                if let Some(imp_handle) = zipp_shell::net::register_preload(&imp) {
+                    spawn_single_preload_task(
+                        rt_child.clone(),
+                        imp,
+                        imp_handle,
+                        false,
+                        ua.clone(),
+                    );
+                }
+            }
+        }
+        if final_url == url {
+            cache.store_arc("sub", &url, status, &headers, Arc::clone(&bytes));
+        }
+        handle.finish_arc(final_url, bytes);
+    });
 }
 
 /// Speculative HTML preload scanner: discovers `<link rel="stylesheet">`,
 /// `<link rel="preload" as="style|image|font">`, and initial `<img src>` URLs
-/// before JS runs, downloading them concurrently in the background so
-/// `HtmlDocument` consumes them with zero extra wait even on cold loads.
+/// before JS runs, downloading them concurrently on the shared async HTTP/2
+/// pool with zero OS thread spawns so `HtmlDocument` consumes them immediately.
 fn spawn_html_preloads(html: &str, page_url: &str) {
     zipp_shell::net::begin_page_preload();
     if !(page_url.starts_with("http://") || page_url.starts_with("https://")) {
         return;
     }
     let base_url = extract_base_url(html, page_url);
-    let lower = html.to_ascii_lowercase();
     let mut urls: Vec<String> = Vec::new();
     let push_url = |urls: &mut Vec<String>, raw: &str| {
         if urls.len() >= 16 {
@@ -3540,69 +4881,91 @@ fn spawn_html_preloads(html: &str, page_url: &str) {
         }
     };
 
-    // Scan `<link>` tags (stylesheets & preloads) and initial `<img>` tags.
+    // Zero-allocation scan for `<link>` and initial `<img>` tags, skipping HTML
+    // comments and inert/raw-text blocks (`<script>`, `<style>`, `<template>`, `<noscript>`).
     let mut pos = 0;
-    while pos < lower.len() && urls.len() < 16 {
-        let next_link = lower[pos..].find("<link");
-        let next_img = lower[pos..].find("<img");
-        let next_comment = lower[pos..].find("<!--");
-        let next_tag = match (next_link, next_img) {
-            (Some(a), Some(b)) => Some((a.min(b), a <= b)),
-            (Some(a), None) => Some((a, true)),
-            (None, Some(b)) => Some((b, false)),
-            (None, None) => None,
+    let hbytes = html.as_bytes();
+    while pos < html.len() && urls.len() < 16 {
+        let Some(lt_rel) = html[pos..].find('<') else {
+            break;
         };
-        if let Some(c_rel) = next_comment
-            && next_tag.is_none_or(|(t_rel, _)| c_rel < t_rel)
-        {
-            let c_abs = pos + c_rel;
-            pos = match lower[c_abs + 4..].find("-->") {
-                Some(end_rel) => c_abs + 4 + end_rel + 3,
+        let abs = pos + lt_rel;
+        if hbytes[abs..].starts_with(b"<!--") {
+            pos = match html[abs + 4..].find("-->") {
+                Some(end_rel) => abs + 4 + end_rel + 3,
                 None => break,
             };
             continue;
         }
-        let Some((rel_pos, is_link)) = next_tag else {
-            break;
+        let skip_block = |open: &[u8], close: &[u8]| -> Option<usize> {
+            let n = open.len();
+            if hbytes.get(abs..abs + n).is_some_and(|s| s.eq_ignore_ascii_case(open))
+                && matches!(hbytes.get(abs + n).copied(), Some(b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'/'))
+            {
+                let after_open = html[abs + n..].find('>').map(|r| abs + n + r + 1)?;
+                return Some(match find_ascii_ci(&html[after_open..], close) {
+                    Some(c_rel) => after_open + c_rel + close.len(),
+                    None => html.len(),
+                });
+            }
+            None
         };
-        let abs = pos + rel_pos;
-        let name_len = if is_link { 5 } else { 4 };
-        let after = lower.as_bytes().get(abs + name_len).copied();
-        if !matches!(after, Some(b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'/')) {
-            pos = abs + name_len;
+        if let Some(next_pos) = skip_block(b"<script", b"</script>")
+            .or_else(|| skip_block(b"<style", b"</style>"))
+            .or_else(|| skip_block(b"<template", b"</template>"))
+            .or_else(|| skip_block(b"<noscript", b"</noscript>"))
+        {
+            pos = next_pos;
+            continue;
+        }
+        let is_link = hbytes
+            .get(abs..abs + 5)
+            .is_some_and(|s| s.eq_ignore_ascii_case(b"<link"))
+            && matches!(hbytes.get(abs + 5).copied(), Some(b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'/'));
+        let is_img = !is_link
+            && hbytes
+                .get(abs..abs + 4)
+                .is_some_and(|s| s.eq_ignore_ascii_case(b"<img"))
+            && matches!(hbytes.get(abs + 4).copied(), Some(b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'/'));
+        if !is_link && !is_img {
+            pos = abs + 1;
             continue;
         }
         let Some(end_rel) = html[abs..].find('>') else {
             break;
         };
         let tag = &html[abs..abs + end_rel + 1];
-        if is_link {
-            if let Some(rel) = attr(tag, "rel") {
-                let is_style = rel
-                    .split_ascii_whitespace()
-                    .any(|t| t.eq_ignore_ascii_case("stylesheet"));
-                let is_preload = !is_style
-                    && rel
+        // Skip CORS-credentialed/anonymous subresources from credentialed preloads.
+        let has_crossorigin = find_ascii_ci(tag, b"crossorigin").is_some();
+        if !has_crossorigin {
+            if is_link {
+                if let Some(rel) = attr(tag, "rel") {
+                    let is_style = rel
                         .split_ascii_whitespace()
-                        .any(|t| t.eq_ignore_ascii_case("preload"));
-                let preload_ok = is_preload
-                    && attr(tag, "as").is_some_and(|a| {
-                        let a = a.trim();
-                        a.eq_ignore_ascii_case("style")
-                            || a.eq_ignore_ascii_case("image")
-                            || a.eq_ignore_ascii_case("font")
-                    });
-                if (is_style || preload_ok)
-                    && let Some(href) = attr(tag, "href")
-                {
-                    push_url(&mut urls, &href);
+                        .any(|t| t.eq_ignore_ascii_case("stylesheet"));
+                    let is_preload = !is_style
+                        && rel
+                            .split_ascii_whitespace()
+                            .any(|t| t.eq_ignore_ascii_case("preload"));
+                    let preload_ok = is_preload
+                        && attr(tag, "as").is_some_and(|a| {
+                            let a = a.trim();
+                            a.eq_ignore_ascii_case("style")
+                                || a.eq_ignore_ascii_case("image")
+                                || a.eq_ignore_ascii_case("font")
+                        });
+                    if (is_style || preload_ok)
+                        && let Some(href) = attr(tag, "href")
+                    {
+                        push_url(&mut urls, &href);
+                    }
                 }
-            }
-        } else if let Some(src) = attr(tag, "src") {
-            let loading_lazy = attr(tag, "loading")
-                .is_some_and(|v| v.trim().eq_ignore_ascii_case("lazy"));
-            if !loading_lazy {
-                push_url(&mut urls, &src);
+            } else if let Some(src) = attr(tag, "src") {
+                let loading_lazy = attr(tag, "loading")
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("lazy"));
+                if !loading_lazy {
+                    push_url(&mut urls, &src);
+                }
             }
         }
         pos = abs + end_rel + 1;
@@ -3613,14 +4976,15 @@ fn spawn_html_preloads(html: &str, page_url: &str) {
     }
 
     let cache = zipp_shell::cache::global();
-    // Each job carries `(url, handle, follow_css_imports)`.
-    let mut jobs: Vec<(String, zipp_shell::net::PreloadHandle, bool)> = Vec::new();
+    let rt = zipp_shell::net::preload_runtime_handle();
+    let ua = active_user_agent();
     let mut extra_imports: Vec<String> = Vec::new();
     for url in urls {
-        // Already fresh in cache -> zero network needed; Provider hits cache directly,
-        // but still inspect cached CSS for uncached `@import` targets (e.g. Google Fonts).
-        if let zipp_shell::cache::Lookup::Fresh(entry) = cache.lookup("sub", &url) {
-            if looks_like_css_url(&url) || entry.content_type.to_ascii_lowercase().starts_with("text/css") {
+        // Memory-fresh cache hit needs zero network; still inspect cached CSS for `@import`.
+        if let Ok(zipp_shell::cache::Lookup::Fresh(entry)) = cache.lookup_mem_or_disk_hint("sub", &url) {
+            if looks_like_css_url(&url)
+                || entry.content_type.to_ascii_lowercase().starts_with("text/css")
+            {
                 for imp in extract_css_import_urls(&entry.body, &url) {
                     if !extra_imports.contains(&imp) {
                         extra_imports.push(imp);
@@ -3631,101 +4995,19 @@ fn spawn_html_preloads(html: &str, page_url: &str) {
         }
         if let Some(handle) = zipp_shell::net::register_preload(&url) {
             let follow_css = looks_like_css_url(&url);
-            jobs.push((url, handle, follow_css));
+            spawn_single_preload_task(rt.clone(), url, handle, follow_css, ua.clone());
         }
     }
     for imp in extra_imports {
-        if matches!(cache.lookup("sub", &imp), zipp_shell::cache::Lookup::Fresh(_)) {
+        if matches!(
+            cache.lookup_mem_or_disk_hint("sub", &imp),
+            Ok(zipp_shell::cache::Lookup::Fresh(_))
+        ) {
             continue;
         }
         if let Some(handle) = zipp_shell::net::register_preload(&imp) {
-            jobs.push((imp, handle, false));
+            spawn_single_preload_task(rt.clone(), imp, handle, false, ua.clone());
         }
-    }
-    if jobs.is_empty() {
-        return;
-    }
-
-    let workers = jobs.len().min(6);
-    let queue = Arc::new(Mutex::new(std::collections::VecDeque::from(jobs)));
-    for i in 0..workers {
-        let queue = Arc::clone(&queue);
-        let _ = std::thread::Builder::new()
-            .name(format!("zipp-preload-{i}"))
-            .spawn(move || {
-                let cache = zipp_shell::cache::global();
-                let client = http_client();
-                loop {
-                    let next = queue
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .pop_front();
-                    let Some((url, handle, follow_css)) = next else {
-                        break;
-                    };
-                    let revalidate = match cache.lookup("sub", &url) {
-                        zipp_shell::cache::Lookup::Fresh(entry) => {
-                            let is_css = follow_css
-                                || entry.content_type.to_ascii_lowercase().starts_with("text/css");
-                            if is_css {
-                                enqueue_css_imports(&entry.body, &url, cache, &queue);
-                            }
-                            handle.finish(url, entry.body.as_ref().clone());
-                            continue;
-                        }
-                        zipp_shell::cache::Lookup::Revalidate(prev) => Some(prev),
-                        zipp_shell::cache::Lookup::Miss => None,
-                    };
-                    let ua = active_user_agent();
-                    let mut req = client
-                        .get(&url)
-                        .header(reqwest::header::USER_AGENT, ua.as_str());
-                    if let Some(ref prev) = revalidate {
-                        if let Some(ref etag) = prev.etag {
-                            req = req.header(reqwest::header::IF_NONE_MATCH, etag.as_str());
-                        }
-                        if let Some(ref lm) = prev.last_modified {
-                            req = req.header(reqwest::header::IF_MODIFIED_SINCE, lm.as_str());
-                        }
-                    }
-                    let Ok(resp) = req.send() else {
-                        continue;
-                    };
-                    let status = resp.status().as_u16();
-                    if status == 304
-                        && let Some(prev) = revalidate
-                    {
-                        let refreshed = cache.revalidate_304("sub", &url, prev, resp.headers());
-                        let is_css = follow_css
-                            || refreshed.content_type.to_ascii_lowercase().starts_with("text/css");
-                        if is_css {
-                            enqueue_css_imports(&refreshed.body, &url, cache, &queue);
-                        }
-                        handle.finish(url, refreshed.body.as_ref().clone());
-                        continue;
-                    }
-                    if !(200..300).contains(&status) {
-                        continue;
-                    }
-                    let final_url = resp.url().as_str().to_string();
-                    let headers = resp.headers().clone();
-                    let is_css = follow_css
-                        || headers
-                            .get(reqwest::header::CONTENT_TYPE)
-                            .and_then(|v| v.to_str().ok())
-                            .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("text/css"));
-                    let Ok(bytes) = read_response_capped(resp, MAX_HTTP_RESPONSE_BYTES, &url) else {
-                        continue;
-                    };
-                    if is_css {
-                        enqueue_css_imports(&bytes, &final_url, cache, &queue);
-                    }
-                    if final_url == url {
-                        cache.store("sub", &url, status, &headers, bytes.clone());
-                    }
-                    handle.finish(final_url, bytes);
-                }
-            });
     }
 }
 
@@ -3736,9 +5018,11 @@ fn render_page(
     fetch_ms: Option<u128>,
 ) -> (String, Option<String>, Option<ScriptState>) {
     *CURRENT_URL.lock().unwrap_or_else(|e| e.into_inner()) = url.to_string();
+    zipp_shell::cookies::set_active_document_url(Some(url));
     clear_failed_iframes();
     devtools::new_page(url, html);
-    spawn_html_preloads(html, url);
+    let base_url = extract_base_url(html, url);
+    spawn_html_preloads(html, &base_url);
     let html = html.to_string();
     let title_count_before = pending_window_title_count();
     let t_js = std::time::Instant::now();
@@ -3760,7 +5044,8 @@ fn render_page(
     let out = out
         .replace("class=\"no-js", "class=\"js")
         .replace("class=\"client-nojs", "class=\"client-js");
-    let out = inline_images(&out, url);
+    let out_base = extract_base_url(&out, url);
+    let out = inline_images(&out, &out_base);
     let js_title = last_window_title_since(title_count_before);
     let page_title = js_title.clone().or_else(|| history::extract_html_title(&out));
     history::record(url, page_title.as_deref());
@@ -3789,7 +5074,138 @@ fn render_page(
         "[PERF] Page: fetch={fetch} js={js_ms}ms post={post_ms}ms ({} bytes)",
         out.len()
     );
+    tabs::set_active_loading(false);
     (out, event_map_json, js_state)
+}
+
+/// Fast (~2ms) initial paint of raw HTML before JavaScript downloads/runs so the
+/// browser displays content progressively as stylesheets, images, and scripts load.
+fn render_initial_html(url: &str, html: &str, keep_loading: bool) -> String {
+    *CURRENT_URL.lock().unwrap_or_else(|e| e.into_inner()) = url.to_string();
+    zipp_shell::cookies::set_active_document_url(Some(url));
+    clear_failed_iframes();
+    devtools::new_page(url, html);
+    let base_url = extract_base_url(html, url);
+    spawn_html_preloads(html, &base_url);
+    let out = strip_noscript(html);
+    let out = out
+        .replace("class=\"no-js", "class=\"js")
+        .replace("class=\"client-nojs", "class=\"client-js");
+    let out_base = extract_base_url(&out, url);
+    let out = inline_images(&out, &out_base);
+    let page_title = history::extract_html_title(&out);
+    history::record(url, page_title.as_deref());
+    tabs::ensure_initialized(url);
+    if let Some(ref title) = page_title {
+        tabs::update_active_title(title);
+    } else {
+        tabs::update_active_title(&tabs::default_title_for_url(url));
+    }
+    if !keep_loading {
+        tabs::set_active_loading(false);
+    }
+    let active_title = tabs::active_title();
+    let window_title = if zipp_shell::profile::is_incognito() {
+        format!("{active_title} — Zipp Browser (Incognito)")
+    } else {
+        format!("{active_title} — Zipp Browser")
+    };
+    push_window_request(WindowRequest::Title(window_title));
+    wrap_with_toolbar(&out, url)
+}
+
+/// Minimal lightweight shell shown immediately when launching the browser onto
+/// a remote web URL so the window opens in ~100ms with an active loading wheel
+/// while the page fetches and renders progressively.
+fn loading_placeholder_html(url: &str) -> String {
+    let title = tabs::default_title_for_url(url);
+    let esc_title = escape_html_attr(&title);
+    let (bg, fg) = if system_prefers_dark() {
+        ("#0f172a", "#94a3b8")
+    } else {
+        ("#ffffff", "#64748b")
+    };
+    format!(
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>{esc_title}</title>\
+         <style>body{{margin:0;min-height:100vh;background:{bg};color:{fg};font-family:'Segoe UI',Arial,sans-serif;}}</style>\
+         </head><body></body></html>"
+    )
+}
+
+pub(crate) struct PreparedPageScripts {
+    pub(crate) tab_id: u64,
+    pub(crate) nav_gen: u64,
+    pub(crate) seed_json: String,
+    pub(crate) import_map: esm::ImportMap,
+    pub(crate) shim_prog: String,
+    pub(crate) classic_records: Vec<(devtools::ScriptKind, String, String, Option<String>)>,
+    pub(crate) prepared_scripts: Vec<(String, String, bool, usize)>,
+    pub(crate) esm_loaded_modules: Vec<(String, String)>,
+    pub(crate) esm_failures: Vec<(String, String)>,
+    pub(crate) esm_runtime_preamble: Option<String>,
+    pub(crate) esm_module_defs: Vec<(String, String)>,
+    pub(crate) esm_entry_runs: Vec<String>,
+    pub(crate) esm_module_count: usize,
+    pub(crate) esm_entry_count: usize,
+    pub(crate) esm_link_ms: u128,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ProgressiveNavStart {
+    tab_id: u64,
+    nav_gen: u64,
+    fetch_scope: u64,
+    has_scripts: bool,
+}
+
+pub(crate) enum ProgressivePayload {
+    Ready(Box<PreparedPageScripts>),
+    NoScripts { tab_id: u64, nav_gen: u64 },
+}
+
+static LAST_VIEWPORT: Mutex<(u32, u32)> = Mutex::new(INITIAL_WINDOW_SIZE);
+static NEXT_NAV_PROGRESSIVE: Mutex<Option<ProgressiveNavStart>> = Mutex::new(None);
+static PROGRESSIVE_READY: Mutex<Option<ProgressivePayload>> = Mutex::new(None);
+
+fn last_viewport() -> (u32, u32) {
+    *LAST_VIEWPORT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn set_last_viewport(vp: (u32, u32)) {
+    if vp.0 > 0 && vp.1 > 0 {
+        *LAST_VIEWPORT.lock().unwrap_or_else(|e| e.into_inner()) = vp;
+    }
+}
+
+fn set_next_progressive_nav(info: Option<ProgressiveNavStart>) {
+    *NEXT_NAV_PROGRESSIVE.lock().unwrap_or_else(|e| e.into_inner()) = info;
+}
+
+fn take_next_progressive_nav() -> Option<ProgressiveNavStart> {
+    NEXT_NAV_PROGRESSIVE.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+fn set_progressive_payload(payload: ProgressivePayload) {
+    *PROGRESSIVE_READY.lock().unwrap_or_else(|e| e.into_inner()) = Some(payload);
+}
+
+pub(crate) fn take_progressive_payload(tab_id: u64, nav_gen: u64) -> Option<ProgressivePayload> {
+    let mut guard = PROGRESSIVE_READY.lock().unwrap_or_else(|e| e.into_inner());
+    let matches = match guard.as_ref() {
+        Some(ProgressivePayload::Ready(p)) => p.tab_id == tab_id && p.nav_gen == nav_gen,
+        Some(ProgressivePayload::NoScripts { tab_id: t, nav_gen: g }) => *t == tab_id && *g == nav_gen,
+        None => false,
+    };
+    if matches {
+        guard.take()
+    } else {
+        None
+    }
+}
+
+pub(crate) fn clear_pending_progressive() {
+    *NEXT_NAV_PROGRESSIVE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *PROGRESSIVE_READY.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// The page shown when a load fails.
@@ -3904,12 +5320,32 @@ fn user_just_acted() -> bool {
 pub(crate) enum WindowRequest {
     Title(String),
     Fullscreen(bool),
+    PointerLock { scope: u64, flid: Option<u32> },
 }
 
 static WINDOW_REQUESTS: Mutex<Vec<WindowRequest>> = Mutex::new(Vec::new());
 
 fn push_window_request(request: WindowRequest) {
     WINDOW_REQUESTS.lock().unwrap_or_else(|e| e.into_inner()).push(request);
+}
+
+/// Drain pending pointer lock requests belonging to `scope` (top-level or iframe).
+pub(crate) fn take_pointer_lock_requests(scope: u64) -> Vec<Option<u32>> {
+    let mut guard = WINDOW_REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = Vec::new();
+    let mut remaining = Vec::with_capacity(guard.len());
+    for req in guard.drain(..) {
+        match req {
+            WindowRequest::PointerLock { scope: req_scope, flid }
+                if req_scope == scope || req_scope == 0 || scope == 0 =>
+            {
+                out.push(flid);
+            }
+            other => remaining.push(other),
+        }
+    }
+    *guard = remaining;
+    out
 }
 
 fn pending_window_title_count() -> usize {
@@ -3938,11 +5374,22 @@ fn last_window_title_since(before: usize) -> Option<String> {
 
 /// Carry out what the page asked of its window since last time.
 pub(crate) fn apply_window_requests(doc: &zipp_dom::BaseDocument) {
-    let requests = std::mem::take(&mut *WINDOW_REQUESTS.lock().unwrap_or_else(|e| e.into_inner()));
-    for request in requests {
+    let mut guard = WINDOW_REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut remaining = Vec::new();
+    let mut to_run = Vec::new();
+    for request in guard.drain(..) {
+        match request {
+            WindowRequest::PointerLock { .. } => remaining.push(request),
+            other => to_run.push(other),
+        }
+    }
+    *guard = remaining;
+    drop(guard);
+    for request in to_run {
         match request {
             WindowRequest::Title(title) => doc.shell_provider.set_window_title(title),
             WindowRequest::Fullscreen(on) => doc.shell_provider.set_fullscreen(on),
+            WindowRequest::PointerLock { .. } => {}
         }
     }
 }
@@ -4411,6 +5858,8 @@ fn screenshot(url: &str, out_path: &str, width: u32, height: u32) -> bool {
                     buttons: MouseEventButtons::Primary,
                     mods: Default::default(),
                     details: PointerDetails::default(),
+                    movement_x: 0.0,
+                    movement_y: 0.0,
                 };
                 let clicks: u32 = std::env::var("ZIPP_UICLICK_N")
                     .ok()
@@ -4508,6 +5957,8 @@ fn screenshot(url: &str, out_path: &str, width: u32, height: u32) -> bool {
                 buttons: MouseEventButtons::empty(),
                 mods: Default::default(),
                 details: PointerDetails::default(),
+                movement_x: 0.0,
+                movement_y: 0.0,
             }));
         }
         doc.handle_ui_event(UiEvent::Wheel(WheelEvent {
@@ -4520,7 +5971,9 @@ fn screenshot(url: &str, out_path: &str, width: u32, height: u32) -> bool {
             buttons: MouseEventButtons::empty(),
             mods: Default::default(),
         }));
-        doc.as_mut().resolve(ANIMATION_SETTLE_SECS);
+        let _ = doc.run_tasks();
+        doc.as_mut().resolve(ANIMATION_SETTLE_SECS * 2.0);
+        doc.as_mut().resolve(ANIMATION_SETTLE_SECS * 6.0);
         let vs = doc.as_ref().viewport_scroll();
         crate::blog!("[SCROLL] requested {dy}px -> viewport_scroll.y={}", vs.y);
     }
@@ -4627,68 +6080,151 @@ fn run_zipp_js(
     })
 }
 
-fn run_zipp_js_inner(
-    html: &str,
-    page_url: &str,
-    viewport: (u32, u32),
-) -> Option<(String, String, ScriptState)> {
-    DOC_URL.with(|d| *d.borrow_mut() = url::Url::parse(page_url).ok());
-    let fetch_scope = async_fetch::new_scope();
-    let _fetch_guard = async_fetch::ScopeGuard::enter(fetch_scope);
-    let base_url = extract_base_url(html, page_url);
-    enum ScriptSlot {
-        External(String),
-        Inline(String, String),
+/// Find the closing `>` of an HTML opening tag starting at `abs`, ignoring `>`
+/// inside single- or double-quoted attribute values.
+fn find_html_tag_end(html: &str, abs: usize) -> Option<usize> {
+    let bytes = html.as_bytes();
+    let mut i = abs;
+    let mut quote: u8 = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote != 0 {
+            if b == quote {
+                quote = 0;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = b;
+        } else if b == b'>' {
+            return Some(i + 1);
+        }
+        i += 1;
     }
+    None
+}
+
+/// WHATWG Infra §4.6 JavaScript MIME type essence match (after stripping `;params`).
+fn is_js_mime_type(ty: &str) -> bool {
+    let essence = ty.split(';').next().unwrap_or("").trim();
+    essence.is_empty()
+        || matches!(
+            essence,
+            "text/javascript"
+                | "application/javascript"
+                | "application/ecmascript"
+                | "application/x-ecmascript"
+                | "application/x-javascript"
+                | "text/ecmascript"
+                | "text/javascript1.0"
+                | "text/javascript1.1"
+                | "text/javascript1.2"
+                | "text/javascript1.3"
+                | "text/javascript1.4"
+                | "text/javascript1.5"
+                | "text/jscript"
+                | "text/livescript"
+                | "text/x-ecmascript"
+                | "text/x-javascript"
+        )
+}
+
+enum ScriptSlot {
+    External { url: String, defer: bool, dom_idx: usize },
+    Inline { url: String, code: String, dom_idx: usize },
+}
+
+struct ScriptPlan {
+    base_url: String,
+    script_slots: Vec<ScriptSlot>,
+    module_entries: Vec<String>,
+    module_preloads: Vec<String>,
+    inline_modules: HashMap<String, String>,
+    import_map: esm::ImportMap,
+    importmap_records: Vec<(String, String)>,
+}
+
+fn extract_script_plan(html: &str, page_url: &str) -> Option<ScriptPlan> {
+    let base_url = extract_base_url(html, page_url);
     let mut script_slots: Vec<ScriptSlot> = Vec::new();
-    // `<script type="module">` entries are linked separately: their source is ES
-    // module syntax, which is a syntax error in the classic program the rest of
-    // the pipeline builds. Before this, the whole bundle was concatenated in as
-    // a script and died at `import.meta is only valid in modules`.
     let mut module_entries: Vec<String> = Vec::new();
     let mut module_preloads: Vec<String> = Vec::new();
-    // Inline modules' source, by the URL each is linked under (the page's, with
-    // a fragment of its own), so they join the graph in document order.
     let mut inline_modules: HashMap<String, String> = HashMap::new();
     let mut import_map = esm::ImportMap::default();
+    let mut importmap_records: Vec<(String, String)> = Vec::new();
     let lower_html = html.to_ascii_lowercase();
+    let bytes = lower_html.as_bytes();
     let mut pos = 0;
-    while pos < lower_html.len() {
-        let next_script = lower_html[pos..].find("<script");
-        let next_link = lower_html[pos..].find("<link");
-        let next_comment = lower_html[pos..].find("<!--");
-        let next_tag = match (next_script, next_link) {
-            (Some(s), Some(l)) => Some((s.min(l), s <= l)),
-            (Some(s), None) => Some((s, true)),
-            (None, Some(l)) => Some((l, false)),
-            (None, None) => None,
+    let mut script_dom_counter: usize = 0;
+    // Track nesting inside `<template>` so inert scripts inside templates are never executed.
+    let mut template_depth: usize = 0;
+
+    while pos < bytes.len() {
+        let Some(lt_rel) = lower_html[pos..].find('<') else {
+            break;
         };
-        if let Some(c_rel) = next_comment
-            && next_tag.is_none_or(|(t_rel, _)| c_rel < t_rel)
-        {
-            let c_abs = pos + c_rel;
-            pos = match lower_html[c_abs + 4..].find("-->") {
-                Some(end_rel) => c_abs + 4 + end_rel + 3,
+        let abs = pos + lt_rel;
+        if bytes[abs..].starts_with(b"<!--") {
+            pos = match lower_html[abs + 4..].find("-->") {
+                Some(end_rel) => abs + 4 + end_rel + 3,
                 None => break,
             };
             continue;
         }
-        let Some((start, is_script_tag)) = next_tag else {
-            break;
-        };
-        let abs = pos + start;
-        let name_len = if is_script_tag { 7 } else { 5 };
-        let after_tag_name = lower_html.as_bytes().get(abs + name_len).copied();
-        if !matches!(after_tag_name, Some(b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'/')) {
-            pos = abs + name_len;
+        if bytes[abs..].starts_with(b"</template")
+            && matches!(bytes.get(abs + 10), Some(b'>' | b' ' | b'\t' | b'\n' | b'\r'))
+        {
+            template_depth = template_depth.saturating_sub(1);
+            pos = find_html_tag_end(html, abs).unwrap_or(bytes.len());
             continue;
         }
-        let Some(tag_end_rel) = html[abs..].find('>') else {
-            break;
-        };
-        let tag_end = abs + tag_end_rel + 1;
-        let tag = &html[abs..tag_end];
-        if !is_script_tag {
+        if bytes[abs..].starts_with(b"<template")
+            && matches!(bytes.get(abs + 9), Some(b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/'))
+        {
+            template_depth += 1;
+            pos = find_html_tag_end(html, abs).unwrap_or(bytes.len());
+            continue;
+        }
+        if template_depth > 0 {
+            pos = abs + 1;
+            continue;
+        }
+        let mut skipped_raw = false;
+        for &(open, close) in &[
+            ("<textarea", "</textarea"),
+            ("<noscript", "</noscript"),
+            ("<style", "</style"),
+            ("<title", "</title"),
+            ("<xmp", "</xmp"),
+        ] {
+            if lower_html[abs..].starts_with(open)
+                && matches!(
+                    bytes.get(abs + open.len()),
+                    Some(b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/')
+                )
+            {
+                let Some(tag_end) = find_html_tag_end(html, abs) else {
+                    pos = bytes.len();
+                    skipped_raw = true;
+                    break;
+                };
+                pos = match lower_html[tag_end..].find(close) {
+                    Some(end_rel) => find_html_tag_end(html, tag_end + end_rel).unwrap_or(bytes.len()),
+                    None => bytes.len(),
+                };
+                skipped_raw = true;
+                break;
+            }
+        }
+        if skipped_raw {
+            continue;
+        }
+
+        if bytes[abs..].starts_with(b"<link")
+            && matches!(bytes.get(abs + 5), Some(b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'/'))
+        {
+            let Some(tag_end) = find_html_tag_end(html, abs) else {
+                break;
+            };
+            let tag = &html[abs..tag_end];
             if let Some(rel) = attr(tag, "rel")
                 && rel
                     .split_ascii_whitespace()
@@ -4703,62 +6239,83 @@ fn run_zipp_js_inner(
             pos = tag_end;
             continue;
         }
-        let ty = attr(tag, "type").unwrap_or_default();
-        let ty = ty.trim().to_ascii_lowercase();
-        let is_nomodule = attr(tag, "nomodule").is_some();
-        // A `type` that names a non-JS format (importmap, application/json,
-        // text/template) is data, not code, and must not be executed.
-        // Module-capable browsers also ignore `<script nomodule>`.
-        let is_js = !is_nomodule
-            && (ty.is_empty()
-                || ty == "module"
-                || ty == "text/javascript"
-                || ty == "application/javascript");
-        if let Some(src) = attr(tag, "src") {
-            let full = resolve(&base_url, &src);
-            if ty == "module" && !is_nomodule {
-                module_entries.push(full);
-            } else if is_js {
-                script_slots.push(ScriptSlot::External(full));
-            }
-        } else if is_js || ty == "importmap" {
-            // INLINE script. These were skipped entirely, so a page whose
-            // behaviour lives in a `<script>` block ran none of it — the tag was
-            // parsed for `src`, found none, and moved on.
-            let body_start = tag_end;
-            if let Some(close) = lower_html[body_start..].find("</script") {
-                let code = &html[body_start..body_start + close];
-                if ty == "importmap" {
-                    import_map.add(code, &base_url, &resolve);
-                    devtools::record_script(
-                        devtools::ScriptKind::ImportMap,
-                        &format!("{page_url}#importmap{abs}"),
-                        code.to_string(),
-                        None,
-                    );
-                } else if !code.trim().is_empty() {
-                    if ty == "module" {
-                        // An inline module still needs linking; give it a URL of
-                        // its own so relative specifiers resolve against the page.
-                        let url = format!("{base_url}#inline-module-{}", inline_modules.len());
-                        inline_modules.insert(url.clone(), code.to_string());
-                        module_entries.push(url);
-                    } else {
-                        let inline_url = format!("{page_url}#inline{abs}");
-                        script_slots.push(ScriptSlot::Inline(inline_url, code.to_string()));
-                    }
+
+        if bytes[abs..].starts_with(b"<script")
+            && matches!(bytes.get(abs + 7), Some(b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'/'))
+        {
+            let Some(tag_end) = find_html_tag_end(html, abs) else {
+                break;
+            };
+            let tag = &html[abs..tag_end];
+            let dom_idx = script_dom_counter;
+            script_dom_counter += 1;
+
+            let (body_slice, next_pos) = match lower_html[tag_end..].find("</script") {
+                Some(close_rel) => {
+                    let close_abs = tag_end + close_rel;
+                    let after_close = find_html_tag_end(html, close_abs).unwrap_or(bytes.len());
+                    (&html[tag_end..close_abs], after_close)
                 }
-                pos = body_start + close;
-                continue;
+                None => (&html[tag_end..], bytes.len()),
+            };
+
+            let ty_raw = attr(tag, "type").unwrap_or_default();
+            let ty_lower = ty_raw.trim().to_ascii_lowercase();
+            let ty_essence = ty_lower.split(';').next().unwrap_or("").trim();
+            let is_nomodule = attr(tag, "nomodule").is_some();
+            let is_module = !is_nomodule && ty_essence == "module";
+            let is_js = !is_nomodule && (is_module || is_js_mime_type(&ty_lower));
+            let is_defer = attr(tag, "defer").is_some() && attr(tag, "async").is_none();
+
+            if let Some(src) = attr(tag, "src") {
+                let full = resolve(&base_url, src.trim());
+                if is_module {
+                    module_entries.push(full);
+                } else if is_js {
+                    script_slots.push(ScriptSlot::External {
+                        url: full,
+                        defer: is_defer,
+                        dom_idx,
+                    });
+                }
+            } else if ty_essence == "importmap" {
+                import_map.add(body_slice, &base_url, &resolve);
+                importmap_records.push((format!("{page_url}#importmap{abs}"), body_slice.to_string()));
+            } else if is_js && !body_slice.trim().is_empty() {
+                if is_module {
+                    let url = format!("{base_url}#inline-module-{}", inline_modules.len());
+                    inline_modules.insert(url.clone(), body_slice.to_string());
+                    module_entries.push(url);
+                } else {
+                    let inline_url = format!("{page_url}#inline{abs}");
+                    script_slots.push(ScriptSlot::Inline {
+                        url: inline_url,
+                        code: body_slice.to_string(),
+                        dom_idx,
+                    });
+                }
             }
+            pos = next_pos;
+            continue;
         }
-        pos = tag_end;
+
+        pos = abs + 1;
     }
     if script_slots.is_empty() && module_entries.is_empty() {
         return None;
     }
-    IMPORT_MAP.with(|m| *m.borrow_mut() = import_map.clone());
+    Some(ScriptPlan {
+        base_url,
+        script_slots,
+        module_entries,
+        module_preloads,
+        inline_modules,
+        import_map,
+        importmap_records,
+    })
+}
 
+fn build_shim_prog(html: &str, page_url: &str, viewport: (u32, u32)) -> String {
     static BASE_SHIM: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let base_shim = BASE_SHIM.get_or_init(|| {
         let dom_shim = platform_shim_desktop(&format!("{}\n{}", include_str!("console_shim.js"), include_str!("dom_shim.js")));
@@ -4768,9 +6325,6 @@ fn run_zipp_js_inner(
         );
         strip_js_shim(&combined)
     });
-    let router_helpers = include_str!("router_helpers.js");
-    // Single-pass placeholder substitution so page URL/title values containing
-    // placeholder tokens cannot trigger cross-substitution or JS injection.
     let escaped_url = js_quoted(page_url);
     let escaped_title = js_quoted(&page_title(html));
     let vw_str = viewport.0.to_string();
@@ -4802,6 +6356,423 @@ fn run_zipp_js_inner(
     if is_mobile_view() {
         shim_prog.push_str("\nif (typeof __zippSetMobileMode === \"function\") __zippSetMobileMode(true);\n");
     }
+    shim_prog
+}
+
+type PreparedClassic = (
+    Vec<(devtools::ScriptKind, String, String, Option<String>)>,
+    Vec<(String, String, bool, usize)>,
+);
+
+fn fetch_and_prepare_classic_scripts(
+    slots_ref: &[ScriptSlot],
+    page_url: &str,
+    fetch_scope: u64,
+    js_from_ref: &Option<String>,
+    js_to_ref: &Option<String>,
+) -> PreparedClassic {
+    let router_helpers = include_str!("router_helpers.js");
+    let ext_indices: Vec<usize> = slots_ref
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| matches!(s, ScriptSlot::External { .. }).then_some(i))
+        .collect();
+    let mut fetched_ext: HashMap<usize, Result<String, String>> = HashMap::new();
+    if ext_indices.len() == 1 {
+        let idx = ext_indices[0];
+        if let ScriptSlot::External { url, .. } = &slots_ref[idx] {
+            let _pg = ThreadPageGuard::enter(page_url);
+            let _fg = async_fetch::ScopeGuard::enter(fetch_scope);
+            fetched_ext.insert(idx, fetch(url));
+        }
+    } else if ext_indices.len() > 1 {
+        let workers = ext_indices.len().min(8);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let results: Vec<Mutex<Option<Result<String, String>>>> =
+            (0..ext_indices.len()).map(|_| Mutex::new(None)).collect();
+        std::thread::scope(|inner| {
+            for _ in 0..workers {
+                inner.spawn(|| {
+                    let _pg = ThreadPageGuard::enter(page_url);
+                    let _fg = async_fetch::ScopeGuard::enter(fetch_scope);
+                    loop {
+                        let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if k >= ext_indices.len() {
+                            break;
+                        }
+                        let idx = ext_indices[k];
+                        if let ScriptSlot::External { url, .. } = &slots_ref[idx] {
+                            let r = fetch(url);
+                            *results[k].lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+                        }
+                    }
+                });
+            }
+        });
+        for (idx, slot) in ext_indices.into_iter().zip(results) {
+            let r = slot
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(|| Err("script fetch did not complete".into()));
+            fetched_ext.insert(idx, r);
+        }
+    }
+
+    let mut records: Vec<(devtools::ScriptKind, String, String, Option<String>)> =
+        Vec::with_capacity(slots_ref.len());
+    let mut prepared_scripts: Vec<(String, String, bool, usize)> =
+        Vec::with_capacity(slots_ref.len());
+    for (i, slot) in slots_ref.iter().enumerate() {
+        let (kind, script_url, source, is_defer, dom_idx) = match slot {
+            ScriptSlot::External { url, defer, dom_idx } => match fetched_ext.remove(&i) {
+                Some(Ok(src)) => (devtools::ScriptKind::Classic, url.clone(), src, *defer, *dom_idx),
+                Some(Err(err)) => {
+                    records.push((
+                        devtools::ScriptKind::Classic,
+                        url.clone(),
+                        String::new(),
+                        Some(err),
+                    ));
+                    continue;
+                }
+                None => continue,
+            },
+            ScriptSlot::Inline { url, code, dom_idx } => {
+                (devtools::ScriptKind::Inline, url.clone(), code.clone(), false, *dom_idx)
+            }
+        };
+        records.push((kind, script_url.clone(), source.clone(), None));
+        let patched = if source.contains("function v(e,t,n,r){let a=D(")
+            || source.contains("let i=null;for(let l=0;null==i&&l<o.length;++l){let e=R(a);i=T(o[l],e,r)}")
+        {
+            source
+                .replace(
+                    "function v(e,t,n,r){let a=D(",
+                    &format!("function v(e,t,n,r){{{router_helpers}let a=__RD("),
+                )
+                .replace(
+                    "let i=null;for(let l=0;null==i&&l<o.length;++l){let e=R(a);i=T(o[l],e,r)}",
+                    "var i=null;for(var __ml=0;null==i&&__ml<o.length;++__ml){var __me=__RR(a);i=__RT(o[__ml],__me,r)}",
+                )
+        } else {
+            source
+        };
+        let patched = match (js_from_ref, js_to_ref) {
+            (Some(from), Some(to)) if patched.contains(from.as_str()) => {
+                crate::blog!("[JS] substituted {} bytes of page source", from.len());
+                patched.replace(from.as_str(), to.as_str())
+            }
+            _ => patched,
+        };
+        let prepared = js_opt::prepare_script_owned(patched);
+        prepared_scripts.push((script_url, prepared, is_defer, dom_idx));
+    }
+    (records, prepared_scripts)
+}
+
+fn prepare_esm_module_defs(raw_defs: Vec<(String, String)>) -> Vec<(String, String)> {
+    if raw_defs.len() >= 2 {
+        let max_threads = std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .min(raw_defs.len())
+            .min(8);
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let slots: Vec<Mutex<Option<(String, String)>>> =
+            raw_defs.into_iter().map(|p| Mutex::new(Some(p))).collect();
+        let slots_ref = &slots;
+        std::thread::scope(|s| {
+            for _ in 0..max_threads {
+                s.spawn(|| {
+                    loop {
+                        let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= slots_ref.len() {
+                            break;
+                        }
+                        let taken = slots_ref[i]
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take();
+                        if let Some((u, def)) = taken {
+                            let prep = js_opt::prepare_script_owned(def);
+                            *slots_ref[i].lock().unwrap_or_else(|e| e.into_inner()) = Some((u, prep));
+                        }
+                    }
+                });
+            }
+        });
+        slots
+            .into_iter()
+            .filter_map(|m| m.into_inner().ok().flatten())
+            .collect()
+    } else {
+        raw_defs
+            .into_iter()
+            .map(|(u, def)| (u, js_opt::prepare_script_owned(def)))
+            .collect()
+    }
+}
+
+/// Prepare all page scripts, ES modules, AST rewrites, and DOM seed JSON completely
+/// off the UI thread so progressive navigation never blocks the window event loop.
+fn prepare_page_scripts(
+    html: &str,
+    page_url: &str,
+    viewport: (u32, u32),
+    fetch_scope: u64,
+    tab_id: u64,
+    nav_gen: u64,
+) -> Option<PreparedPageScripts> {
+    stacker::maybe_grow(64 * 1024 * 1024, 64 * 1024 * 1024, || {
+        let _page_guard = ThreadPageGuard::enter(page_url);
+        let _fetch_guard = async_fetch::ScopeGuard::enter(fetch_scope);
+        let plan = extract_script_plan(html, page_url)?;
+        if nav_gen != 0 && !tabs::is_active_nav_gen(tab_id, nav_gen) {
+            return None;
+        }
+        let shim_prog = build_shim_prog(html, page_url, viewport);
+        let js_from = std::env::var("ZIPP_JS_FROM").ok();
+        let js_to = std::env::var("ZIPP_JS_TO").ok();
+
+        let (seed_json, classic_out, esm_out) = std::thread::scope(|scope| {
+            let classic_handle = if plan.script_slots.is_empty() {
+                None
+            } else {
+                let slots_ref = &plan.script_slots;
+                let js_from_ref = &js_from;
+                let js_to_ref = &js_to;
+                Some(scope.spawn(move || {
+                    fetch_and_prepare_classic_scripts(
+                        slots_ref,
+                        page_url,
+                        fetch_scope,
+                        js_from_ref,
+                        js_to_ref,
+                    )
+                }))
+            };
+            let esm_handle = if plan.module_entries.is_empty() {
+                None
+            } else {
+                let entries_ref = &plan.module_entries;
+                let preloads_ref = &plan.module_preloads;
+                let inline_ref = &plan.inline_modules;
+                let import_map_ref = &plan.import_map;
+                Some(scope.spawn(move || {
+                    let t_link = std::time::Instant::now();
+                    let fetch_module = |url: &str| match inline_ref.get(url) {
+                        Some(code) => Ok((code.clone(), url.to_string())),
+                        None => {
+                            let _pg = ThreadPageGuard::enter(page_url);
+                            let _fg = async_fetch::ScopeGuard::enter(fetch_scope);
+                            fetch_module_with_final_url(url)
+                        }
+                    };
+                    let resolve_module = |base: &str, spec: &str| {
+                        import_map_ref.resolve_specifier(base, spec, &resolve)
+                    };
+                    let linked = esm::link_graph_lazy_with_preloads(
+                        entries_ref,
+                        preloads_ref,
+                        import_map_ref.fingerprint(),
+                        &fetch_module,
+                        &resolve_module,
+                    );
+                    let link_ms = t_link.elapsed().as_millis();
+                    (linked, link_ms)
+                }))
+            };
+
+            let seed_json = seed::body_json(html).unwrap_or_default();
+            let classic_out = classic_handle.and_then(|h| h.join().ok());
+            let esm_out = esm_handle.and_then(|h| h.join().ok());
+            (seed_json, classic_out, esm_out)
+        });
+
+        if nav_gen != 0 && !tabs::is_active_nav_gen(tab_id, nav_gen) {
+            return None;
+        }
+
+        let (mut classic_records, prepared_scripts) = classic_out.unwrap_or_default();
+        for (im_url, im_src) in plan.importmap_records {
+            classic_records.insert(0, (devtools::ScriptKind::ImportMap, im_url, im_src, None));
+        }
+
+        let mut esm_loaded_modules = Vec::new();
+        let mut esm_failures = Vec::new();
+        let mut esm_runtime_preamble = None;
+        let mut esm_module_defs = Vec::new();
+        let mut esm_entry_runs = Vec::new();
+        let mut esm_module_count = 0usize;
+        let esm_entry_count = plan.module_entries.len();
+        let mut esm_link_ms = 0u128;
+
+        if let Some((linked, link_ms)) = esm_out {
+            esm_module_count = linked.module_count;
+            esm_link_ms = link_ms;
+            if let Ok(path) = std::env::var("ZIPP_DUMP_LINKED") {
+                let _ = std::fs::write(&path, linked.combined_source());
+                crate::blog!("[ESM] wrote linked graph to {path}");
+            }
+            esm_loaded_modules = linked.loaded_modules;
+            esm_failures = linked.failures;
+            let mut preamble = String::with_capacity(esm::MODULE_RUNTIME_JS.len() + 256);
+            if std::env::var_os("ZIPP_DEBUG_ESM").is_some() {
+                preamble.push_str("\nvar __zippEsmDebug=true;\n");
+            }
+            preamble.push_str(&format!("\nvar __zippImportMap = {};\n", plan.import_map.to_js()));
+            preamble.push_str(esm::MODULE_RUNTIME_JS);
+            esm_module_defs = prepare_esm_module_defs(linked.module_defs);
+            esm_runtime_preamble = Some(preamble);
+            esm_entry_runs = linked.entry_runs;
+        }
+
+        Some(PreparedPageScripts {
+            tab_id,
+            nav_gen,
+            seed_json,
+            import_map: plan.import_map,
+            shim_prog,
+            classic_records,
+            prepared_scripts,
+            esm_loaded_modules,
+            esm_failures,
+            esm_runtime_preamble,
+            esm_module_defs,
+            esm_entry_runs,
+            esm_module_count,
+            esm_entry_count,
+            esm_link_ms,
+        })
+    })
+}
+
+/// Compile and initialize the DOM shim on the UI thread from background-prepared
+/// scripts, recording scripts in DevTools and setting `SEED` + `IMPORT_MAP`.
+pub(crate) fn init_script_state_from_prepared(
+    prep: &PreparedPageScripts,
+) -> Result<(ScriptState, u128), String> {
+    stacker::maybe_grow(64 * 1024 * 1024, 64 * 1024 * 1024, || {
+        IMPORT_MAP.with(|m| *m.borrow_mut() = prep.import_map.clone());
+        SEED.with(|s| *s.borrow_mut() = prep.seed_json.clone());
+        for (kind, url, src, err) in &prep.classic_records {
+            devtools::record_script(*kind, url, src.clone(), err.clone());
+        }
+        if prep.esm_runtime_preamble.is_some() {
+            crate::blog!(
+                "[ESM] Linked {} modules from {} entr{} in {}ms (lazy dynamic imports)",
+                prep.esm_module_count,
+                prep.esm_entry_count,
+                if prep.esm_entry_count == 1 { "y" } else { "ies" },
+                prep.esm_link_ms,
+            );
+            for (mod_url, mod_src) in &prep.esm_loaded_modules {
+                let kind = if mod_url.contains("#inline-module-") {
+                    devtools::ScriptKind::Inline
+                } else {
+                    devtools::ScriptKind::Module
+                };
+                devtools::record_script(kind, mod_url, mod_src.clone(), None);
+            }
+            for (url, err) in &prep.esm_failures {
+                crate::blog!("[ESM] FAILED {url}: {err}");
+                console::push(console::Level::Error, format!("module {url} failed to load: {err}"));
+                devtools::record_script(devtools::ScriptKind::Module, url, String::new(), Some(err.clone()));
+            }
+        }
+        let esm_source_len: usize = prep
+            .esm_runtime_preamble
+            .as_ref()
+            .map_or(0, |p| p.len())
+            + prep.esm_module_defs.iter().map(|(_, d)| d.len()).sum::<usize>();
+        let total_bytes: usize = prep.shim_prog.len()
+            + prep.prepared_scripts.iter().map(|(_, s, _, _)| s.len()).sum::<usize>()
+            + esm_source_len;
+        crate::blog!(
+            "[JS] Compiling {} bytes ({} script{}, {})...",
+            total_bytes,
+            prep.prepared_scripts.len(),
+            if prep.prepared_scripts.len() == 1 { "" } else { "s" },
+            if prep.esm_runtime_preamble.is_some() { "+esm" } else { "classic" }
+        );
+        let t_compile = std::time::Instant::now();
+        let mut s = compile_script(&prep.shim_prog)?;
+        let compile_ms = t_compile.elapsed().as_millis();
+        s.set_host_call_ctx(Box::new(browser_host_call_ctx));
+        s.run_init()?;
+        if s.set_promise_rejection_hook("__zippOnPromiseRejection").is_err() {
+            s.set_unhandled_rejection_sink(Box::new(|reason| {
+                crate::blog!("[JS] Uncaught (in promise) {reason}");
+                console::push(console::Level::Error, format!("Uncaught (in promise) {reason}"));
+            }));
+        } else if std::env::var_os("ZIPP_LOG_ALL_REJECTIONS").is_some() {
+            let _ = s.run_script("__zippLogAllRejections = true;");
+        }
+        Ok((s, compile_ms))
+    })
+}
+
+pub(crate) fn run_one_page_script(state: &mut ScriptState, label: &str, code: &str) {
+    stacker::maybe_grow(64 * 1024 * 1024, 64 * 1024 * 1024, || {
+        match state.run_script(code) {
+            Ok(_) => {}
+            Err(e) if js_opt::is_register_limit_error(&e) => {
+                crate::blog!("[JS] {label}: hit 32768-register limit, retrying with aggressive AST split...");
+                let agg = js_opt::prepare_script_aggressive(code);
+                if let Err(e2) = state.run_script(&agg) {
+                    crate::blog!("[JS] Script error ({label}): {e2}");
+                    console::push(console::Level::Error, e2);
+                }
+            }
+            Err(e) => {
+                let line = e
+                    .split("<anonymous>:")
+                    .nth(1)
+                    .and_then(|at| at.split(':').next()?.trim().parse::<usize>().ok())
+                    .and_then(|n| code.lines().nth(n.saturating_sub(1)))
+                    .map(|l| l.chars().take(240).collect::<String>());
+                crate::blog!("[JS] Uncaught ({label}): {e}");
+                if let Some(line) = &line {
+                    crate::blog!("[JS]   at: {line}");
+                }
+                console::push(
+                    console::Level::Error,
+                    match line {
+                        Some(line) => format!("{e}\n  at: {line}"),
+                        None => e,
+                    },
+                );
+            }
+        }
+        state.run_microtasks();
+    });
+}
+
+pub(crate) fn run_classic_page_script(state: &mut ScriptState, label: &str, code: &str, dom_idx: usize) {
+    let _ = state.call_global("__zippSetCurrentScript", &[JsValue::Number(dom_idx as f64)]);
+    run_one_page_script(state, label, code);
+    let _ = state.call_global("__zippSetCurrentScript", &[JsValue::Number(-1.0)]);
+}
+
+pub(crate) fn run_esm_entry_call(state: &mut ScriptState, entry_url: &str) {
+    let call = format!("__zippRunModule({});", json_quote(entry_url));
+    run_one_page_script(state, entry_url, &call);
+}
+
+fn run_zipp_js_inner(
+    html: &str,
+    page_url: &str,
+    viewport: (u32, u32),
+) -> Option<(String, String, ScriptState)> {
+    let _page_guard = ThreadPageGuard::enter(page_url);
+    let fetch_scope = async_fetch::new_scope();
+    let _fetch_guard = async_fetch::ScopeGuard::enter(fetch_scope);
+    let plan = extract_script_plan(html, page_url)?;
+    let base_url = plan.base_url;
+    for (im_url, im_src) in plan.importmap_records {
+        devtools::record_script(devtools::ScriptKind::ImportMap, &im_url, im_src, None);
+    }
+    IMPORT_MAP.with(|m| *m.borrow_mut() = plan.import_map.clone());
+    let shim_prog = build_shim_prog(html, page_url, viewport);
 
     // Overlap main-thread DOM seeding + shim compilation + `run_init()` with
     // parallel background fetching & AST preparation of classic scripts and ESM
@@ -4811,129 +6782,38 @@ fn run_zipp_js_inner(
     let js_from = std::env::var("ZIPP_JS_FROM").ok();
     let js_to = std::env::var("ZIPP_JS_TO").ok();
     let (state_res, classic_out, esm_out) = std::thread::scope(|scope| {
-
-        let classic_handle = if script_slots.is_empty() {
+        let classic_handle = if plan.script_slots.is_empty() {
             None
         } else {
-            let slots_ref = &script_slots;
+            let slots_ref = &plan.script_slots;
             let js_from_ref = &js_from;
             let js_to_ref = &js_to;
             Some(scope.spawn(move || {
-                // Fetch all external classic `<script src>` tags in parallel while
-                // preserving document order for devtools recording and execution.
-                let ext_indices: Vec<usize> = slots_ref
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, s)| matches!(s, ScriptSlot::External(_)).then_some(i))
-                    .collect();
-                let mut fetched_ext: HashMap<usize, Result<String, String>> = HashMap::new();
-                if ext_indices.len() == 1 {
-                    let idx = ext_indices[0];
-                    if let ScriptSlot::External(url) = &slots_ref[idx] {
-                        let _pg = ThreadPageGuard::enter(page_url);
-                        let _fg = async_fetch::ScopeGuard::enter(fetch_scope);
-                        fetched_ext.insert(idx, fetch(url));
-                    }
-                } else if ext_indices.len() > 1 {
-                    let workers = ext_indices.len().min(8);
-                    let next = std::sync::atomic::AtomicUsize::new(0);
-                    let results: Vec<Mutex<Option<Result<String, String>>>> =
-                        (0..ext_indices.len()).map(|_| Mutex::new(None)).collect();
-                    std::thread::scope(|inner| {
-                        for _ in 0..workers {
-                            inner.spawn(|| {
-                                let _pg = ThreadPageGuard::enter(page_url);
-                                let _fg = async_fetch::ScopeGuard::enter(fetch_scope);
-                                loop {
-                                    let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                    if k >= ext_indices.len() {
-                                        break;
-                                    }
-                                    let idx = ext_indices[k];
-                                    if let ScriptSlot::External(url) = &slots_ref[idx] {
-                                        let r = fetch(url);
-                                        *results[k].lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
-                                    }
-                                }
-                            });
-                        }
-                    });
-                    for (idx, slot) in ext_indices.into_iter().zip(results) {
-                        let r = slot
-                            .into_inner()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .unwrap_or_else(|| Err("script fetch did not complete".into()));
-                        fetched_ext.insert(idx, r);
-                    }
-                }
-
-                let mut records: Vec<(devtools::ScriptKind, String, String, Option<String>)> =
-                    Vec::with_capacity(slots_ref.len());
-                let mut prepared_scripts: Vec<(String, String)> = Vec::with_capacity(slots_ref.len());
-                for (i, slot) in slots_ref.iter().enumerate() {
-                    let (kind, script_url, source) = match slot {
-                        ScriptSlot::External(url) => match fetched_ext.remove(&i) {
-                            Some(Ok(src)) => (devtools::ScriptKind::Classic, url.clone(), src),
-                            Some(Err(err)) => {
-                                records.push((
-                                    devtools::ScriptKind::Classic,
-                                    url.clone(),
-                                    String::new(),
-                                    Some(err),
-                                ));
-                                continue;
-                            }
-                            None => continue,
-                        },
-                        ScriptSlot::Inline(url, code) => {
-                            (devtools::ScriptKind::Inline, url.clone(), code.clone())
-                        }
-                    };
-                    records.push((kind, script_url.clone(), source.clone(), None));
-                    let patched = if source.contains("function v(e,t,n,r){let a=D(")
-                        || source.contains("let i=null;for(let l=0;null==i&&l<o.length;++l){let e=R(a);i=T(o[l],e,r)}")
-                    {
-                        source
-                            .replace(
-                                "function v(e,t,n,r){let a=D(",
-                                &format!("function v(e,t,n,r){{{router_helpers}let a=__RD("),
-                            )
-                            .replace(
-                                "let i=null;for(let l=0;null==i&&l<o.length;++l){let e=R(a);i=T(o[l],e,r)}",
-                                "var i=null;for(var __ml=0;null==i&&__ml<o.length;++__ml){var __me=__RR(a);i=__RT(o[__ml],__me,r)}",
-                            )
-                    } else {
-                        source
-                    };
-                    let patched = match (js_from_ref, js_to_ref) {
-                        (Some(from), Some(to)) if patched.contains(from.as_str()) => {
-                            crate::blog!("[JS] substituted {} bytes of page source", from.len());
-                            patched.replace(from.as_str(), to.as_str())
-                        }
-                        _ => patched,
-                    };
-                    let prepared = js_opt::prepare_script_owned(patched);
-                    prepared_scripts.push((script_url, prepared));
-                }
-                (records, prepared_scripts)
+                fetch_and_prepare_classic_scripts(
+                    slots_ref,
+                    page_url,
+                    fetch_scope,
+                    js_from_ref,
+                    js_to_ref,
+                )
             }))
         };
 
-        let esm_handle = if module_entries.is_empty() {
+        let esm_handle = if plan.module_entries.is_empty() {
             None
         } else {
-            let entries_ref = &module_entries;
-            let preloads_ref = &module_preloads;
-            let inline_ref = &inline_modules;
-            let import_map_ref = &import_map;
+            let entries_ref = &plan.module_entries;
+            let preloads_ref = &plan.module_preloads;
+            let inline_ref = &plan.inline_modules;
+            let import_map_ref = &plan.import_map;
             Some(scope.spawn(move || {
                 let t_link = std::time::Instant::now();
                 let fetch_module = |url: &str| match inline_ref.get(url) {
-                    Some(code) => Ok(code.clone()),
+                    Some(code) => Ok((code.clone(), url.to_string())),
                     None => {
                         let _pg = ThreadPageGuard::enter(page_url);
                         let _fg = async_fetch::ScopeGuard::enter(fetch_scope);
-                        fetch(url)
+                        fetch_module_with_final_url(url)
                     }
                 };
                 let resolve_module =
@@ -4981,55 +6861,65 @@ fn run_zipp_js_inner(
         devtools::record_script(kind, &url, src, err);
     }
 
-    let mut module_bundle: Option<String> = None;
+    let mut esm_runtime_preamble: Option<String> = None;
+    let mut esm_module_defs: Vec<(String, String)> = Vec::new();
+    let mut esm_entry_runs: Vec<String> = Vec::new();
+    let mut esm_source_len: usize = 0;
     if let Some((linked, link_ms)) = esm_out {
         crate::blog!(
             "[ESM] Linked {} modules from {} entr{} in {}ms (lazy dynamic imports)",
             linked.module_count,
-            module_entries.len(),
-            if module_entries.len() == 1 { "y" } else { "ies" },
+            plan.module_entries.len(),
+            if plan.module_entries.len() == 1 { "y" } else { "ies" },
             link_ms,
         );
-        for (mod_url, mod_src) in &linked.loaded_modules {
+        if let Ok(path) = std::env::var("ZIPP_DUMP_LINKED") {
+            let _ = std::fs::write(&path, linked.combined_source());
+            crate::blog!("[ESM] wrote linked graph to {path}");
+        }
+        for (mod_url, mod_src) in linked.loaded_modules {
             let kind = if mod_url.contains("#inline-module-") {
                 devtools::ScriptKind::Inline
             } else {
                 devtools::ScriptKind::Module
             };
-            devtools::record_script(kind, mod_url, mod_src.clone(), None);
+            devtools::record_script(kind, &mod_url, mod_src, None);
         }
         for (url, err) in &linked.failures {
             crate::blog!("[ESM] FAILED {url}: {err}");
             console::push(console::Level::Error, format!("module {url} failed to load: {err}"));
             devtools::record_script(devtools::ScriptKind::Module, url, String::new(), Some(err.clone()));
         }
-        let mut mod_src = String::with_capacity(linked.source.len() + esm::MODULE_RUNTIME_JS.len() + 256);
+        let mut preamble = String::with_capacity(esm::MODULE_RUNTIME_JS.len() + 256);
         if std::env::var_os("ZIPP_DEBUG_ESM").is_some() {
-            mod_src.push_str("\nvar __zippEsmDebug=true;\n");
+            preamble.push_str("\nvar __zippEsmDebug=true;\n");
         }
-        mod_src.push_str(&format!("\nvar __zippImportMap = {};\n", import_map.to_js()));
-        mod_src.push_str(esm::MODULE_RUNTIME_JS);
-        mod_src.push_str(&linked.source);
-        if let Ok(path) = std::env::var("ZIPP_DUMP_LINKED") {
-            let _ = std::fs::write(&path, &linked.source);
-            crate::blog!("[ESM] wrote linked graph to {path}");
-        }
-        module_bundle = Some(mod_src);
+        preamble.push_str(&format!("\nvar __zippImportMap = {};\n", plan.import_map.to_js()));
+        preamble.push_str(esm::MODULE_RUNTIME_JS);
+        esm_module_defs = prepare_esm_module_defs(linked.module_defs);
+        esm_source_len = preamble.len()
+            + esm_module_defs.iter().map(|(_, d)| d.len()).sum::<usize>();
+        esm_runtime_preamble = Some(preamble);
+        esm_entry_runs = linked.entry_runs;
     }
 
     let total_bytes: usize = shim_prog.len()
-        + prepared_scripts.iter().map(|(_, s)| s.len()).sum::<usize>()
-        + module_bundle.as_ref().map_or(0, String::len);
+        + prepared_scripts.iter().map(|(_, s, _, _)| s.len()).sum::<usize>()
+        + esm_source_len;
     if let Ok(path) = std::env::var("ZIPP_DUMP_PROGRAM") {
         let mut dump = shim_prog.clone();
-        for (u, s) in &prepared_scripts {
+        for (u, s, _, _) in &prepared_scripts {
             dump.push_str(&format!("\n/* === {u} === */\n"));
             dump.push_str(s);
             dump.push('\n');
         }
-        if let Some(m) = &module_bundle {
+        if let Some(p) = &esm_runtime_preamble {
             dump.push_str("\n/* === ESM === */\n");
-            dump.push_str(m);
+            dump.push_str(p);
+            for (u, def) in &esm_module_defs {
+                dump.push_str(&format!("\n/* === ESM: {u} === */\n"));
+                dump.push_str(def);
+            }
         }
         let _ = std::fs::write(&path, &dump);
         crate::blog!("[JS] wrote the program to {path}");
@@ -5039,7 +6929,7 @@ fn run_zipp_js_inner(
         total_bytes,
         prepared_scripts.len(),
         if prepared_scripts.len() == 1 { "" } else { "s" },
-        if module_bundle.is_some() { "+esm" } else { "classic" }
+        if esm_runtime_preamble.is_some() { "+esm" } else { "classic" }
     );
     let mut state = match state_res {
         Ok(s) => s,
@@ -5051,50 +6941,32 @@ fn run_zipp_js_inner(
     };
     let t_init = init_start;
 
-    // Run each classic `<script>` tag independently via `run_script`, matching
-    // HTML's ScriptEvaluation model: each tag gets its own 32,768-register
-    // frame, global declarations persist across tags, microtasks drain after
-    // each tag, and an error in one tag does not abort subsequent tags.
-    let run_one = |state: &mut ScriptState, label: &str, code: &str| {
-        match state.run_script(code) {
-            Ok(_) => {}
-            Err(e) if js_opt::is_register_limit_error(&e) => {
-                crate::blog!("[JS] {label}: hit 32768-register limit, retrying with aggressive AST split...");
-                let agg = js_opt::prepare_script_aggressive(code);
-                if let Err(e2) = state.run_script(&agg) {
-                    crate::blog!("[JS] Script error ({label}): {e2}");
-                    console::push(console::Level::Error, e2);
-                }
-            }
-            Err(e) => {
-                let line = e
-                    .split("<anonymous>:")
-                    .nth(1)
-                    .and_then(|at| at.split(':').next()?.trim().parse::<usize>().ok())
-                    .and_then(|n| code.lines().nth(n.saturating_sub(1)))
-                    .map(|l| l.chars().take(240).collect::<String>());
-                crate::blog!("[JS] Uncaught ({label}): {e}");
-                if let Some(line) = &line {
-                    crate::blog!("[JS]   at: {line}");
-                }
-                console::push(
-                    console::Level::Error,
-                    match line {
-                        Some(line) => format!("{e}\n  at: {line}"),
-                        None => e,
-                    },
-                );
-            }
+    // Phase 1: parser-blocking classic scripts (inline + non-defer external) in document order.
+    for (script_url, code, is_defer, dom_idx) in &prepared_scripts {
+        if !is_defer {
+            run_classic_page_script(&mut state, script_url, code, *dom_idx);
         }
-        state.run_microtasks();
-    };
-
-    for (script_url, code) in &prepared_scripts {
-        run_one(&mut state, script_url, code);
     }
-    if let Some(mod_src) = &module_bundle {
-        run_one(&mut state, "esm-graph", mod_src);
+    // Phase 2: deferred classic scripts in document order.
+    for (script_url, code, is_defer, dom_idx) in &prepared_scripts {
+        if *is_defer {
+            run_classic_page_script(&mut state, script_url, code, *dom_idx);
+        }
     }
+    // Phase 3: ES modules (deferred by spec; isolated per-module registration & entry run).
+    if let Some(preamble) = &esm_runtime_preamble {
+        run_one_page_script(&mut state, "esm-runtime", preamble);
+        for (mod_url, def_code) in &esm_module_defs {
+            run_one_page_script(&mut state, mod_url, def_code);
+        }
+        for entry_url in &esm_entry_runs {
+            run_esm_entry_call(&mut state, entry_url);
+        }
+    }
+    // Phase 4: Document lifecycle events (`readyState` interactive -> `DOMContentLoaded` ->
+    // `readyState` complete -> `window` `load` & `pageshow`).
+    let _ = state.call_global("__zippFinishDocumentLoad", &[]);
+    state.run_microtasks();
     // Settle: run the page's event loop until it is quiet -- each due timer
     // and posted message as a task, the VM's microtasks after each (an awaited
     // fetch's continuation, a `.then`), and up to two animation frames once
@@ -5338,6 +7210,26 @@ impl NavigationProvider for BrowserNavProvider {
                 "history" => {
                     let target = tabs::navigate_active("zipp:history".to_string());
                     self.load_target(target);
+                    return;
+                }
+                "stop" => {
+                    clear_pending_progressive();
+                    tabs::stop_active_loading();
+                    self.wake_tabbar();
+                    return;
+                }
+                "reload-or-stop" => {
+                    if tabs::active_is_loading() {
+                        clear_pending_progressive();
+                        tabs::stop_active_loading();
+                        self.wake_tabbar();
+                    } else {
+                        let current = tabs::active_url();
+                        PAGE_CACHE.lock().unwrap_or_else(|e| e.into_inner()).remove(&current);
+                        zipp_shell::cache::invalidate(&current);
+                        let target = tabs::active_reload();
+                        self.load_target(target);
+                    }
                     return;
                 }
                 "reload" => {
@@ -5597,9 +7489,35 @@ impl NavigationProvider for BrowserNavProvider {
             return;
         }
 
+        // Script `location.reload()` / `location.replace()` / `history.go(delta)` helpers.
+        if options.content_type == "application/x-zipp-reload" {
+            let current = tabs::active_url();
+            PAGE_CACHE.lock().unwrap_or_else(|e| e.into_inner()).remove(&current);
+            zipp_shell::cache::invalidate(&current);
+            let target = tabs::active_reload();
+            self.load_target(target);
+            return;
+        }
+        if options.content_type == "application/x-zipp-go" {
+            let delta = url::Url::parse(&url)
+                .ok()
+                .and_then(|u| {
+                    u.query_pairs()
+                        .find(|(k, _)| k == "delta")
+                        .and_then(|(_, v)| v.parse::<isize>().ok())
+                })
+                .unwrap_or(0);
+            if let Some(target) = tabs::active_go(delta) {
+                self.load_target(target);
+            }
+            return;
+        }
+
         // A link to a fragment of the page already showing is a scroll, not a
-        // navigation (unless the user asked to open it in a new tab).
+        // navigation (unless the user asked to open it in a new tab or POST a form).
+        let is_post_form = options.method == zipp_dom::traits_src::net::Method::POST;
         if !options.new_tab
+            && !is_post_form
             && let Ok(target) = url::Url::parse(&url)
             && let Some(fragment) = target.fragment() {
                 let current = tabs::active_url();
@@ -5619,12 +7537,12 @@ impl NavigationProvider for BrowserNavProvider {
                     return;
                 }
             }
-        // Another document: the server never sees the fragment.
-        if let Some((base, _)) = url.split_once('#') {
-            url = base.to_string();
-        }
+        // Preserve `#fragment` across cross-document navigations (OAuth `#access_token=...`,
+        // hash routers, anchor links): HTTP requests strip `#fragment` on the wire while
+        // `viewers::fetch_document_with_request` preserves it on `final_url`.
 
         // Check if this is an address bar or New Tab search form submission.
+        let mut from_address_bar = false;
         if chrome && url.contains("__nav_url=") {
             if let Ok(parsed) = url::Url::parse(&url)
                 && let Some((_, typed)) = parsed.query_pairs().find(|(k, _)| k == "__nav_url")
@@ -5633,14 +7551,44 @@ impl NavigationProvider for BrowserNavProvider {
                     return;
                 }
                 url = normalize_url(&typed);
+                from_address_bar = true;
                 crate::blog!("[NAV] Address bar -> {url}");
             }
         } else {
             let lower = url.to_ascii_lowercase();
+            // Handle `javascript:` links by executing in the active page's JS VM
+            // rather than destroying the document with a failed navigation!
+            if let Some(raw_js) = url
+                .strip_prefix("javascript:")
+                .or_else(|| url.strip_prefix("JAVASCRIPT:"))
+                .or_else(|| {
+                    lower
+                        .starts_with("javascript:")
+                        .then(|| &url["javascript:".len()..])
+                })
+            {
+                let decoded = urlencoding::decode(raw_js)
+                    .map(|c| c.into_owned())
+                    .unwrap_or_else(|_| raw_js.to_string());
+                if !decoded.trim().is_empty() {
+                    push_pending_js_url(decoded);
+                    self.wake_tabbar();
+                }
+                return;
+            }
+            // External non-document schemes (`mailto:`, `tel:`, etc.) must never
+            // replace the active document with an error page.
+            if lower.starts_with("mailto:")
+                || lower.starts_with("tel:")
+                || lower.starts_with("sms:")
+                || lower.starts_with("magnet:")
+                || lower.starts_with("intent:")
+            {
+                crate::blog!("[NAV] ignored external link scheme: {url}");
+                return;
+            }
             let active = tabs::active_url();
             if lower.starts_with("file:") && !active.starts_with("file:") {
-                // A page on the web does not open the machine's files, by a link
-                // or by script. The person can, by typing the address.
                 crate::blog!("[NAV] refused: a page on the web may not open {url}");
                 console::push(console::Level::Error, format!("Not allowed to load local resource: {url}"));
                 return;
@@ -5658,22 +7606,54 @@ impl NavigationProvider for BrowserNavProvider {
             }
         }
 
+        let initiator_url = if from_address_bar {
+            None
+        } else {
+            let active = tabs::active_url();
+            (!active.is_empty() && !tabs::is_internal_url(&active)).then_some(active)
+        };
+
+        let post_payload = if is_post_form {
+            page_cache_clear();
+            let (ct, bytes) = match &options.document_resource {
+                zipp_dom::traits_src::net::Body::Form(form_data) => {
+                    viewers::encode_form_body(&options.content_type, form_data)
+                }
+                zipp_dom::traits_src::net::Body::Bytes(b) => {
+                    (options.content_type.clone(), b.to_vec())
+                }
+                zipp_dom::traits_src::net::Body::Empty => {
+                    (options.content_type.clone(), Vec::new())
+                }
+            };
+            Some(viewers::FormPostPayload {
+                content_type: ct,
+                body: bytes,
+            })
+        } else {
+            None
+        };
+
         if options.new_tab {
             if options.background {
                 let (tab_id, _) = tabs::open_new_tab(Some(url.clone()), false, true);
                 self.wake_tabbar();
-                self.prefetch_background_tab(tab_id, url);
+                self.prefetch_background_tab(tab_id, url, initiator_url);
             } else {
                 let (_, target) = tabs::open_new_tab(Some(url), true, true);
                 if let Some(target) = target {
-                    self.load_target(target);
+                    self.load_target_with_request(target, post_payload, initiator_url);
                 }
             }
             return;
         }
 
-        let target = tabs::navigate_active(url);
-        self.load_target(target);
+        let target = if options.content_type == "application/x-zipp-replace" {
+            tabs::replace_active(url)
+        } else {
+            tabs::navigate_active(url)
+        };
+        self.load_target_with_request(target, post_payload, initiator_url);
     }
 }
 
@@ -5687,7 +7667,7 @@ impl BrowserNavProvider {
 
     /// Fetch a background tab asynchronously to populate its title & cached HTML
     /// without disturbing the active tab.
-    fn prefetch_background_tab(&self, tab_id: u64, url: String) {
+    fn prefetch_background_tab(&self, tab_id: u64, url: String, initiator_url: Option<String>) {
         if tabs::is_internal_url(&url) {
             return;
         }
@@ -5697,9 +7677,14 @@ impl BrowserNavProvider {
             .spawn(move || {
                 let (final_url, contents) = match page_cache_get(&url) {
                     Some(hit) => hit,
-                    None => match viewers::fetch_document(&url, true) {
+                    None => match viewers::fetch_document_with_request(
+                        &url,
+                        None,
+                        initiator_url.as_deref(),
+                        true,
+                    ) {
                         Ok(doc) => {
-                            page_cache_put(url.clone(), doc.final_url.clone(), doc.html.clone());
+                            page_cache_put(url.clone(), doc.final_url.clone(), doc.html.clone(), doc.cacheable);
                             (doc.final_url, doc.html)
                         }
                         Err(e) => (url.clone(), error_page(&url, &e)),
@@ -5719,21 +7704,24 @@ impl BrowserNavProvider {
     /// or fetch on a worker thread guarded by `(tab_id, nav_gen)` so late
     /// responses never clobber a tab the user has already switched away from.
     fn load_target(&self, target: tabs::TabTarget) {
+        self.load_target_with_request(target, None, None);
+    }
+
+    fn load_target_with_request(
+        &self,
+        target: tabs::TabTarget,
+        post: Option<viewers::FormPostPayload>,
+        initiator_url: Option<String>,
+    ) {
+        clear_pending_progressive();
         let last_web = tabs::last_web_url();
-        if let Some(html) = internal_page_html(&target.url, None, None, last_web.as_deref()) {
+        if post.is_none()
+            && let Some(html) = internal_page_html(&target.url, None, None, last_web.as_deref())
+        {
+            tabs::set_active_loading(false);
             self.proxy.send_event(zipp_shell::ShellEvent::NavigationLoad {
                 url: target.url,
                 contents: html,
-                retain_scroll_position: false,
-                is_md: false,
-            });
-            return;
-        }
-        if let Some(cached_html) = target.cached_html {
-            crate::blog!("[NAV] Instant tab switch -> {}", target.url);
-            self.proxy.send_event(zipp_shell::ShellEvent::NavigationLoad {
-                url: target.url,
-                contents: cached_html,
                 retain_scroll_position: false,
                 is_md: false,
             });
@@ -5743,32 +7731,74 @@ impl BrowserNavProvider {
         let tab_id = target.id;
         let nav_gen = target.nav_gen;
         let url = target.url;
+        let pre_cached_html = if post.is_none() { target.cached_html } else { None };
 
-        // Immediately reflect loading indicator on the tab bar if it takes a moment.
+        // Immediately show the spinning loading wheel & progress bar on the chrome!
+        if pre_cached_html.is_some() {
+            tabs::set_tab_loading(tab_id, nav_gen, true);
+        }
         self.wake_tabbar();
 
         std::thread::Builder::new()
             .stack_size(64 * 1024 * 1024)
             .spawn(move || {
-                // Only the fetch happens here. The page's JS runs on the main
-                // thread, in the document builder, so that its live state can
-                // stay attached to the document it rendered.
-                let cached = page_cache_get(&url);
-                let (final_url, contents) = match cached {
-                    Some((final_url, html)) => {
-                        crate::blog!("[NAV] Cache hit for {url}");
-                        (final_url, html)
-                    }
-                    None => {
-                        crate::blog!("[NAV] Loading {url}...");
-                        match viewers::fetch_document(&url, true) {
-                            Ok(doc) => {
-                                page_cache_put(url.clone(), doc.final_url.clone(), doc.html.clone());
-                                (doc.final_url, doc.html)
-                            }
-                            Err(e) => {
-                                crate::blog!("[NAV] Fetch error: {e}");
-                                (url.clone(), error_page(&url, &e))
+                let is_post = post.is_some();
+                let (final_url, contents) = if let Some(cached_html) = pre_cached_html {
+                    crate::blog!("[NAV] Instant tab switch -> {url}");
+                    (url.clone(), cached_html)
+                } else {
+                    let cached = if is_post { None } else { page_cache_get(&url) };
+                    match cached {
+                        Some((final_url, html)) => {
+                            crate::blog!("[NAV] Cache hit for {url}");
+                            (final_url, html)
+                        }
+                        None => {
+                            crate::blog!("[NAV] {} {url}...", if is_post { "POST" } else { "Loading" });
+                            match viewers::fetch_document_with_request(
+                                &url,
+                                post,
+                                initiator_url.as_deref(),
+                                true,
+                            ) {
+                                Ok(doc) if doc.no_content => {
+                                    // HTTP 204/205: keep the current document intact per RFC 9110.
+                                    crate::blog!("[NAV] 204/205 No Content for {url}; keeping current page");
+                                    tabs::set_tab_loading(tab_id, nav_gen, false);
+                                    proxy.send_event(zipp_shell::ShellEvent::Embedder(Arc::new(())));
+                                    return;
+                                }
+                                Ok(mut doc) => {
+                                    // Follow immediate 0-second `<meta http-equiv="refresh">` (and HTTP `Refresh:`)
+                                    // on scriptless redirect stubs where JS never executes.
+                                    let mut meta_hops = 0u8;
+                                    while meta_hops < 5
+                                        && !has_script_tag(&doc.html)
+                                        && let Some((0, next_url)) = extract_meta_refresh(&doc.html, &doc.final_url)
+                                        && next_url != doc.final_url
+                                        && (next_url.starts_with("http://") || next_url.starts_with("https://"))
+                                    {
+                                        meta_hops += 1;
+                                        crate::blog!("[NAV] <meta refresh 0s> -> {next_url}");
+                                        match viewers::fetch_document_with_request(
+                                            &next_url,
+                                            None,
+                                            Some(&doc.final_url),
+                                            true,
+                                        ) {
+                                            Ok(next_doc) if !next_doc.no_content => doc = next_doc,
+                                            _ => break,
+                                        }
+                                    }
+                                    if !is_post {
+                                        page_cache_put(url.clone(), doc.final_url.clone(), doc.html.clone(), doc.cacheable);
+                                    }
+                                    (doc.final_url, doc.html)
+                                }
+                                Err(e) => {
+                                    crate::blog!("[NAV] Fetch error: {e}");
+                                    (url.clone(), error_page(&url, &e))
+                                }
                             }
                         }
                     }
@@ -5776,20 +7806,72 @@ impl BrowserNavProvider {
                 if final_url != url {
                     tabs::update_tab_url_if_matches(tab_id, &url, &final_url);
                 }
+                let has_scripts = has_script_tag(&contents);
                 let title = history::extract_html_title(&contents);
-                tabs::store_tab_html(tab_id, &final_url, contents.clone(), title.as_deref());
-                if tabs::is_active_nav_gen(tab_id, nav_gen) {
-                    proxy.send_event(zipp_shell::ShellEvent::NavigationLoad {
-                        url: final_url,
-                        contents,
-                        retain_scroll_position: false,
-                        is_md: false,
-                    });
-                } else {
-                    // User moved on to another tab while this fetch was in flight:
-                    // update the background tab's title without clobbering the active tab.
+                tabs::store_tab_html_keeping_loading(
+                    tab_id,
+                    &final_url,
+                    contents.clone(),
+                    title.as_deref(),
+                    true,
+                );
+                if !tabs::is_active_nav_gen(tab_id, nav_gen) {
+                    tabs::set_tab_loading(tab_id, nav_gen, false);
                     proxy.send_event(zipp_shell::ShellEvent::Embedder(Arc::new(())));
+                    return;
                 }
+
+                // Stage 1: paint the initial HTML immediately on the UI thread while
+                // stylesheets, images, and scripts stream in progressively!
+                let fetch_scope = async_fetch::new_scope();
+                set_next_progressive_nav(Some(ProgressiveNavStart {
+                    tab_id,
+                    nav_gen,
+                    fetch_scope,
+                    has_scripts,
+                }));
+                let scroll_fragment = final_url
+                    .split_once('#')
+                    .map(|(_, f)| f)
+                    .filter(|f| !f.is_empty())
+                    .map(|f| {
+                        urlencoding::decode(f)
+                            .map(|d| d.into_owned())
+                            .unwrap_or_else(|_| f.to_string())
+                    });
+                proxy.send_event(zipp_shell::ShellEvent::NavigationLoad {
+                    url: final_url.clone(),
+                    contents: contents.clone(),
+                    retain_scroll_position: false,
+                    is_md: false,
+                });
+                if let Some(fragment) = scroll_fragment {
+                    proxy.send_event(zipp_shell::ShellEvent::ScrollToFragment { fragment });
+                }
+
+                // Stage 2: download & prepare all `<script>` tags and ES modules
+                // off the UI thread, then hand them to `JsEventBridge::run_tasks`.
+                if has_scripts {
+                    let viewport = last_viewport();
+                    let prepared = prepare_page_scripts(
+                        &contents,
+                        &final_url,
+                        viewport,
+                        fetch_scope,
+                        tab_id,
+                        nav_gen,
+                    );
+                    if !tabs::is_active_nav_gen(tab_id, nav_gen) {
+                        return;
+                    }
+                    match prepared {
+                        Some(prep) => set_progressive_payload(ProgressivePayload::Ready(Box::new(prep))),
+                        None => set_progressive_payload(ProgressivePayload::NoScripts { tab_id, nav_gen }),
+                    }
+                } else {
+                    set_progressive_payload(ProgressivePayload::NoScripts { tab_id, nav_gen });
+                }
+                proxy.send_event(zipp_shell::ShellEvent::Embedder(Arc::new(())));
             })
             .ok();
     }
@@ -5846,14 +7928,34 @@ pub(crate) fn chrome_css(console_open: bool, mobile_open: bool) -> String {
         ("none", "transparent", "transparent", "none")
     };
     let mobile_bg = if mobile_open { active_bg } else { "transparent" };
+    let (spin_track, spin_arc, prog_bg) = if incognito {
+        (
+            "rgba(196, 181, 253, 0.24)",
+            "#c4b5fd",
+            "linear-gradient(90deg, rgba(167,139,250,0) 0%, #a78bfa 45%, #c4b5fd 75%, rgba(196,181,253,0) 100%)",
+        )
+    } else {
+        (
+            "rgba(124, 58, 237, 0.20)",
+            "#7c3aed",
+            "linear-gradient(90deg, rgba(124,58,237,0) 0%, #7c3aed 40%, #3b82f6 80%, rgba(59,130,246,0) 100%)",
+        )
+    };
     format!(
         "html {{ border-top:{band}px solid transparent !important; box-sizing:border-box !important; margin:0 !important; max-width:none !important; }}\n\
-         #__zipp_chrome {{ top:-{band}px; }}\n\
+         @keyframes __zipp_spin {{ from {{ transform:rotate(0deg); }} to {{ transform:rotate(360deg); }} }}\n\
+         @keyframes __zipp_bar {{ 0% {{ left:-35%; width:35%; }} 50% {{ left:30%; width:45%; }} 100% {{ left:100%; width:25%; }} }}\n\
+         #__zipp_chrome, #__zipp_chrome *:not(.__zt_spin):not(.__zt_prog_bar):not(#__zipp_progress), #__zipp_console, #__zipp_console * {{ margin:0; padding:0; border:0; border-radius:0; background:transparent; box-shadow:none; text-shadow:none; transform:none; filter:none; letter-spacing:normal; word-spacing:normal; text-transform:none; text-indent:0; float:none; clear:none; position:static; min-width:0; min-height:0; max-width:none; max-height:none; opacity:1; visibility:visible; vertical-align:baseline; font-style:normal; font-variant:normal; outline:none; }}\n\
+         #__zipp_chrome svg, #__zipp_console svg {{ display:block !important; margin:0 !important; padding:0 !important; border:0 !important; background:transparent !important; opacity:1 !important; transform:none !important; filter:none !important; position:static !important; float:none !important; box-shadow:none !important; max-width:none !important; max-height:none !important; }}\n\
+         #__zipp_chrome {{ position:fixed !important; left:0 !important; right:0 !important; top:-{band}px !important; }}\n\
+         #__zipp_chrome .__zt_spin {{ display:inline-block !important; width:14px !important; height:14px !important; border-radius:999px !important; border:2px solid {spin_track} !important; border-top-color:{spin_arc} !important; box-sizing:border-box !important; flex-shrink:0 !important; animation:__zipp_spin 0.75s linear infinite !important; }}\n\
+         #__zipp_progress {{ position:absolute !important; left:0 !important; right:0 !important; bottom:0 !important; height:2px !important; overflow:hidden !important; pointer-events:none !important; background:transparent !important; margin:0 !important; padding:0 !important; }}\n\
+         #__zipp_progress .__zt_prog_bar {{ display:block !important; position:absolute !important; top:0 !important; bottom:0 !important; height:2px !important; border-radius:999px !important; background:{prog_bg} !important; animation:__zipp_bar 1.15s ease-in-out infinite !important; }}\n\
          #__zipp_navbar a:hover {{ background:{hover_bg}; }}\n\
          #__zipp_tabbar .__zt_inactive:hover {{ background:{tab_hover_bg} !important; }}\n\
          #__zipp_tabbar .__zt_close:hover {{ background:{close_hover_bg} !important; color:{close_hover_fg} !important; }}\n\
          #__zipp_tabbar #__zipp_new_tab_btn:hover {{ background:{hover_bg} !important; }}\n\
-         #__zipp_console {{ display:{display}; top:-{panel}px; height:{panel}px; }}\n\
+         #__zipp_console {{ display:{display}; position:fixed !important; left:0 !important; right:0 !important; top:-{panel}px !important; height:{panel}px !important; }}\n\
          #__zipp_console_form {{ display:{form_display} !important; }}\n\
          #__zipp_console_copy:hover {{ background:rgba(96,165,250,0.24) !important; }}\n\
          #__zipp_dt_header a:hover {{ background:rgba(148,163,184,0.16); }}\n\
@@ -5961,27 +8063,129 @@ fn focus_newtab_address_bar(doc: &mut HtmlDocument, url: &str) {
 // Dynamic <head> merging + live <iframe> sub-document mounting
 // ---------------------------------------------------------------------------
 
-/// Resolve `<base href="...">` inside `<head>` if present, otherwise `page_url`.
+/// Pending `javascript:` link payloads queued by `BrowserNavProvider` and
+/// drained by `JsEventBridge::run_tasks`.
+static PENDING_JS_URLS: std::sync::LazyLock<Mutex<Vec<String>>> =
+    std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
+
+fn push_pending_js_url(code: String) {
+    if let Ok(mut q) = PENDING_JS_URLS.lock() {
+        q.push(code);
+    }
+}
+
+pub(crate) fn take_pending_js_urls() -> Vec<String> {
+    PENDING_JS_URLS
+        .lock()
+        .map(|mut q| std::mem::take(&mut *q))
+        .unwrap_or_default()
+}
+
+/// Extract `<meta http-equiv="refresh" content="DELAY; url=TARGET">` from HTML,
+/// resolving `TARGET` against `<base href>` / `page_url`.
+fn extract_meta_refresh(html: &str, page_url: &str) -> Option<(u64, String)> {
+    let base_url = extract_base_url(html, page_url);
+    let lower = html.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut pos = 0;
+    while pos < bytes.len() {
+        let Some(lt_rel) = lower[pos..].find('<') else {
+            break;
+        };
+        let abs = pos + lt_rel;
+        if bytes[abs..].starts_with(b"<!--") {
+            pos = match lower[abs + 4..].find("-->") {
+                Some(end) => abs + 4 + end + 3,
+                None => break,
+            };
+            continue;
+        }
+        if bytes[abs..].starts_with(b"<meta")
+            && matches!(bytes.get(abs + 5), Some(b' ' | b'\t' | b'\n' | b'\r' | b'/'))
+        {
+            let Some(tag_end) = find_html_tag_end(html, abs) else {
+                break;
+            };
+            let tag = &html[abs..tag_end];
+            if attr(tag, "http-equiv")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("refresh"))
+                && let Some(content) = attr(tag, "content")
+            {
+                let trimmed = content.trim();
+                let mut parts = trimmed.splitn(2, [';', ',']);
+                let delay_str = parts.next().unwrap_or("").trim();
+                let delay = delay_str.parse::<f64>().ok().map(|d| d.max(0.0).floor() as u64).unwrap_or(0);
+                let target = if let Some(rest) = parts.next() {
+                    let rest = rest.trim();
+                    let url_val = if rest
+                        .as_bytes()
+                        .get(..4)
+                        .is_some_and(|b| b.eq_ignore_ascii_case(b"url="))
+                    {
+                        rest[4..].trim().trim_matches('"').trim_matches('\'')
+                    } else {
+                        rest.trim_matches('"').trim_matches('\'')
+                    };
+                    if url_val.is_empty() {
+                        page_url.to_string()
+                    } else {
+                        resolve(&base_url, url_val)
+                    }
+                } else {
+                    page_url.to_string()
+                };
+                return Some((delay, target));
+            }
+            pos = tag_end;
+            continue;
+        }
+        pos = abs + 1;
+    }
+    None
+}
+
+/// Resolve `<base href="...">` inside `<head>` (or before `<body>` if `<head>`
+/// is omitted) while skipping HTML comments, otherwise return `page_url`.
 fn extract_base_url(html: &str, page_url: &str) -> String {
     let head = head_content(html);
-    let lower = head.to_ascii_lowercase();
+    let scan_slice: &str = if !head.is_empty() {
+        head.as_str()
+    } else {
+        let low = html.to_ascii_lowercase();
+        let end = low
+            .find("<body")
+            .unwrap_or_else(|| html.floor_char_boundary(html.len().min(4096)));
+        &html[..end]
+    };
+    let lower = scan_slice.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
     let mut pos = 0;
-    while let Some(rel) = lower[pos..].find("<base") {
-        let abs = pos + rel;
-        let next = lower.as_bytes().get(abs + 5).copied();
-        if matches!(next, Some(b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'/'))
-            && let Some(end_rel) = head[abs..].find('>')
+    while pos < bytes.len() {
+        let Some(lt_rel) = lower[pos..].find('<') else {
+            break;
+        };
+        let abs = pos + lt_rel;
+        if bytes[abs..].starts_with(b"<!--") {
+            pos = match lower[abs + 4..].find("-->") {
+                Some(end_rel) => abs + 4 + end_rel + 3,
+                None => break,
+            };
+            continue;
+        }
+        if bytes[abs..].starts_with(b"<base")
+            && matches!(bytes.get(abs + 5), Some(b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'/'))
+            && let Some(tag_end) = find_html_tag_end(scan_slice, abs)
         {
-            let tag = &head[abs..abs + end_rel + 1];
+            let tag = &scan_slice[abs..tag_end];
             if let Some(href) = attr(tag, "href")
                 && !href.trim().is_empty()
             {
                 return resolve(page_url, href.trim());
             }
-            pos = abs + end_rel + 1;
+            pos = tag_end;
             continue;
         }
-        pos = abs + 5;
+        pos = abs + 1;
     }
     page_url.to_string()
 }
@@ -6028,7 +8232,7 @@ fn escape_style_close(css: &str) -> String {
 /// Merge dynamically promoted/injected `<link rel="stylesheet">` and `<style>`
 /// elements reported by `__getHeadExtras()` into the static `<head>` markup.
 pub(crate) fn merge_head_extras(static_head: &str, extras_json: &str, base_url: &str) -> String {
-    let Ok(items) = serde_json::from_str::<Vec<(String, String)>>(extras_json) else {
+    let Ok(items) = serde_json::from_str::<Vec<Vec<String>>>(extras_json) else {
         return static_head.to_string();
     };
     if items.is_empty() {
@@ -6037,7 +8241,12 @@ pub(crate) fn merge_head_extras(static_head: &str, extras_json: &str, base_url: 
     let base_is_file = base_url.starts_with("file:");
     let mut out = static_head.to_string();
     let mut added_links = std::collections::HashSet::new();
-    for (kind, val) in items {
+    for entry in items {
+        let Some(kind) = entry.first().map(String::as_str) else {
+            continue;
+        };
+        let val = entry.get(1).map(String::as_str).unwrap_or("");
+        let media = entry.get(2).map(String::as_str).unwrap_or("").trim();
         if kind == "link" {
             let abs = resolve(base_url, val.trim());
             let scheme_ok = abs.starts_with("http://")
@@ -6045,12 +8254,29 @@ pub(crate) fn merge_head_extras(static_head: &str, extras_json: &str, base_url: 
                 || abs.starts_with("data:")
                 || abs.starts_with("blob:")
                 || (base_is_file && abs.starts_with("file:"));
-            if abs.is_empty() || !scheme_ok || !added_links.insert(abs.clone()) {
+            if abs.is_empty() || !scheme_ok || !added_links.insert((abs.clone(), media.to_string())) {
                 continue;
             }
-            if !head_has_stylesheet_link(&out, &abs) {
+            // If a static `<link media="print">` was promoted to `media="all"` (or `""`)
+            // by async-CSS `onload="this.media='all'"`, append an active `<link>` without
+            // `media="print"` so Stylo applies it.
+            let is_screen_media = media.is_empty() || !media.eq_ignore_ascii_case("print");
+            let has_link = head_has_stylesheet_link(&out, &abs);
+            let should_emit = !has_link
+                || (is_screen_media && {
+                    let low = out.to_ascii_lowercase();
+                    low.contains("media=\"print\"") || low.contains("media='print'")
+                });
+            if should_emit {
                 let esc = escape_html_attr(&abs);
-                out.push_str(&format!(r#"<link rel="stylesheet" href="{esc}" />"#));
+                if media.is_empty() {
+                    out.push_str(&format!(r#"<link rel="stylesheet" href="{esc}" />"#));
+                } else {
+                    let esc_m = escape_html_attr(media);
+                    out.push_str(&format!(
+                        r#"<link rel="stylesheet" href="{esc}" media="{esc_m}" />"#
+                    ));
+                }
             }
         } else if kind == "style" {
             let trimmed = val.trim();
@@ -6077,50 +8303,243 @@ fn clear_failed_iframes() {
     }
 }
 
-/// Fetch an embedded `<iframe>` document with standard browser navigation headers
-/// (`Sec-Fetch-Dest: iframe`, `Sec-Fetch-Mode: navigate`, `Sec-Fetch-Site`).
-fn fetch_iframe_document(url: &str, parent_url: &str, no_referrer: bool) -> Result<String, String> {
+/// Enforce `X-Frame-Options` and CSP `frame-ancestors` against EVERY ancestor
+/// in the browsing-context chain (prevents nested-iframe `evil -> bank -> bank`
+/// clickjacking bypasses).
+fn iframe_framing_allowed(
+    headers: &reqwest::header::HeaderMap,
+    frame_url: &url::Url,
+    ancestors: &[url::Url],
+) -> Result<(), String> {
+    // CSP `frame-ancestors` takes precedence over `X-Frame-Options` per CSP3.
+    let mut saw_frame_ancestors = false;
+    for csp_val in headers.get_all("content-security-policy") {
+        let Ok(csp) = csp_val.to_str() else { continue };
+        for directive in csp.split(';') {
+            let trimmed = directive.trim();
+            let mut parts = trimmed.split_ascii_whitespace();
+            let Some(name) = parts.next() else { continue };
+            if !name.eq_ignore_ascii_case("frame-ancestors") {
+                continue;
+            }
+            saw_frame_ancestors = true;
+            let sources: Vec<&str> = parts.collect();
+            let ancestor_matches = |anc: &url::Url| -> bool {
+                sources.iter().any(|src| {
+                    let s = src.trim();
+                    if s.eq_ignore_ascii_case("'none'") {
+                        false
+                    } else if s == "*" {
+                        matches!(anc.scheme(), "http" | "https")
+                    } else if s.eq_ignore_ascii_case("'self'") {
+                        anc.origin() == frame_url.origin()
+                    } else if s.ends_with(':') {
+                        format!("{}:", anc.scheme()).eq_ignore_ascii_case(s)
+                    } else if let Ok(src_url) = url::Url::parse(s) {
+                        anc.origin() == src_url.origin()
+                    } else if let Some(host_pat) = s.strip_prefix("*.") {
+                        anc.host_str().is_some_and(|h| {
+                            let hl = h.to_ascii_lowercase();
+                            let pl = host_pat.to_ascii_lowercase();
+                            hl == pl || hl.ends_with(&format!(".{pl}"))
+                        })
+                    } else {
+                        anc.host_str().is_some_and(|h| h.eq_ignore_ascii_case(s))
+                    }
+                })
+            };
+            let allowed = !ancestors.is_empty() && ancestors.iter().all(ancestor_matches);
+            if !allowed {
+                return Err(format!(
+                    "blocked by Content-Security-Policy frame-ancestors ({trimmed})"
+                ));
+            }
+        }
+    }
+    if saw_frame_ancestors {
+        return Ok(());
+    }
+    for xfo_val in headers.get_all("x-frame-options") {
+        let Ok(raw) = xfo_val.to_str() else { continue };
+        let v = raw.trim().to_ascii_uppercase();
+        if v == "DENY" {
+            return Err("blocked by X-Frame-Options: DENY".to_string());
+        }
+        if v == "SAMEORIGIN"
+            && (ancestors.is_empty()
+                || !ancestors.iter().all(|a| a.origin() == frame_url.origin()))
+        {
+            return Err("blocked by X-Frame-Options: SAMEORIGIN".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Fetch an embedded `<iframe>` document via the manual 20-hop redirect loop,
+/// returning `(final_url, html)` so redirects update the iframe's origin safely,
+/// enforcing `SameSite` across the full ancestor + redirect chain, `Referer` policy,
+/// body size cap, and `X-Frame-Options`/CSP `frame-ancestors`.
+fn fetch_iframe_document(
+    url: &str,
+    ancestor_urls: &[String],
+    no_referrer: bool,
+    allow_same_origin: bool,
+) -> Result<(String, String), String> {
+    const MAX_IFRAME_BYTES: usize = 32 * 1024 * 1024;
     if url.starts_with("data:") || url.starts_with("blob:") || url.starts_with("file:") {
-        return fetch(url);
+        return fetch(url).map(|html| (url.to_string(), html));
     }
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err(format!("unsupported iframe scheme: {url}"));
     }
-    let client = client_for_page(url, CredentialsMode::Include);
-    let same = web_origin(parent_url).is_some()
-        && web_origin(parent_url) == web_origin(url);
+
     let ua = active_user_agent();
-    let mut req = client
-        .get(url)
-        .header(reqwest::header::USER_AGENT, ua.as_str())
-        .header(
-            "Accept",
-            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        )
-        .header("Sec-Fetch-Dest", "iframe")
-        .header("Sec-Fetch-Mode", "navigate")
-        .header("Sec-Fetch-Site", if same { "same-origin" } else { "cross-site" });
-    if !no_referrer && (parent_url.starts_with("http://") || parent_url.starts_with("https://")) {
-        req = req.header("Referer", parent_url);
+    let jar = zipp_shell::cookies::jar();
+    let parsed_ancestors: Vec<url::Url> = ancestor_urls
+        .iter()
+        .filter_map(|u| url::Url::parse(u).ok())
+        .collect();
+    let parent_parsed = parsed_ancestors.last().cloned();
+    let mut cur_url = url::Url::parse(url).map_err(|e| format!("invalid iframe URL {url}: {e}"))?;
+    let mut cur_fragment = cur_url.fragment().map(str::to_string);
+    cur_url.set_fragment(None);
+
+    let mut chain_same_site = allow_same_origin
+        && !parsed_ancestors.is_empty()
+        && parsed_ancestors
+            .iter()
+            .all(|a| zipp_shell::cookies::is_same_site(a, &cur_url));
+    let mut chain_same_origin = allow_same_origin
+        && !parsed_ancestors.is_empty()
+        && parsed_ancestors.iter().all(|a| a.origin() == cur_url.origin());
+
+    const MAX_REDIRECTS: usize = 20;
+    let mut hops = 0usize;
+    let resp = loop {
+        if !allow_same_origin
+            || parsed_ancestors.is_empty()
+            || !parsed_ancestors
+                .iter()
+                .all(|a| zipp_shell::cookies::is_same_site(a, &cur_url))
+        {
+            chain_same_site = false;
+            chain_same_origin = false;
+        } else if !parsed_ancestors.iter().all(|a| a.origin() == cur_url.origin()) {
+            chain_same_origin = false;
+        }
+        let sec_site = if !allow_same_origin || !chain_same_site {
+            "cross-site"
+        } else if chain_same_origin {
+            "same-origin"
+        } else {
+            "same-site"
+        };
+        let build_iframe_req = |client: &reqwest::blocking::Client| {
+            let mut req = client
+                .get(cur_url.clone())
+                .header(reqwest::header::USER_AGENT, ua.as_str())
+                .header(
+                    "Accept",
+                    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                )
+                .header("Sec-Fetch-Dest", "iframe")
+                .header("Sec-Fetch-Mode", "navigate")
+                .header("Sec-Fetch-Site", sec_site);
+            if let Some(ref p) = parent_parsed
+                && let Some(ref_val) = compute_referer(p, &cur_url, no_referrer)
+            {
+                req = req.header("Referer", ref_val);
+            }
+            if allow_same_origin
+                && let Some(cookie_hdr) = jar.cookies_for_context(
+                    &cur_url,
+                    zipp_shell::cookies::CookieRequestContext::Subresource {
+                        is_same_site: chain_same_site,
+                    },
+                )
+            {
+                req = req.header(reqwest::header::COOKIE, cookie_hdr);
+            }
+            req
+        };
+        let resp = match build_iframe_req(raw_http_client_for(&cur_url)).send() {
+            Ok(r) => r,
+            Err(e) if zipp_shell::net::is_http2_error(&e) => {
+                zipp_shell::net::mark_http1_fallback(&cur_url);
+                build_iframe_req(raw_http1_client())
+                    .send()
+                    .map_err(|e2| format!("iframe fetch {cur_url}: {e2}"))?
+            }
+            Err(e) => return Err(format!("iframe fetch {cur_url}: {e}")),
+        };
+        if allow_same_origin {
+            jar.set_cookies_from_headers(resp.headers(), &cur_url);
+        }
+        let status = resp.status().as_u16();
+        if matches!(status, 301 | 302 | 303 | 307 | 308)
+            && let Some(loc) = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+        {
+            if hops >= MAX_REDIRECTS {
+                return Err(format!("iframe too many redirects: {url}"));
+            }
+            let mut next_url = cur_url
+                .join(loc.trim())
+                .map_err(|e| format!("invalid iframe redirect {loc:?}: {e}"))?;
+            if !matches!(next_url.scheme(), "http" | "https") {
+                return Err(format!("refused iframe redirect to scheme: {next_url}"));
+            }
+            if !zipp_shell::cookies::is_same_site(&cur_url, &next_url) {
+                chain_same_site = false;
+                chain_same_origin = false;
+            } else if cur_url.origin() != next_url.origin() {
+                chain_same_origin = false;
+            }
+            if let Some(f) = next_url.fragment()
+                && !f.is_empty()
+            {
+                cur_fragment = Some(f.to_string());
+            }
+            next_url.set_fragment(None);
+            cur_url = next_url;
+            hops += 1;
+            continue;
+        }
+        break resp;
+    };
+
+    iframe_framing_allowed(resp.headers(), &cur_url, &parsed_ancestors)?;
+    let mut final_url = cur_url.as_str().to_string();
+    if let Some(frag) = cur_fragment
+        && !frag.is_empty()
+    {
+        final_url.push('#');
+        final_url.push_str(&frag);
     }
-    let resp = req.send().map_err(|e| format!("iframe fetch {url}: {e}"))?;
     let status = resp.status().as_u16();
-    let bytes = resp
-        .bytes()
-        .map_err(|e| format!("iframe body {url}: {e}"))?
-        .to_vec();
-    crate::blog!("[IFRAME] GET {url} -> {status} ({} bytes)", bytes.len());
+    let raw_ct = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let bytes = read_response_capped(resp, MAX_IFRAME_BYTES, &final_url)?;
+    crate::blog!("[IFRAME] GET {url} -> {final_url} ({status}, {} bytes)", bytes.len());
     if status >= 400 && bytes.is_empty() {
         return Err(format!("HTTP {status}"));
     }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    let (decoded, _) = viewers::decode_text_bytes(&bytes, raw_ct.as_deref(), true);
+    Ok((final_url, decoded))
 }
 
 /// Build a live, interactive `HtmlDocument` for an `<iframe>` without browser
 /// chrome or mutating top-level page state (`CURRENT_URL`, history, tabs, etc.).
+#[allow(clippy::too_many_arguments)]
 fn build_iframe_document(
     parent: &BaseDocument,
     iframe_url: &str,
+    ancestor_urls: &[String],
     html: &str,
     iframe_size: (u32, u32),
     depth: u8,
@@ -6129,6 +8548,9 @@ fn build_iframe_document(
 ) -> HtmlDocument {
     use zipp_dom::traits_src::shell::Viewport;
 
+    // Keep `iframe_url` as the document's base URL so relative `<script src>`,
+    // ES modules, and assets still resolve inside `<iframe sandbox="allow-scripts">`,
+    // while isolating opaque origins when `allow_same_origin` is false.
     let origin_url = if allow_same_origin { iframe_url } else { "about:blank" };
     let _page_guard = ThreadPageGuard::enter(origin_url);
     let _subdoc_guard = SubdocumentGuard::enter(true);
@@ -6143,7 +8565,7 @@ fn build_iframe_document(
     );
 
     let (rendered, event_map_json, js_state) = if allow_scripts && has_script_tag(html) {
-        match run_zipp_js(html, origin_url, iframe_size) {
+        match run_zipp_js(html, iframe_url, iframe_size) {
             Some((r, emap, state)) => (r, Some(emap), Some(state)),
             None => (html.to_string(), None, None),
         }
@@ -6154,11 +8576,16 @@ fn build_iframe_document(
     // Restore parent page's import map immediately after iframe script init.
     IMPORT_MAP.with(|m| *m.borrow_mut() = saved_import_map);
 
-    let out = strip_noscript(&rendered);
-    let out = out
-        .replace("class=\"no-js", "class=\"js")
-        .replace("class=\"client-nojs", "class=\"client-js");
-    let out = inline_images(&out, iframe_url);
+    // Only strip `<noscript>` / toggle `no-js` when scripts are enabled for this frame.
+    let out = if allow_scripts {
+        strip_noscript(&rendered)
+            .replace("class=\"no-js", "class=\"js")
+            .replace("class=\"client-nojs", "class=\"client-js")
+    } else {
+        rendered
+    };
+    let iframe_base = extract_base_url(&out, iframe_url);
+    let out = inline_images(&out, &iframe_base);
 
     let pvp = parent.viewport();
     let scale = pvp.scale();
@@ -6171,7 +8598,7 @@ fn build_iframe_document(
     let config = DocumentConfig {
         font_ctx: Some(parent.clone_font_ctx()),
         preloaded_fonts: parent.clone_registered_fonts(),
-        base_url: Some(iframe_url.to_string()),
+        base_url: Some(iframe_base),
         net_provider: Some(parent.net_provider.clone()),
         navigation_provider: Some(parent.navigation_provider.clone()),
         shell_provider: Some(parent.shell_provider.clone()),
@@ -6195,7 +8622,9 @@ fn build_iframe_document(
         depth + 1,
     );
     sub_doc.set_event_handler(Box::new(bridge));
-    sync_iframes(sub_doc.as_mut(), iframe_url, depth + 1);
+    let mut child_ancestors = ancestor_urls.to_vec();
+    child_ancestors.push(iframe_url.to_string());
+    sync_iframes_with_ancestors(sub_doc.as_mut(), &child_ancestors, depth + 1);
     sub_doc.as_mut().resolve(0.0);
     sub_doc
 }
@@ -6207,10 +8636,30 @@ fn build_iframe_document(
 /// skipped in O(1), while newly-added or `src`-changed iframes (e.g. clicking
 /// "Reset" on a live sandbox demo) are fetched and mounted immediately.
 pub(crate) fn sync_iframes(doc: &mut BaseDocument, parent_url: &str, depth: u8) -> bool {
+    let mut ancestors = Vec::with_capacity(2);
+    if depth > 0 {
+        let top = CURRENT_URL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if !top.is_empty() && top != parent_url {
+            ancestors.push(top);
+        }
+    }
+    ancestors.push(parent_url.to_string());
+    sync_iframes_with_ancestors(doc, &ancestors, depth)
+}
+
+pub(crate) fn sync_iframes_with_ancestors(
+    doc: &mut BaseDocument,
+    ancestor_urls: &[String],
+    depth: u8,
+) -> bool {
     const MAX_IFRAME_DEPTH: u8 = 2;
-    if depth >= MAX_IFRAME_DEPTH {
+    if depth >= MAX_IFRAME_DEPTH || ancestor_urls.is_empty() {
         return false;
     }
+    let parent_url = ancestor_urls.last().map(String::as_str).unwrap_or("");
     let Ok(iframe_ids) = doc.query_selector_all("iframe") else {
         return false;
     };
@@ -6278,9 +8727,11 @@ pub(crate) fn sync_iframes(doc: &mut BaseDocument, parent_url: &str, depth: u8) 
             continue;
         }
 
-        // Skip if already mounted for this exact target URL.
+        // Skip if already mounted for this exact requested or final URL.
+        let mounted_src_attr = zipp_dom::LocalName::from("data-zipp-iframe-src");
         if let zipp_dom::node::SpecialElementData::SubDocument(ref existing) = el.special_data
-            && existing.inner().base_url() == target_url
+            && (existing.inner().base_url() == target_url
+                || el.attr(mounted_src_attr.clone()) == Some(target_url.as_str()))
         {
             continue;
         }
@@ -6298,10 +8749,15 @@ pub(crate) fn sync_iframes(doc: &mut BaseDocument, parent_url: &str, depth: u8) 
         let iframe_w = if bw >= 64.0 { bw.round() as u32 } else { 800 };
         let iframe_h = if bh >= 64.0 { bh.round() as u32 } else { 560 };
 
-        let html = match raw_srcdoc {
-            Some(sd) => sd,
-            None => match fetch_iframe_document(&target_url, parent_url, no_referrer) {
-                Ok(h) => h,
+        let (final_iframe_url, html) = match raw_srcdoc {
+            Some(sd) => (target_url.clone(), sd),
+            None => match fetch_iframe_document(
+                &target_url,
+                ancestor_urls,
+                no_referrer,
+                allow_same_origin,
+            ) {
+                Ok(res) => res,
                 Err(e) => {
                     crate::blog!("[IFRAME] failed to load {target_url}: {e}");
                     console::push(console::Level::Warn, format!("iframe {target_url}: {e}"));
@@ -6313,15 +8769,28 @@ pub(crate) fn sync_iframes(doc: &mut BaseDocument, parent_url: &str, depth: u8) 
             },
         };
 
+        // Pass post-redirect `final_iframe_url` so redirected iframes NEVER inherit
+        // the pre-redirect origin (prevents open-redirect UXSS / origin spoofing).
         let sub_doc = build_iframe_document(
             doc,
-            &target_url,
+            &final_iframe_url,
+            ancestor_urls,
             &html,
             (iframe_w, iframe_h),
             depth,
             allow_scripts,
             allow_same_origin,
         );
+        if let Some(el_mut) = doc.get_node_mut(iframe_id).and_then(|n| n.element_data_mut()) {
+            el_mut.attrs.set(
+                html5ever::QualName::new(
+                    None,
+                    html5ever::ns!(html),
+                    zipp_dom::LocalName::from("data-zipp-iframe-src"),
+                ),
+                &target_url,
+            );
+        }
         doc.set_sub_document(iframe_id, Box::new(sub_doc));
         mounted_any = true;
     }
@@ -6346,9 +8815,14 @@ pub(crate) fn apply_canvas_frames_with_map(doc: &mut BaseDocument, scope: u64, f
     show_canvas_frames(doc, canvas::take_frames_for(scope), Some(flids))
 }
 
-/// After a re-render rebuilt the body: each canvas in `scope` shows its frame again.
-pub(crate) fn reapply_canvas_frames(doc: &mut BaseDocument, scope: u64) {
-    show_canvas_frames(doc, canvas::shown_frames_for(scope), None);
+/// After a re-render rebuilt the body: each canvas in `scope` shows its frame again,
+/// reusing the caller's already-built `flids` map to avoid a duplicate map clone.
+pub(crate) fn reapply_canvas_frames_with_flids(
+    doc: &mut BaseDocument,
+    scope: u64,
+    flids: &HashMap<u32, usize>,
+) {
+    show_canvas_frames(doc, canvas::shown_frames_for(scope), Some(flids));
 }
 
 fn show_canvas_frames(
@@ -6512,9 +8986,7 @@ pub(crate) fn tabbar_inner_html(fallback_url: &str) -> String {
         let icon_fg = if item.active { mono_fg_active } else { mono_fg_inactive };
 
         let tab_icon = if item.loading {
-            format!(
-                r#"<svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="{icon_fg}" stroke-width="2.4" stroke-linecap="round" style="flex-shrink:0"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>"#
-            )
+            r#"<span class="__zt_spin" aria-label="Loading"></span>"#.to_string()
         } else if item.url.starts_with("zipp:newtab") || item.url.starts_with("about:newtab") {
             format!(
                 r#"<span style="width:16px;height:16px;border-radius:5px;background:{icon_bg};color:{icon_fg};display:inline-flex;align-items:center;justify-content:center;flex-shrink:0"><svg xmlns="http://www.w3.org/2000/svg" width="11" height="11" viewBox="0 0 256 256"><path d="M92 0 0 122h58l-25 86L142 69h-62z" transform="translate(57 24)" fill="currentColor"/></svg></span>"#
@@ -6570,6 +9042,22 @@ pub(crate) fn tabbar_inner_html(fallback_url: &str) -> String {
     html
 }
 
+pub(crate) fn reload_button_inner(loading: bool) -> &'static str {
+    if loading {
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>"#
+    } else {
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>"#
+    }
+}
+
+pub(crate) fn progress_bar_inner(loading: bool) -> &'static str {
+    if loading {
+        r#"<span class="__zt_prog_bar"></span>"#
+    } else {
+        ""
+    }
+}
+
 fn toolbar_markup(current_url: &str) -> String {
     let css = chrome_css(console::is_open(), is_mobile_view());
     let token = chrome_token();
@@ -6578,6 +9066,10 @@ fn toolbar_markup(current_url: &str) -> String {
     let dt_header = devtools::header_html(token, false);
     let lines = devtools::body_html(None);
     let tabs_html = tabbar_inner_html(current_url);
+    let is_loading = tabs::active_is_loading();
+    let reload_icon = reload_button_inner(is_loading);
+    let reload_title = if is_loading { "Stop loading (Esc)" } else { "Reload (F5)" };
+    let progress_html = progress_bar_inner(is_loading);
     let (can_back, can_forward) = tabs::active_nav_state();
     let incognito = zipp_shell::profile::is_incognito();
     let on_settings = current_url == "zipp:settings" || current_url == "zipp:properties";
@@ -6658,14 +9150,14 @@ fn toolbar_markup(current_url: &str) -> String {
         "display:flex;align-items:center;justify-content:center;width:30px;height:30px;border-radius:8px;text-decoration:none;color:{icon_color};flex-shrink:0"
     );
     format!(
-        r#"<div id="__zipp_chrome" style="position:absolute;left:0;right:0;z-index:2147483647;height:{TOOLBAR_HEIGHT}px;display:flex;flex-direction:column;font-family:'Segoe UI',Arial,sans-serif;font-size:13px;line-height:normal;text-align:left;box-sizing:border-box;margin:0">
+        r#"<div id="__zipp_chrome" style="position:fixed;left:0;right:0;z-index:2147483647;height:{TOOLBAR_HEIGHT}px;display:flex;flex-direction:column;font-family:'Segoe UI',Arial,sans-serif;font-size:13px;line-height:normal;text-align:left;box-sizing:border-box;margin:0">
     <style id="__zipp_chrome_css">{css}</style>
     <div id="__zipp_tabbar" style="height:{TAB_BAR_HEIGHT}px;background:{strip_bg};border-bottom:1px solid {strip_border};display:flex;align-items:flex-end;gap:4px;padding:4px 8px 0 8px;box-sizing:border-box;overflow:hidden;flex-shrink:0">{tabs_html}</div>
     <form id="__zipp_navbar" action="{form_action_esc}" method="GET" style="height:{NAV_BAR_HEIGHT}px;color:{input_fg};background:{bar_bg};border-bottom:1px solid {bar_border};display:flex;align-items:center;padding:0 10px;gap:4px;box-sizing:border-box;margin:0;flex-shrink:0">
       <input type="hidden" name="__zipp_chrome" value="{token}" />
       <a href="zipp-nav:back?__zipp_chrome={token}" title="Back (Alt+Left)" style="{btn_style};{back_extra}"><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg></a>
       <a href="zipp-nav:forward?__zipp_chrome={token}" title="Forward (Alt+Right)" style="{btn_style};{fwd_extra}"><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg></a>
-      <a href="zipp-nav:reload?__zipp_chrome={token}" title="Reload (F5)" style="{btn_style}"><svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg></a>
+      <a id="__zipp_reload_btn" href="zipp-nav:reload-or-stop?__zipp_chrome={token}" title="{reload_title}" style="{btn_style}">{reload_icon}</a>
       <a id="__zipp_home_button" href="zipp-nav:home?__zipp_chrome={token}" title="Home / Start Page (Alt+Home)" style="{btn_style}"><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m3 9 9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg></a>
       <span style="width:1px;height:18px;background:{divider_color};margin:0 3px;flex-shrink:0"></span>
       {incog_pill}
@@ -6682,8 +9174,9 @@ fn toolbar_markup(current_url: &str) -> String {
       <a id="__zipp_inspect_button" href="zipp-devtools:inspect" title="Inspect Page, Source &amp; Scripts (Ctrl+Shift+I)" style="{btn_style}"><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg></a>
       <a id="__zipp_console_button" href="zipp-console:toggle" title="Console &amp; Output (F12 / Ctrl+Shift+O)" style="display:flex;align-items:center;justify-content:center;gap:4px;min-width:30px;height:30px;padding:0 6px;border-radius:8px;text-decoration:none;color:{icon_color};flex-shrink:0">{button}</a>
     </form>
+    <div id="__zipp_progress">{progress_html}</div>
   </div>
-  <div id="__zipp_console" style="position:absolute;left:0;right:0;z-index:2147483646;flex-direction:column;background:#0f172a;border-bottom:1px solid #1e293b;font-family:Consolas,'Liberation Mono',monospace;font-size:12px;line-height:17px;color:#e2e8f0;text-align:left;box-sizing:border-box;margin:0">
+  <div id="__zipp_console" style="position:fixed;left:0;right:0;z-index:2147483646;flex-direction:column;background:#0f172a;border-bottom:1px solid #1e293b;font-family:Consolas,'Liberation Mono',monospace;font-size:12px;line-height:17px;color:#e2e8f0;text-align:left;box-sizing:border-box;margin:0">
     <div id="__zipp_dt_header" style="display:flex;align-items:center;gap:8px;padding:5px 12px;background:#131b2c;border-bottom:1px solid #1f2a40;font-family:'Segoe UI',Arial,sans-serif;font-size:12px;flex-shrink:0;overflow:hidden">{dt_header}</div>
     <div id="__zipp_console_lines" style="flex:1;overflow:auto;min-height:0;padding:0">{lines}</div>
     <form id="__zipp_console_form" action="{form_action_esc}" method="GET" style="display:flex;align-items:center;gap:8px;margin:0;padding:4px 12px;background:#0a0e17;border-top:1px solid #1f2a40;flex-shrink:0">{console_line}</form>
@@ -6785,10 +9278,18 @@ fn inline_images(html: &str, base_url: &str) -> String {
 /// article images never loaded. It also matched inside `data-src="`, and put
 /// bare relative paths at the site root rather than beside the page.
 pub(crate) fn make_urls_absolute(html: &str, page_url: &str) -> String {
-    let Ok(base) = url::Url::parse(page_url) else {
-        return html.to_string();
+    let base = url::Url::parse(page_url).ok();
+    make_urls_absolute_with_base(html, base.as_ref()).into_owned()
+}
+
+pub(crate) fn make_urls_absolute_with_base<'a>(
+    html: &'a str,
+    base: Option<&url::Url>,
+) -> std::borrow::Cow<'a, str> {
+    let Some(base) = base else {
+        return std::borrow::Cow::Borrowed(html);
     };
-    let mut out = String::with_capacity(html.len() + 256);
+    let mut out: Option<String> = None;
     let mut copied = 0;
     let mut pos = 0;
     while let Some(found) = html[pos..].find("=\"") {
@@ -6805,19 +9306,26 @@ pub(crate) fn make_urls_absolute(html: &str, page_url: &str) -> String {
             .map_or(eq, |ws| ws + 1);
         let name = &html[name_start..eq];
         if (name.eq_ignore_ascii_case("src") || name.eq_ignore_ascii_case("href"))
-            && let Some(absolute) = absolutize(&base, &html[value_start..value_end]) {
-                out.push_str(&html[copied..value_start]);
-                out.push_str(&absolute);
-                copied = value_end;
-            }
+            && let Some(absolute) = absolutize(base, &html[value_start..value_end])
+        {
+            let buf = out.get_or_insert_with(|| String::with_capacity(html.len() + 256));
+            buf.push_str(&html[copied..value_start]);
+            buf.push_str(&absolute);
+            copied = value_end;
+        }
         pos = value_end + 1;
     }
-    out.push_str(&html[copied..]);
-    out
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&html[copied..]);
+            std::borrow::Cow::Owned(buf)
+        }
+        None => std::borrow::Cow::Borrowed(html),
+    }
 }
 
 /// `value` resolved against `base`, or `None` to leave it untouched.
-fn absolutize(base: &url::Url, value: &str) -> Option<String> {
+pub(crate) fn absolutize(base: &url::Url, value: &str) -> Option<String> {
     let value = value.trim();
     if value.is_empty() || value.starts_with('#') {
         return None;
@@ -7117,10 +9625,11 @@ const LAZY_OPTIONAL_SHIMS_JS: &str = r#"
   defNavLazy("usb", "webusb", ["USBDevice"]);
   var usbStub = function(id, json) {
     loadShim("webusb");
-    if (typeof globalThis.__zippUsbComplete === "function" && globalThis.__zippUsbComplete !== usbStub) {
+    if (typeof globalThis.__zippUsbComplete === "function" && !globalThis.__zippUsbComplete.__isStub) {
       return globalThis.__zippUsbComplete(id, json);
     }
   };
+  usbStub.__isStub = true;
   globalThis.__zippUsbComplete = usbStub;
 })();
 "#;
@@ -7732,5 +10241,351 @@ mod tests {
 
         let _ = fetch(&format!("{base}/done"));
         let _ = handle.join();
+    }
+
+    #[test]
+    fn round1_form_post_login_prg_redirects_utc_logout_tab_session_and_xfo() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+                let mut buf = [0u8; 8192];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let mut lines = req.lines();
+                let first = lines.next().unwrap_or("");
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or("GET");
+                let path = parts.next().unwrap_or("/");
+                let mut cookie_hdr = String::new();
+                let mut ct_hdr = String::new();
+                for line in lines {
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("cookie") {
+                            cookie_hdr = v.trim().to_string();
+                        } else if k.eq_ignore_ascii_case("content-type") {
+                            ct_hdr = v.trim().to_string();
+                        }
+                    }
+                }
+                let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+
+                let resp = match (method, path) {
+                    ("GET", "/login") => concat!(
+                        "HTTP/1.1 200 OK\r\n",
+                        "Content-Type: text/html\r\n",
+                        "Set-Cookie: __Host-csrf=tok42; Path=/; Secure; HttpOnly\r\n",
+                        "Set-Cookie: theme=dark; Path=/\r\n",
+                        "Content-Length: 19\r\nConnection: close\r\n\r\n",
+                        "<html>Login!</html>"
+                    )
+                    .to_string(),
+                    ("POST", "/login") => {
+                        let has_csrf = cookie_hdr.contains("__Host-csrf=tok42");
+                        let has_creds = body.contains("email=alice%40example.com")
+                            && body.contains("password=secret123")
+                            && !body.contains("+secret123");
+                        if has_csrf && has_creds && ct_hdr.contains("application/x-www-form-urlencoded") {
+                            concat!(
+                                "HTTP/1.1 302 Found\r\n",
+                                "Location: /dashboard#welcome\r\n",
+                                "Set-Cookie: sid=sess_r1; Path=/; HttpOnly; SameSite=Lax\r\n",
+                                "Content-Length: 0\r\nConnection: close\r\n\r\n"
+                            )
+                            .to_string()
+                        } else {
+                            let err = format!("bad login: csrf={has_csrf} ct={ct_hdr} body={body}");
+                            format!(
+                                "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err}",
+                                err.len()
+                            )
+                        }
+                    }
+                    ("GET", "/dashboard") => {
+                        if cookie_hdr.contains("sid=sess_r1") {
+                            let html = "<html><title>Dashboard</title><body>Welcome alice!</body></html>";
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: max-age=300\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                                html.len()
+                            )
+                        } else {
+                            "HTTP/1.1 401 Unauthorized\r\nContent-Type: text/html\r\nContent-Length: 12\r\nConnection: close\r\n\r\nUnauthorized".to_string()
+                        }
+                    }
+                    ("POST", "/api/bounce") => {
+                        "HTTP/1.1 307 Temporary Redirect\r\nLocation: /api/echo\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    }
+                    ("GET", "/api/bounce") => {
+                        "HTTP/1.1 302 Found\r\nLocation: /api/echo\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    }
+                    ("POST", "/api/echo") => {
+                        let out = format!(
+                            "{{\"method\":\"POST\",\"body\":{},\"authed\":{}}}",
+                            json_quote(body),
+                            cookie_hdr.contains("sid=sess_r1")
+                        );
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}",
+                            out.len()
+                        )
+                    }
+                    ("POST", "/logout") => concat!(
+                        "HTTP/1.1 200 OK\r\n",
+                        "Content-Type: application/json\r\n",
+                        "Set-Cookie: sid=; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 UTC\r\n",
+                        "Content-Length: 11\r\nConnection: close\r\n\r\n",
+                        "{\"ok\":true}"
+                    )
+                    .to_string(),
+                    ("GET", "/done") => {
+                        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+                        break;
+                    }
+                    _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                };
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let base = format!("http://127.0.0.1:{port}");
+        let login_url = format!("{base}/login");
+        let _page_guard = ThreadPageGuard::enter(&login_url);
+        zipp_shell::cache::clear();
+
+        // 1. GET /login sets __Host-csrf (loopback trustworthy origin!) + theme=dark.
+        let login_doc = viewers::fetch_document_with_request(&login_url, None, None, true).expect("GET /login");
+        assert!(login_doc.html.contains("Login!"));
+        let dc = zipp_shell::cookies::jar().document_cookie(&url::Url::parse(&login_url).unwrap());
+        assert!(dc.contains("theme=dark") && !dc.contains("__Host-csrf"), "doc cookie: {dc}");
+
+        // 2. Native HTML form POST /login -> 302 PRG redirect -> GET /dashboard#welcome with HttpOnly session cookie!
+        let mut form = zipp_dom::traits_src::net::FormData::new();
+        form.0.push(zipp_dom::traits_src::net::Entry {
+            name: "email".into(),
+            value: zipp_dom::traits_src::net::EntryValue::String("alice@example.com".into()),
+        });
+        form.0.push(zipp_dom::traits_src::net::Entry {
+            name: "password".into(),
+            value: zipp_dom::traits_src::net::EntryValue::String("secret123".into()),
+        });
+        let (ct, body) = viewers::encode_form_body("application/x-www-form-urlencoded", &form);
+        let dash = viewers::fetch_document_with_request(
+            &login_url,
+            Some(viewers::FormPostPayload { content_type: ct, body }),
+            Some(&login_url),
+            true,
+        )
+        .expect("POST /login");
+        assert_eq!(dash.final_url, format!("{base}/dashboard#welcome"));
+        assert!(dash.html.contains("Welcome alice!"), "got: {}", dash.html);
+
+        // 3. JS fetch POST 307 redirect preserves method, body & cookies and sets redirected=true & final url!
+        let _dash_guard = ThreadPageGuard::enter(&dash.final_url);
+        let bounce_res = browser_host_call(
+            "http",
+            &[
+                "POST".into(),
+                format!("{base}/api/bounce"),
+                "hello=world".into(),
+                "application/x-www-form-urlencoded".into(),
+                "same-origin".into(),
+                "{}".into(),
+                r#"{"redirect":"follow"}"#.into(),
+            ],
+        )
+        .expect("307 bounce");
+        let bounce_json: serde_json::Value = serde_json::from_str(&bounce_res).unwrap();
+        assert_eq!(bounce_json["redirected"], true);
+        assert_eq!(bounce_json["url"], format!("{base}/api/echo"));
+        let echo_body: serde_json::Value = serde_json::from_str(bounce_json["body"].as_str().unwrap()).unwrap();
+        assert_eq!(echo_body["method"], "POST");
+        assert_eq!(echo_body["body"], "hello=world");
+        assert_eq!(echo_body["authed"], true);
+        let body_id = bounce_json["bodyId"].as_u64().unwrap();
+        assert!(body_id > 0);
+        assert_eq!(
+            read_fetch_body(body_id).unwrap().as_slice(),
+            bounce_json["body"].as_str().unwrap().as_bytes()
+        );
+
+        // 4. fetch redirect: "manual" returns opaqueredirect; "error" rejects!
+        let manual_res = browser_host_call(
+            "http",
+            &[
+                "GET".into(),
+                format!("{base}/api/bounce"),
+                String::new(),
+                String::new(),
+                "same-origin".into(),
+                "{}".into(),
+                r#"{"redirect":"manual"}"#.into(),
+            ],
+        )
+        .expect("manual redirect");
+        let manual_json: serde_json::Value = serde_json::from_str(&manual_res).unwrap();
+        assert_eq!(manual_json["type"], "opaqueredirect");
+        assert_eq!(manual_json["status"], 0);
+
+        let err_res = browser_host_call(
+            "http",
+            &[
+                "GET".into(),
+                format!("{base}/api/bounce"),
+                String::new(),
+                String::new(),
+                "same-origin".into(),
+                "{}".into(),
+                r#"{"redirect":"error"}"#.into(),
+            ],
+        );
+        assert!(err_res.is_err(), "redirect:error must fail");
+
+        // 5. Logout with `Expires=Thu, 01 Jan 1970 00:00:00 UTC` clears `sid` AND invalidates cached /dashboard!
+        let _ = browser_host_call(
+            "http",
+            &[
+                "POST".into(),
+                format!("{base}/logout"),
+                String::new(),
+                String::new(),
+                "same-origin".into(),
+                "{}".into(),
+            ],
+        )
+        .expect("logout");
+        let after = viewers::fetch_document_with_request(&format!("{base}/dashboard"), None, None, true)
+            .expect("GET /dashboard post-logout");
+        assert!(
+            after.html.contains("Unauthorized"),
+            "cached pre-logout dashboard leaked or UTC Expires failed: {}",
+            after.html
+        );
+
+        // 6. Per-tab `sessionStorage` isolation & cleanup on tab close.
+        let origin_doc = url::Url::parse(&dash.final_url).unwrap();
+        {
+            let _t1 = site_storage::TabIdGuard::enter(101);
+            site_storage::write(&origin_doc, "session", "", Some(r#"{"pkce":"tab1"}"#.into())).unwrap();
+            assert_eq!(
+                site_storage::read(&origin_doc, "session", "").unwrap().as_deref(),
+                Some(r#"{"pkce":"tab1"}"#)
+            );
+        }
+        {
+            let _t2 = site_storage::TabIdGuard::enter(202);
+            assert_eq!(site_storage::read(&origin_doc, "session", "").unwrap(), None);
+        }
+        site_storage::clear_tab_session(101);
+        {
+            let _t1 = site_storage::TabIdGuard::enter(101);
+            assert_eq!(site_storage::read(&origin_doc, "session", "").unwrap(), None);
+        }
+
+        // 7. `X-Frame-Options` & CSP `frame-ancestors` enforcement across full ancestor chain.
+        let frame_u = url::Url::parse("https://bank.example/embed").unwrap();
+        let same_p = url::Url::parse("https://bank.example/app").unwrap();
+        let evil_p = url::Url::parse("https://evil.example/").unwrap();
+        let mut h_deny = reqwest::header::HeaderMap::new();
+        h_deny.insert("x-frame-options", reqwest::header::HeaderValue::from_static("DENY"));
+        assert!(iframe_framing_allowed(&h_deny, &frame_u, std::slice::from_ref(&same_p)).is_err());
+        let mut h_same = reqwest::header::HeaderMap::new();
+        h_same.insert("x-frame-options", reqwest::header::HeaderValue::from_static("SAMEORIGIN"));
+        assert!(iframe_framing_allowed(&h_same, &frame_u, std::slice::from_ref(&same_p)).is_ok());
+        assert!(iframe_framing_allowed(&h_same, &frame_u, std::slice::from_ref(&evil_p)).is_err());
+        // Nested clickjacking (`evil -> bank -> bank`) MUST be blocked!
+        assert!(iframe_framing_allowed(&h_same, &frame_u, &[evil_p.clone(), same_p.clone()]).is_err());
+        let mut h_csp = reqwest::header::HeaderMap::new();
+        h_csp.insert(
+            "content-security-policy",
+            reqwest::header::HeaderValue::from_static("frame-ancestors 'self' https://partner.example"),
+        );
+        assert!(iframe_framing_allowed(&h_csp, &frame_u, std::slice::from_ref(&same_p)).is_ok());
+        assert!(iframe_framing_allowed(&h_csp, &frame_u, std::slice::from_ref(&evil_p)).is_err());
+        assert!(iframe_framing_allowed(&h_csp, &frame_u, &[evil_p.clone(), same_p.clone()]).is_err());
+
+        let _ = fetch(&format!("{base}/done"));
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn round5_utf8_parsers_fetch_body_isolation_and_js_opt_parens() {
+        // 1. S8: Multi-byte UTF-8 boundaries must never panic in HTML/CSS/meta parsers.
+        let utf8_4096 = format!("{}<base href=\"https://example.com/\">", "é".repeat(2050));
+        let _ = extract_base_url(&utf8_4096, "https://fallback.example/");
+        let _ = extract_meta_refresh(
+            "<meta http-equiv=\"refresh\" content=\"0;ééé\">",
+            "https://example.com/",
+        );
+        let _ = extract_css_import_urls("@import ééé;".as_bytes(), "https://example.com/");
+
+        // 2. S2: FETCH_BODIES entries are isolated by (scope, origin) and cleaned on scope drop.
+        let s1 = async_fetch::new_scope();
+        let s2 = async_fetch::new_scope();
+        let body_id = {
+            let _pg = ThreadPageGuard::enter("https://bank.example/app");
+            let _sg = async_fetch::ScopeGuard::enter(s1);
+            store_fetch_body(b"secret-token".to_vec())
+        };
+        assert_ne!(body_id, 0);
+        // Same scope + same origin reads successfully.
+        {
+            let _pg = ThreadPageGuard::enter("https://bank.example/other");
+            let _sg = async_fetch::ScopeGuard::enter(s1);
+            assert_eq!(
+                read_fetch_body(body_id).as_deref().map(Vec::as_slice),
+                Some(b"secret-token".as_slice())
+            );
+        }
+        // Cross-origin cannot read even with same scope.
+        {
+            let _pg = ThreadPageGuard::enter("https://evil.example/");
+            let _sg = async_fetch::ScopeGuard::enter(s1);
+            assert!(read_fetch_body(body_id).is_none());
+        }
+        // Different tab/scope cannot read even on same origin.
+        {
+            let _pg = ThreadPageGuard::enter("https://bank.example/app");
+            let _sg = async_fetch::ScopeGuard::enter(s2);
+            assert!(read_fetch_body(body_id).is_none());
+        }
+        // Dropping scope purges its bodies.
+        async_fetch::drop_scope(s1);
+        {
+            let _pg = ThreadPageGuard::enter("https://bank.example/app");
+            let _sg = async_fetch::ScopeGuard::enter(s1);
+            assert!(read_fetch_body(body_id).is_none());
+        }
+
+        // 3. S12: js_opt parenthesizes SequenceExpression computed keys & spread arguments.
+        let mut fields = String::from("var o = { [(1, 'a')]: 1, ...(2, { b: 2 })");
+        for i in 0..500 {
+            fields.push_str(&format!(", key_item_{i}: {i}"));
+        }
+        fields.push_str(" }; var ok = o.a === 1 && o.b === 2 && o.key_item_499 === 499;");
+        let rewritten = js_opt::prepare_script(&fields);
+        assert!(
+            rewritten.contains("Object.defineProperty(__zo,(1, 'a')"),
+            "computed SequenceExpression key must be parenthesized: {}",
+            &rewritten[..rewritten.len().min(300)]
+        );
+        assert!(
+            rewritten.contains("Object.assign(__zo,(2, { b: 2 }))"),
+            "spread SequenceExpression argument must be parenthesized: {}",
+            &rewritten[..rewritten.len().min(300)]
+        );
+        let mut st = compile_script(&rewritten).expect("rewritten object IIFE compiles");
+        st.run_init().unwrap();
+        assert_eq!(st.run_script("ok").unwrap(), JsValue::Bool(true));
     }
 }

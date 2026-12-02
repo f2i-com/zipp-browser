@@ -127,7 +127,7 @@ impl BaseDocument {
                         .and_then(|val| val.trim().parse::<f32>().ok())
                         .filter(|v| v.is_finite() && *v > 0.0);
 
-                    return compute_leaf_layout(
+                    let output = compute_leaf_layout(
                         inputs,
                         &node.style,
                         resolve_calc_value,
@@ -138,16 +138,75 @@ impl BaseDocument {
                             height: resolved_line_height.unwrap_or(16.0) * rows,
                         },
                     );
+                    // Soft-wrap multiline `<textarea>` text to the resolved content-box width
+                    // so long lines wrap like Chrome/Firefox instead of extending infinitely.
+                    if inputs.run_mode == taffy::RunMode::PerformLayout {
+                        let pad = node
+                            .style
+                            .padding
+                            .resolve_or_zero(inputs.parent_size.width, resolve_calc_value);
+                        let bdr = node
+                            .style
+                            .border
+                            .resolve_or_zero(inputs.parent_size.width, resolve_calc_value);
+                        let content_w = (output.size.width - pad.left - pad.right - bdr.left - bdr.right).max(0.0);
+                        let scale = self.viewport.scale_f64() as f32;
+                        if content_w > 1.0 {
+                            let target_w = content_w * scale;
+                            if let Some(ti) = element_data.text_input_data_mut()
+                                && ti.cached_wrap_width != Some(target_w)
+                            {
+                                ti.cached_wrap_width = Some(target_w);
+                                ti.editor.set_width(Some(target_w));
+                                ti.editor.refresh_layout(
+                                    &mut self.font_ctx.lock().unwrap(),
+                                    &mut self.layout_ctx,
+                                );
+                                if let Some(ph) = ti.placeholder.as_mut() {
+                                    ph.set_width(Some(target_w));
+                                    ph.refresh_layout(
+                                        &mut self.font_ctx.lock().unwrap(),
+                                        &mut self.layout_ctx,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    return output;
+                }
+
+                if *element_data.name.local == *"progress" {
+                    return compute_leaf_layout(
+                        inputs,
+                        &node.style,
+                        resolve_calc_value,
+                        |_known_size, _available_space| taffy::Size {
+                            width: 160.0,
+                            height: 14.0,
+                        },
+                    );
+                }
+
+                if *element_data.name.local == *"meter" {
+                    return compute_leaf_layout(
+                        inputs,
+                        &node.style,
+                        resolve_calc_value,
+                        |_known_size, _available_space| taffy::Size {
+                            width: 80.0,
+                            height: 14.0,
+                        },
+                    );
                 }
 
                 if *element_data.name.local == *"input" {
-                    match element_data.attr(local_name!("type")) {
+                    match element_data.attr(local_name!("type")).map(|s| s.to_ascii_lowercase()).as_deref() {
                         // if the input type is hidden, hide it
                         Some("hidden") => {
                             node.style.display = Display::None;
                             return taffy::LayoutOutput::HIDDEN;
                         }
-                        Some("checkbox") => {
+                        Some("checkbox") | Some("radio") => {
                             return compute_leaf_layout(
                                 inputs,
                                 &node.style,
@@ -161,7 +220,7 @@ impl BaseDocument {
                                         inputs.parent_size.height,
                                         resolve_calc_value,
                                     );
-                                    let min_size = width.min(height);
+                                    let min_size = width.min(height).max(13.0);
                                     taffy::Size {
                                         width: min_size,
                                         height: min_size,
@@ -169,16 +228,49 @@ impl BaseDocument {
                                 },
                             );
                         }
-                        None | Some("text" | "password" | "email" | "tel" | "url" | "search") => {
+                        Some("range") => {
+                            return compute_leaf_layout(
+                                inputs,
+                                &node.style,
+                                resolve_calc_value,
+                                |_known_size, _available_space| taffy::Size {
+                                    width: 129.0,
+                                    height: 16.0,
+                                },
+                            );
+                        }
+                        Some("color") => {
+                            return compute_leaf_layout(
+                                inputs,
+                                &node.style,
+                                resolve_calc_value,
+                                |_known_size, _available_space| taffy::Size {
+                                    width: 44.0,
+                                    height: 23.0,
+                                },
+                            );
+                        }
+                        None
+                        | Some(
+                            "text" | "password" | "email" | "tel" | "url" | "search" | "number"
+                            | "date" | "time" | "datetime-local" | "month" | "week",
+                        ) => {
+                            let size_chars = element_data
+                                .attr(local_name!("size"))
+                                .and_then(|v| v.trim().parse::<f32>().ok())
+                                .filter(|v| v.is_finite() && *v > 0.0);
+                            let intrinsic_w = size_chars
+                                .map(|c| (c * font_size.unwrap_or(16.0) * 0.6).max(20.0))
+                                .unwrap_or(200.0);
                             return compute_leaf_layout(
                                 inputs,
                                 &node.style,
                                 resolve_calc_value,
                                 |_known_size, _available_space| taffy::Size {
                                     width: match inputs.available_space.width {
-                                        AvailableSpace::Definite(limit) => limit.min(300.0),
+                                        AvailableSpace::Definite(limit) => limit.min(intrinsic_w),
                                         AvailableSpace::MinContent => 0.0,
-                                        AvailableSpace::MaxContent => 300.0,
+                                        AvailableSpace::MaxContent => intrinsic_w,
                                     },
                                     height: resolved_line_height.unwrap_or(16.0),
                                 },
@@ -224,19 +316,30 @@ impl BaseDocument {
                     || *element_data.name.local == *"canvas"
                     || (cfg!(feature = "svg") && *element_data.name.local == *"svg")
                 {
-                    // Get width and height attributes on image element
-                    //
-                    // TODO: smarter sizing using these (depending on object-fit, they shouldn't
-                    // necessarily just override the native size)
+                    // Get width and height attributes on image element.
+                    // Per HTML Standard §2.3.4.3 (dimension values), attributes
+                    // such as `width="24px"` or `height="24"` resolve to 24px
+                    // (while percentage strings are ignored here).
+                    let parse_dim_px = |name| {
+                        element_data.attr(name).and_then(|val| {
+                            let s = val.trim();
+                            if s.ends_with('%') {
+                                return None;
+                            }
+                            let num = s
+                                .strip_suffix("px")
+                                .or_else(|| s.strip_suffix("PX"))
+                                .or_else(|| s.strip_suffix("Px"))
+                                .unwrap_or(s)
+                                .trim();
+                            num.parse::<f32>()
+                                .ok()
+                                .filter(|v| v.is_finite() && *v >= 0.0)
+                        })
+                    };
                     let attr_size = taffy::Size {
-                        width: element_data
-                            .attr(local_name!("width"))
-                            .and_then(|val| val.trim().parse::<f32>().ok())
-                            .filter(|v| v.is_finite() && *v >= 0.0),
-                        height: element_data
-                            .attr(local_name!("height"))
-                            .and_then(|val| val.trim().parse::<f32>().ok())
-                            .filter(|v| v.is_finite() && *v >= 0.0),
+                        width: parse_dim_px(local_name!("width")),
+                        height: parse_dim_px(local_name!("height")),
                     };
 
                     // Get image's native sizespecial_data

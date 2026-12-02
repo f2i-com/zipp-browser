@@ -3,11 +3,13 @@
 use crate::{
     BaseDocument,
     node::{TextBrush, TextInputData},
+    traversal::TreeTraverser,
 };
 use crate::traits_src::{
-    events::{InputEvent, KeyEvent, DomEvent, DomEventData},
+    events::{InputEvent, KeyEvent, DomEvent, DomEventData, SubmitEvent},
     shell::ShellProvider,
 };
+use super::focus::generate_focus_events;
 use keyboard_types::{Key, Modifiers};
 use markup5ever::local_name;
 use parley::{FontContext, LayoutContext};
@@ -26,7 +28,21 @@ pub(crate) fn handle_keypress<F: FnMut(DomEvent)>(
     mut dispatch_event: F,
 ) {
     if event.key == Key::Tab {
-        doc.focus_next_node();
+        if event.state.is_pressed() {
+            let backward = event.modifiers.contains(Modifiers::SHIFT);
+            generate_focus_events(
+                doc,
+                &mut |doc| {
+                    if backward {
+                        doc.focus_prev_node();
+                    } else {
+                        doc.focus_next_node();
+                    }
+                },
+                &mut dispatch_event,
+            );
+            doc.shell_provider.request_paint();
+        }
         return;
     }
 
@@ -59,12 +75,47 @@ pub(crate) fn handle_keypress<F: FnMut(DomEvent)>(
     // This is keydown's default action, so a page that handled the key and
     // called preventDefault never gets here.
     if event.state.is_pressed() {
+        // While pointer lock is active (e.g. a 3D game capturing WASD/Space/Arrows),
+        // suppress default viewport scrolling and button Space/Enter activation.
+        if doc.pointer_lock_node_id().is_some() {
+            return;
+        }
         let has_focused_text_input = doc.focus_node_id.is_some_and(|id| {
             doc.get_node(id)
                 .and_then(|n| n.element_data())
                 .is_some_and(|e| e.text_input_data().is_some())
         });
         if !has_focused_text_input {
+            // Keyboard activation of focused interactive controls (Enter on buttons/links/inputs,
+            // Space on buttons/checkboxes/radios) before falling back to viewport Space scroll.
+            if let Some(focus_id) = doc.focus_node_id
+                && focus_id == target
+                && !crate::form::is_effectively_disabled(doc, focus_id)
+            {
+                let activate = doc.get_node(focus_id).and_then(|n| n.element_data()).is_some_and(|el| {
+                    let is_enter = event.key == Key::Enter;
+                    let is_space = matches!(&event.key, Key::Character(c) if c == " ");
+                    match el.name.local {
+                        local_name!("button") => is_enter || is_space,
+                        local_name!("a") => is_enter && el.attr(local_name!("href")).is_some(),
+                        local_name!("input") => {
+                            let t = el.attr(local_name!("type")).map(str::to_ascii_lowercase);
+                            match t.as_deref() {
+                                Some("checkbox" | "radio") => is_space,
+                                Some("submit" | "button" | "reset" | "image") => is_enter || is_space,
+                                _ => false,
+                            }
+                        }
+                        _ => false,
+                    }
+                });
+                if activate {
+                    let syn_click = doc.nodes[focus_id].synthetic_click_event_data(event.modifiers);
+                    dispatch_event(DomEvent::new(focus_id, DomEventData::Click(syn_click)));
+                    return;
+                }
+            }
+
             const LINE: f64 = 40.0;
             let viewport_height = doc.viewport.window_size.1 as f64 / doc.viewport.scale() as f64;
             // A screenful, less a little overlap to keep your place.
@@ -83,6 +134,7 @@ pub(crate) fn handle_keypress<F: FnMut(DomEvent)>(
             if let Some(delta) = delta {
                 // `scroll_viewport_by` takes a wheel delta: positive moves up.
                 if doc.scroll_viewport_by_has_changed(0.0, -delta) {
+                    doc.emit_viewport_scroll_event(&mut dispatch_event);
                     doc.shell_provider.request_paint();
                 }
                 return;
@@ -95,15 +147,15 @@ pub(crate) fn handle_keypress<F: FnMut(DomEvent)>(
             return;
         }
 
+        if crate::form::is_effectively_disabled(doc, node_id) {
+            return;
+        }
         let Some(node) = doc.nodes.get_mut(node_id) else {
             return;
         };
         let Some(element_data) = node.element_data_mut() else {
             return;
         };
-        if element_data.attr(local_name!("disabled")).is_some() {
-            return;
-        }
         let readonly = element_data.attr(local_name!("readonly")).is_some();
         // What a password field holds does not go to the clipboard: it would
         // come out of the next paste, in plain sight.
@@ -126,7 +178,7 @@ pub(crate) fn handle_keypress<F: FnMut(DomEvent)>(
                 match generated_event {
                     GeneratedEvent::Input => {
                         let value = input_data.editor.raw_text().to_string();
-                        doc.text_content_dirty = true;
+                        doc.note_text_content(&value);
                         dispatch_event(DomEvent::new(
                             node_id,
                             DomEventData::Input(InputEvent { value }),
@@ -137,8 +189,7 @@ pub(crate) fn handle_keypress<F: FnMut(DomEvent)>(
                         doc.shell_provider.request_paint();
                     }
                     GeneratedEvent::Submit => {
-                        // TODO: Generate submit event that can be handled by script
-                        implicit_form_submission(doc, target);
+                        implicit_form_submission(doc, target, &mut dispatch_event);
                         return;
                     }
                 }
@@ -356,20 +407,64 @@ fn apply_keypress_event(
     None
 }
 
-/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#field-that-blocks-implicit-submission
-fn implicit_form_submission(doc: &BaseDocument, text_target: usize) {
-    let Some(form_owner_id) = doc.controls_to_form.get(&text_target) else {
+/// Per HTML §4.10.21.2 (Implicit submission):
+/// 1. If the form has a default submit button (first submit button in tree order
+///    owned by the form), submit using that button (unless disabled) regardless of
+///    how many text/password fields the form contains (e.g. username + password login!).
+/// 2. Only when the form has NO default submit button does having >1 blocking text
+///    input prevent implicit submission.
+/// 3. Always dispatches a cancelable `Submit` DOM event first so JS `onSubmit`
+///    handlers (React/Vue/vanilla) run before native submission.
+fn implicit_form_submission<F: FnMut(DomEvent)>(
+    doc: &BaseDocument,
+    text_target: usize,
+    dispatch_event: &mut F,
+) {
+    let Some(&form_owner_id) = doc.controls_to_form.get(&text_target) else {
         return;
     };
-    if doc
+
+    // Step 1: Find the form's default button in tree order.
+    let default_button = TreeTraverser::new(doc).find(|&node_id| {
+        if doc.controls_to_form.get(&node_id) != Some(&form_owner_id) {
+            return false;
+        }
+        doc.nodes.get(node_id).and_then(|n| n.element_data()).is_some_and(|el| {
+            el.is_submit_button()
+                || (el.name.local == local_name!("input")
+                    && el.attr(local_name!("type")).is_some_and(|t| {
+                        t.eq_ignore_ascii_case("submit") || t.eq_ignore_ascii_case("image")
+                    }))
+        })
+    });
+
+    if let Some(btn_id) = default_button {
+        if crate::form::is_effectively_disabled(doc, btn_id) {
+            return;
+        }
+        dispatch_event(DomEvent::new(
+            form_owner_id,
+            DomEventData::Submit(SubmitEvent {
+                submitter: Some(btn_id),
+            }),
+        ));
+        return;
+    }
+
+    // Step 2: No default submit button -> only implicitly submit if <= 1 blocking input.
+    let blocking_inputs = doc
         .controls_to_form
         .iter()
-        .filter(|(_control_id, form_id)| *form_id == form_owner_id)
+        .filter(|(_control_id, form_id)| **form_id == form_owner_id)
         .filter_map(|(control_id, _)| doc.nodes.get(*control_id).and_then(|n| n.element_data()))
         .filter(|element_data| {
             element_data.name.local == local_name!("input")
                 && matches!(
-                    element_data.attr(local_name!("type")).unwrap_or("text"),
+                    element_data
+                        .attr(local_name!("type"))
+                        .unwrap_or("text")
+                        .to_ascii_lowercase()
+                        .as_str(),
                     "text"
                         | "search"
                         | "email"
@@ -384,11 +479,13 @@ fn implicit_form_submission(doc: &BaseDocument, text_target: usize) {
                         | "number"
                 )
         })
-        .count()
-        > 1
-    {
+        .count();
+    if blocking_inputs > 1 {
         return;
     }
 
-    doc.submit_form(*form_owner_id, *form_owner_id);
+    dispatch_event(DomEvent::new(
+        form_owner_id,
+        DomEventData::Submit(SubmitEvent { submitter: None }),
+    ));
 }

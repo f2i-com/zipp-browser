@@ -27,13 +27,26 @@
     delete workers[this._id];
     this._id = 0;
   };
-  Worker.prototype.addEventListener = function (type, fn) {
+  Worker.prototype.addEventListener = function (type, fn, opts) {
     if (!fn) return;
-    (this._listeners[type] = this._listeners[type] || []).push(fn);
+    if (typeof __listenerId === "function") __listenerId(fn);
+    var list = (this._listeners[type] = this._listeners[type] || []);
+    for (var i = 0; i < list.length; i++) {
+      if (typeof __sameListener === "function" ? __sameListener(list[i], fn) : list[i] === fn) return;
+    }
+    list.push(fn);
+    if (opts && opts.signal) {
+      var self_ = this;
+      if (opts.signal.aborted) { this.removeEventListener(type, fn); return; }
+      opts.signal.addEventListener("abort", function () { self_.removeEventListener(type, fn); }, { once: true });
+    }
   };
   Worker.prototype.removeEventListener = function (type, fn) {
+    if (!fn) return;
     var list = this._listeners[type];
-    if (list) this._listeners[type] = list.filter(function (f) { return f !== fn; });
+    if (list) this._listeners[type] = list.filter(function (f) {
+      return typeof __sameListener === "function" ? !__sameListener(f, fn) : f !== fn;
+    });
   };
   Worker.prototype.dispatchEvent = function (event) {
     var handler = this["on" + event.type];

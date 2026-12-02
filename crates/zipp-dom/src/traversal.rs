@@ -112,7 +112,7 @@ impl Node {
                 self.element_data()
                     .is_none_or(|el| el.inline_layout_data.is_none())
             }
-            DisplayInside::Flex | DisplayInside::Grid => true,
+            DisplayInside::Flex | DisplayInside::WebkitBox | DisplayInside::Grid => true,
             DisplayInside::Table => false,
             DisplayInside::TableRowGroup => false,
             DisplayInside::TableColumn => false,

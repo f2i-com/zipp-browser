@@ -102,6 +102,8 @@ pub(crate) fn handle_dom_event<F: FnMut(DomEvent)>(
             DomEventData::ContextMenu(_) => None,
             DomEventData::DoubleClick(_) => None,
             DomEventData::Input(_) => None,
+            DomEventData::Change(_) => None,
+            DomEventData::Submit(_) => None,
             DomEventData::Wheel(mut data) => {
                 adjust_coords_for_subdocument(&mut data.coords, pos, viewport_scroll);
                 Some(UiEvent::Wheel(data))
@@ -114,10 +116,22 @@ pub(crate) fn handle_dom_event<F: FnMut(DomEvent)>(
             }
             DomEventData::FocusIn(_) => None,
             DomEventData::FocusOut(_) => None,
+            DomEventData::PointerLockLost => None,
+            DomEventData::WindowBlur => None,
         };
 
+        let mut sub_locked = None;
         if let Some(ui_event) = ui_event {
             sub_doc.handle_ui_event(ui_event);
+            sub_locked = Some(sub_doc.inner().pointer_lock_node_id().is_some());
+        }
+
+        if let Some(is_locked) = sub_locked {
+            if is_locked {
+                doc.set_pointer_lock(Some(target_node_id));
+            } else if doc.pointer_lock_node_id() == Some(target_node_id) {
+                doc.set_pointer_lock(None);
+            }
         }
 
         if set_focus {
@@ -180,6 +194,14 @@ pub(crate) fn handle_dom_event<F: FnMut(DomEvent)>(
         DomEventData::Input(_) => {
             // Do nothing (no default action)
         }
+        DomEventData::Change(_) => {
+            // Do nothing (no default action)
+        }
+        DomEventData::Submit(ev) => {
+            // Default action for an uncanceled form `submit` event: perform native submission.
+            let submitter_id = ev.submitter.unwrap_or(target_node_id);
+            doc.submit_form(target_node_id, submitter_id);
+        }
         DomEventData::ContextMenu(_) => {
             // TODO: Open context menu
         }
@@ -227,6 +249,9 @@ pub(crate) fn handle_dom_event<F: FnMut(DomEvent)>(
         }
         DomEventData::FocusOut(_) => {
             // Do nothing (no default action)
+        }
+        DomEventData::PointerLockLost | DomEventData::WindowBlur => {
+            // Handled by EventHandler
         }
     }
 }

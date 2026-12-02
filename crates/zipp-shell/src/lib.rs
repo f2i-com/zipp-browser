@@ -47,7 +47,7 @@ use winit::cursor::{Cursor, CursorIcon};
 use winit::dpi::{LogicalPosition, LogicalSize};
 pub use winit::event_loop::{ControlFlow, EventLoop, EventLoopProxy};
 pub use winit::window::Window;
-use winit::window::{ImeCapabilities, ImeEnableRequest, ImeRequest, ImeRequestData};
+use winit::window::{CursorGrabMode, ImeCapabilities, ImeEnableRequest, ImeRequest, ImeRequestData};
 
 #[derive(Default)]
 pub struct Config {
@@ -100,6 +100,8 @@ pub struct WindowShellProvider {
     /// Shared with the window's [`View`]: set by any request that changes
     /// pixels on screen (full redraw or paint-only frame update).
     needs_paint: Arc<std::sync::atomic::AtomicBool>,
+    /// Shared with the window's [`View`]: true while OS pointer lock is active.
+    pointer_locked: Arc<std::sync::atomic::AtomicBool>,
 }
 /// What was last copied in this program: the clipboard where the machine has
 /// none of its own.
@@ -153,16 +155,18 @@ impl WindowShellProvider {
             window,
             Arc::new(std::sync::atomic::AtomicBool::new(true)),
             Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
         )
     }
 
-    /// Wraps a window handle, sharing the view's resolve and paint dirty flags.
+    /// Wraps a window handle, sharing the view's resolve, paint, and pointer-lock flags.
     pub fn with_flags(
         window: Arc<dyn Window>,
         needs_resolve: Arc<std::sync::atomic::AtomicBool>,
         needs_paint: Arc<std::sync::atomic::AtomicBool>,
+        pointer_locked: Arc<std::sync::atomic::AtomicBool>,
     ) -> Self {
-        Self { window, needs_resolve, needs_paint }
+        Self { window, needs_resolve, needs_paint, pointer_locked }
     }
 }
 
@@ -185,6 +189,28 @@ impl ShellProvider for WindowShellProvider {
     }
     fn set_fullscreen(&self, on: bool) {
         self.window.set_fullscreen(on.then_some(winit::monitor::Fullscreen::Borderless(None)));
+    }
+    fn set_pointer_lock(&self, locked: bool) -> bool {
+        if locked {
+            let grabbed = self
+                .window
+                .set_cursor_grab(CursorGrabMode::Locked)
+                .or_else(|_| self.window.set_cursor_grab(CursorGrabMode::Confined))
+                .is_ok();
+            if grabbed {
+                self.window.set_cursor_visible(false);
+                self.pointer_locked.store(true, std::sync::atomic::Ordering::Release);
+                true
+            } else {
+                self.pointer_locked.store(false, std::sync::atomic::Ordering::Release);
+                false
+            }
+        } else {
+            let _ = self.window.set_cursor_grab(CursorGrabMode::None);
+            self.window.set_cursor_visible(true);
+            self.pointer_locked.store(false, std::sync::atomic::Ordering::Release);
+            true
+        }
     }
     fn set_ime_enabled(&self, is_enabled: bool) {
         if is_enabled {

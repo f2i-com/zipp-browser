@@ -56,84 +56,165 @@
     try { __zippHostCall("blob_revoke", url); } catch (e) {}
     return out;
   }
+  function dataCloneError(msg) {
+    if (typeof DOMException === "function") return new DOMException(msg, "DataCloneError");
+    var e = new Error(msg);
+    e.name = "DataCloneError";
+    return e;
+  }
   function out(v, seen, fastBin) {
     if (v === undefined) return { $z: "u" };
     if (v === null || typeof v === "boolean" || typeof v === "string") return v;
     if (typeof v === "number") return isFinite(v) ? (v === 0 && 1 / v < 0 ? { $z: "n", v: "-0" } : v) : { $z: "n", v: String(v) };
     if (typeof v === "bigint") return { $z: "big", v: String(v) };
-    if (typeof v === "function" || typeof v === "symbol") throw new TypeError("DataCloneError: " + String(v) + " could not be cloned");
-    if (seen.indexOf(v) >= 0) throw new TypeError("DataCloneError: a cycle could not be cloned");
+    if (typeof v === "function" || typeof v === "symbol") throw dataCloneError(String(v) + " could not be cloned");
+    var refIdx = seen.indexOf(v);
+    if (refIdx >= 0) return { $z: "ref", i: refIdx };
     seen.push(v);
-    try {
-      if (v instanceof ArrayBuffer) {
-        var abU8 = new Uint8Array(v);
-        if (fastBin && abU8.byteLength >= 4096) {
-          var u = putBlobBytes(abU8);
-          if (u) return { $z: "ab_b", u: u };
-        }
-        return { $z: "ab", b: toB64(abU8) };
+    if (v instanceof ArrayBuffer) {
+      var abU8 = new Uint8Array(v);
+      if (fastBin && abU8.byteLength >= 4096) {
+        var u = putBlobBytes(abU8);
+        if (u) return { $z: "ab_b", u: u };
       }
-      if (ArrayBuffer.isView(v)) {
-        var vU8 = new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
-        var kind = viewKind(v.constructor && v.constructor.name);
-        if (fastBin && vU8.byteLength >= 4096) {
-          var vu = putBlobBytes(vU8);
-          if (vu) return { $z: "view_b", t: kind, u: vu };
-        }
-        return { $z: "view", t: kind, b: toB64(vU8) };
-      }
-      if (typeof WebAssembly === "object" && typeof WebAssembly.Module === "function" && v instanceof WebAssembly.Module && v.__zippWasmBlobUrl) {
-        return { $z: "wasm", u: v.__zippWasmBlobUrl };
-      }
-      if (typeof Blob === "function" && v instanceof Blob) {
-        var bU8 = v._bytes || new Uint8Array(0);
-        if (fastBin && bU8.byteLength >= 4096) {
-          var bu = putBlobBytes(bU8);
-          if (bu) return { $z: "blob_b", t: v.type || "", u: bu };
-        }
-        return { $z: "blob", t: v.type || "", b: toB64(bU8) };
-      }
-      if (v instanceof Date) return { $z: "date", v: v.getTime() };
-      if (v instanceof RegExp) return { $z: "re", s: v.source, f: v.flags };
-      if (v instanceof Error) return { $z: "err", n: v.name, m: v.message, s: v.stack };
-      var list = [];
-      if (v instanceof Map) { v.forEach(function (val, key) { list.push([out(key, seen, fastBin), out(val, seen, fastBin)]); }); return { $z: "map", e: list }; }
-      if (v instanceof Set) { v.forEach(function (val) { list.push(out(val, seen, fastBin)); }); return { $z: "set", e: list }; }
-      if (Array.isArray(v)) { for (var i = 0; i < v.length; i++) list.push(out(v[i], seen, fastBin)); return list; }
-      var o = {};
-      for (var k in v) if (Object.prototype.hasOwnProperty.call(v, k)) o[k.charAt(0) === "$" && k.replace(/^\$+/, "") === "z" ? "$" + k : k] = out(v[k], seen, fastBin);
-      return o;
-    } finally {
-      seen.pop();
+      return { $z: "ab", b: toB64(abU8) };
     }
+    if (ArrayBuffer.isView(v)) {
+      var vU8 = new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+      var kind = viewKind(v.constructor && v.constructor.name);
+      if (fastBin && vU8.byteLength >= 4096) {
+        var vu = putBlobBytes(vU8);
+        if (vu) return { $z: "view_b", t: kind, u: vu };
+      }
+      return { $z: "view", t: kind, b: toB64(vU8) };
+    }
+    if (typeof WebAssembly === "object" && typeof WebAssembly.Module === "function" && v instanceof WebAssembly.Module && v.__zippWasmBlobUrl) {
+      return { $z: "wasm", u: v.__zippWasmBlobUrl };
+    }
+    if (typeof File === "function" && v instanceof File) {
+      var fU8 = v._bytes || new Uint8Array(0);
+      if (fastBin && fU8.byteLength >= 4096) {
+        var fu = putBlobBytes(fU8);
+        if (fu) return { $z: "file_b", n: v.name || "", t: v.type || "", lm: v.lastModified || 0, u: fu };
+      }
+      return { $z: "file", n: v.name || "", t: v.type || "", lm: v.lastModified || 0, b: toB64(fU8) };
+    }
+    if (typeof Blob === "function" && v instanceof Blob) {
+      var bU8 = v._bytes || new Uint8Array(0);
+      if (fastBin && bU8.byteLength >= 4096) {
+        var bu = putBlobBytes(bU8);
+        if (bu) return { $z: "blob_b", t: v.type || "", u: bu };
+      }
+      return { $z: "blob", t: v.type || "", b: toB64(bU8) };
+    }
+    if (v instanceof Date) return { $z: "date", v: v.getTime() };
+    if (v instanceof RegExp) return { $z: "re", s: v.source, f: v.flags };
+    if (typeof DOMException === "function" && v instanceof DOMException) {
+      return { $z: "domerr", n: v.name, m: v.message, s: v.stack };
+    }
+    if (v instanceof Error) {
+      var errRec = { $z: "err", n: v.name, m: v.message, s: v.stack };
+      if (Object.prototype.hasOwnProperty.call(v, "cause")) errRec.c = out(v.cause, seen, fastBin);
+      return errRec;
+    }
+    var list = [];
+    if (v instanceof Map) { v.forEach(function (val, key) { list.push([out(key, seen, fastBin), out(val, seen, fastBin)]); }); return { $z: "map", e: list }; }
+    if (v instanceof Set) { v.forEach(function (val) { list.push(out(val, seen, fastBin)); }); return { $z: "set", e: list }; }
+    if (Array.isArray(v)) { for (var i = 0; i < v.length; i++) list.push(out(v[i], seen, fastBin)); return list; }
+    var o = {};
+    for (var k in v) if (Object.prototype.hasOwnProperty.call(v, k)) o[k.charAt(0) === "$" && k.replace(/^\$+/, "") === "z" ? "$" + k : k] = out(v[k], seen, fastBin);
+    return o;
   }
-  function back(v) {
+  function back(v, refs) {
     if (v === null || typeof v !== "object") return v;
-    var i;
-    if (Array.isArray(v)) { var a = new Array(v.length); for (i = 0; i < v.length; i++) a[i] = back(v[i]); return a; }
+    if (!refs) refs = [];
+    var i, r;
+    if (Array.isArray(v)) {
+      var a = new Array(v.length);
+      refs.push(a);
+      for (i = 0; i < v.length; i++) a[i] = back(v[i], refs);
+      return a;
+    }
     switch (v.$z) {
       case "u": return undefined;
       case "n": return v.v === "-0" ? -0 : Number(v.v);
       case "big": return BigInt(v.v);
-      case "ab": return fromB64(v.b).buffer;
-      case "ab_b": return takeBlobBytes(v.u).buffer;
+      case "ref": return refs[v.i];
+      case "ab": r = fromB64(v.b).buffer; refs.push(r); return r;
+      case "ab_b": r = takeBlobBytes(v.u).buffer; refs.push(r); return r;
       case "view": {
         var bytes = fromB64(v.b), Kind = globalThis[v.t] || Uint8Array;
-        if (v.t === "DataView") return new DataView(bytes.buffer);
-        return new Kind(bytes.buffer, 0, bytes.byteLength / (Kind.BYTES_PER_ELEMENT || 1));
+        r = v.t === "DataView" ? new DataView(bytes.buffer) : new Kind(bytes.buffer, 0, bytes.byteLength / (Kind.BYTES_PER_ELEMENT || 1));
+        refs.push(r);
+        return r;
       }
       case "view_b": {
         var bbytes = takeBlobBytes(v.u), BKind = globalThis[v.t] || Uint8Array;
-        if (v.t === "DataView") return new DataView(bbytes.buffer);
-        return new BKind(bbytes.buffer, 0, bbytes.byteLength / (BKind.BYTES_PER_ELEMENT || 1));
+        r = v.t === "DataView" ? new DataView(bbytes.buffer) : new BKind(bbytes.buffer, 0, bbytes.byteLength / (BKind.BYTES_PER_ELEMENT || 1));
+        refs.push(r);
+        return r;
       }
-      case "date": return new Date(v.v);
-      case "re": return new RegExp(v.s, v.f);
-      case "err": { var e = new Error(v.m); e.name = v.n; if (v.s) e.stack = v.s; return e; }
-      case "map": { var m = new Map(); for (i = 0; i < v.e.length; i++) m.set(back(v.e[i][0]), back(v.e[i][1])); return m; }
-      case "set": { var s = new Set(); for (i = 0; i < v.e.length; i++) s.add(back(v.e[i])); return s; }
-      case "blob": { var bb = fromB64(v.b); return typeof Blob === "function" ? new Blob([bb], { type: v.t || "" }) : bb; }
-      case "blob_b": { var bbb = takeBlobBytes(v.u); return typeof Blob === "function" ? new Blob([bbb], { type: v.t || "" }) : bbb; }
+      case "date": r = new Date(v.v); refs.push(r); return r;
+      case "re": r = new RegExp(v.s, v.f); refs.push(r); return r;
+      case "domerr": {
+        r = typeof DOMException === "function" ? new DOMException(v.m, v.n) : new Error(v.m);
+        if (v.s) r.stack = v.s;
+        refs.push(r);
+        return r;
+      }
+      case "err": {
+        var ErrCtor = (v.n === "TypeError" && TypeError)
+          || (v.n === "RangeError" && RangeError)
+          || (v.n === "SyntaxError" && SyntaxError)
+          || (v.n === "ReferenceError" && ReferenceError)
+          || (v.n === "URIError" && URIError)
+          || (v.n === "EvalError" && EvalError)
+          || Error;
+        var e = new ErrCtor(v.m);
+        e.name = v.n;
+        if (v.s) e.stack = v.s;
+        refs.push(e);
+        if (Object.prototype.hasOwnProperty.call(v, "c")) e.cause = back(v.c, refs);
+        return e;
+      }
+      case "map": {
+        var m = new Map();
+        refs.push(m);
+        for (i = 0; i < v.e.length; i++) m.set(back(v.e[i][0], refs), back(v.e[i][1], refs));
+        return m;
+      }
+      case "set": {
+        var s = new Set();
+        refs.push(s);
+        for (i = 0; i < v.e.length; i++) s.add(back(v.e[i], refs));
+        return s;
+      }
+      case "file": {
+        var fb = fromB64(v.b);
+        r = typeof File === "function" ? new File([fb], v.n || "", { type: v.t || "", lastModified: v.lm || 0 })
+          : (typeof Blob === "function" ? new Blob([fb], { type: v.t || "" }) : fb);
+        refs.push(r);
+        return r;
+      }
+      case "file_b": {
+        var fbb = takeBlobBytes(v.u);
+        r = typeof File === "function" ? new File([fbb], v.n || "", { type: v.t || "", lastModified: v.lm || 0 })
+          : (typeof Blob === "function" ? new Blob([fbb], { type: v.t || "" }) : fbb);
+        refs.push(r);
+        return r;
+      }
+      case "blob": {
+        var bb = fromB64(v.b);
+        r = typeof Blob === "function" ? new Blob([bb], { type: v.t || "" }) : bb;
+        refs.push(r);
+        return r;
+      }
+      case "blob_b": {
+        var bbb = takeBlobBytes(v.u);
+        r = typeof Blob === "function" ? new Blob([bbb], { type: v.t || "" }) : bbb;
+        refs.push(r);
+        return r;
+      }
       case "wasm": {
         if (typeof WebAssembly === "object" && typeof WebAssembly.Module === "function" && typeof __zippHostCall === "function") {
           var wi = JSON.parse(__zippHostCall("blob_read", v.u));
@@ -143,21 +224,25 @@
           __zippHostCall("take_bytes");
           var mod = new WebAssembly.Module(__zippHostBytes.slice(0, wi.len));
           try { Object.defineProperty(mod, "__zippWasmBlobUrl", { value: v.u, configurable: true }); } catch (e) {}
+          refs.push(mod);
           return mod;
         }
-        return {};
+        r = {};
+        refs.push(r);
+        return r;
       }
     }
     var o = {};
-    for (var k in v) if (Object.prototype.hasOwnProperty.call(v, k)) o[k.charAt(0) === "$" && k.replace(/^\$+/, "") === "z" ? k.slice(1) : k] = back(v[k]);
+    refs.push(o);
+    for (var k in v) if (Object.prototype.hasOwnProperty.call(v, k)) o[k.charAt(0) === "$" && k.replace(/^\$+/, "") === "z" ? k.slice(1) : k] = back(v[k], refs);
     return o;
   }
   return {
     encode: function (v) { return JSON.stringify(out(v, [], true)); },
-    decode: function (s) { return back(JSON.parse(s)); },
+    decode: function (s) { return back(JSON.parse(s), []); },
     // The tree `encode` serialises, and back: IndexedDB keeps values as these (must be self-contained JSON, no transient blob URLs).
     out: function (v) { return out(v, [], false); },
-    back: back,
+    back: function (v) { return back(v, []); },
   };
   })();
   globalThis.__zippClone = impl;

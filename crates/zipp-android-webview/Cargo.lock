@@ -3399,6 +3399,7 @@ dependencies = [
  "color",
  "cssparser",
  "cursor-icon",
+ "encoding_rs",
  "euclid",
  "fastrand",
  "html-escape",

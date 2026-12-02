@@ -57,6 +57,12 @@ bitflags! {
         const IS_TABLE_ROOT = 0b00000010;
         /// Whether the node is "in the document" (~= has a parent and isn't a template node)
         const IS_IN_DOCUMENT = 0b00000100;
+        /// Whether this node is a `<template>` or lives inside a `<template>` subtree
+        const IS_IN_TEMPLATE = 0b00001000;
+        /// Whether this node currently has active entries in `animations.sets`
+        const HAS_ANIMATIONS = 0b00010000;
+        /// Whether `node.style` has been initialized from Stylo at least once
+        const HAS_TAFFY_STYLE = 0b00100000;
     }
 }
 
@@ -74,6 +80,21 @@ impl NodeFlags {
     #[inline(always)]
     pub fn is_in_document(&self) -> bool {
         self.contains(Self::IS_IN_DOCUMENT)
+    }
+
+    #[inline(always)]
+    pub fn is_in_template(&self) -> bool {
+        self.contains(Self::IS_IN_TEMPLATE)
+    }
+
+    #[inline(always)]
+    pub fn has_animations(&self) -> bool {
+        self.contains(Self::HAS_ANIMATIONS)
+    }
+
+    #[inline(always)]
+    pub fn has_taffy_style(&self) -> bool {
+        self.contains(Self::HAS_TAFFY_STYLE)
     }
 
     #[inline(always)]
@@ -180,6 +201,11 @@ pub struct Node {
 
     // Taffy layout data:
     pub style: Style<Atom>,
+    /// Keeps the `ComputedValues` alive for as long as `self.style` may hold
+    /// raw `CompactLength::calc` pointers into its `CalcLengthPercentage` nodes
+    /// (e.g. across paint-only restyles in incremental mode where `self.style`
+    /// is intentionally reused without rebuilding).
+    pub taffy_style_owner: Option<ServoArc<ComputedValues>>,
     pub display_constructed_as: StyloDisplay,
     pub cache: Cache,
     /// The cached final layout no longer matches the layouts of this node's
@@ -261,6 +287,11 @@ impl Node {
         let state = match &data {
             NodeData::Element(data) => {
                 let mut state = ElementState::empty();
+                if !data.name.local.contains('-')
+                    || !data.has_attr(markup5ever::LocalName::from("data-zipp-undefined"))
+                {
+                    state.insert(ElementState::DEFINED);
+                }
                 if data.can_be_disabled() {
                     state.insert(match data.has_attr(local_name!("disabled")) {
                         true => ElementState::DISABLED,
@@ -297,6 +328,7 @@ impl Node {
             after: None,
 
             style: Default::default(),
+            taffy_style_owner: None,
             has_snapshot: false,
             snapshot_handled: AtomicBool::new(false),
             dirty_descendants: AtomicBool::new(true),
@@ -411,6 +443,7 @@ impl Node {
             data.hint |= RestyleHint::RESTYLE_STYLE_ATTRIBUTE;
         }
         self.set_dirty_descendants();
+        self.mark_ancestors_dirty();
     }
 
     /// Marks all ancestors of this node as having dirty descendants.
@@ -465,12 +498,12 @@ impl Node {
 
     pub fn hover(&mut self) {
         self.element_state.insert(ElementState::HOVER);
-        self.set_restyle_hint(RestyleHint::restyle_subtree());
+        self.mark_ancestors_dirty();
     }
 
     pub fn unhover(&mut self) {
         self.element_state.remove(ElementState::HOVER);
-        self.set_restyle_hint(RestyleHint::restyle_subtree());
+        self.mark_ancestors_dirty();
     }
 
     pub fn is_hovered(&self) -> bool {
@@ -480,7 +513,7 @@ impl Node {
     pub fn focus(&mut self, shell_provider: Arc<dyn ShellProvider>) {
         self.element_state
             .insert(ElementState::FOCUS | ElementState::FOCUSRING);
-        self.set_restyle_hint(RestyleHint::restyle_subtree());
+        self.mark_ancestors_dirty();
 
         // If focussing a text input, enable IME and set IME area
         if self
@@ -501,7 +534,7 @@ impl Node {
     pub fn blur(&mut self, shell_provider: Arc<dyn ShellProvider>) {
         self.element_state
             .remove(ElementState::FOCUS | ElementState::FOCUSRING);
-        self.set_restyle_hint(RestyleHint::restyle_subtree());
+        self.mark_ancestors_dirty();
 
         // If blurring a text input, disable IME
         if self
@@ -517,14 +550,24 @@ impl Node {
         self.element_state.contains(ElementState::FOCUS)
     }
 
+    pub fn focus_within(&mut self) {
+        self.element_state.insert(ElementState::FOCUS_WITHIN);
+        self.mark_ancestors_dirty();
+    }
+
+    pub fn unfocus_within(&mut self) {
+        self.element_state.remove(ElementState::FOCUS_WITHIN);
+        self.mark_ancestors_dirty();
+    }
+
     pub fn active(&mut self) {
         self.element_state.insert(ElementState::ACTIVE);
-        self.set_restyle_hint(RestyleHint::restyle_subtree());
+        self.mark_ancestors_dirty();
     }
 
     pub fn unactive(&mut self) {
         self.element_state.remove(ElementState::ACTIVE);
-        self.set_restyle_hint(RestyleHint::restyle_subtree());
+        self.mark_ancestors_dirty();
     }
 
     pub fn is_active(&self) -> bool {
@@ -605,13 +648,14 @@ impl Node {
     /// not be scrolled at all. None for anything but a textarea.
     pub fn text_input_scroll_range(&self) -> Option<(f64, f64)> {
         let input = self.data.downcast_element()?.text_input_data()?;
-        if !input.is_multiline {
-            return None;
-        }
         let layout = input.editor.try_layout()?;
         let scale = layout.scale();
         let x = layout.full_width() / scale - self.final_layout.content_box_width();
-        let y = layout.height() / scale - self.final_layout.content_box_height();
+        let y = if input.is_multiline {
+            layout.height() / scale - self.final_layout.content_box_height()
+        } else {
+            0.0
+        };
         Some((f64::from(x.max(0.0)), f64::from(y.max(0.0))))
     }
 
@@ -625,7 +669,11 @@ impl Node {
         {
             if !input_data.is_multiline {
                 let content_box_height = self.final_layout.content_box_height();
-                let input_height = input_data.editor.try_layout().unwrap().height() / scale as f32;
+                let input_height = input_data
+                    .editor
+                    .try_layout()
+                    .map(|l| l.height() / scale as f32)
+                    .unwrap_or(0.0);
                 let y_offset = ((content_box_height - input_height) / 2.0).max(0.0);
 
                 return y_offset as f64;
@@ -942,10 +990,8 @@ impl Node {
     ) {
         let has_children = !self.children.is_empty();
         let own_styles = self.primary_styles();
-        let own_color = own_styles
-            .as_deref()
-            .map(|style| color_to_svg_rgb(&style.clone_color()));
-        let effective_color = own_color.as_deref().or(inherited_color);
+        // Compute SVG `rgb(...)` lazily only when an attribute actually references `currentColor`.
+        let mut own_color_buf: Option<String> = None;
         let effective_styles: Option<&ComputedValues> =
             own_styles.as_deref().map(|s| &**s).or(inherited_styles);
 
@@ -974,9 +1020,23 @@ impl Node {
                     let val_ref = resolved.as_deref().unwrap_or(&attr.value);
                     let normalized = normalize_svg_color_func(val_ref);
                     let val_ref = normalized.as_deref().unwrap_or(val_ref);
-                    if let Some(color) = effective_color {
-                        if val_ref.contains("currentColor") {
-                            let replaced = val_ref.replace("currentColor", color);
+                    if val_ref.contains("currentColor")
+                        || val_ref.contains("currentcolor")
+                        || val_ref.contains("CURRENTCOLOR")
+                    {
+                        let color_opt = if let Some(ref c) = own_color_buf {
+                            Some(c.as_str())
+                        } else if let Some(st) = own_styles.as_deref() {
+                            own_color_buf = Some(color_to_svg_rgb(&st.clone_color()));
+                            own_color_buf.as_deref()
+                        } else {
+                            inherited_color
+                        };
+                        if let Some(color) = color_opt {
+                            let replaced = val_ref
+                                .replace("currentColor", color)
+                                .replace("currentcolor", color)
+                                .replace("CURRENTCOLOR", color);
                             encode_quoted_attribute_to_string(&replaced, writer);
                         } else {
                             encode_quoted_attribute_to_string(val_ref, writer);
@@ -992,10 +1052,11 @@ impl Node {
                 writer.push('>');
 
                 if has_children {
+                    let child_color = own_color_buf.as_deref().or(inherited_color);
                     for &child_id in &self.children {
                         self.tree()[child_id].write_outer_html_with_context(
                             writer,
-                            effective_color,
+                            child_color,
                             effective_styles,
                         );
                     }
@@ -1023,15 +1084,76 @@ impl Node {
         self.stylo_element_data.primary_styles()
     }
 
-    /// The computed value of CSS property `name` -- a longhand, or a
+    /// The computed value of CSS property `name` -- a longhand, common
+    /// shorthand (`overflow`, `margin`, `padding`, `border-width`,
+    /// `border-radius`, `border-style`, `border-color`, `gap`, `inset`), or a
     /// `--custom` one -- on this element, serialised as `getComputedStyle`
-    /// gives it. `None` for a shorthand, a name that is no property, or an
-    /// element not styled.
+    /// gives it.
     pub fn computed_style_value(&self, name: &str) -> Option<String> {
         let styles = self.primary_styles()?;
         let id = style::properties::PropertyId::parse_enabled_for_all_content(name).ok()?;
-        let declaration = id.as_shorthand().err()?;
-        Some(styles.computed_value_to_string(declaration))
+        match id.as_shorthand() {
+            Err(declaration) => Some(styles.computed_value_to_string(declaration)),
+            Ok(shorthand) => {
+                let get_lh = |prop: &str| -> Option<String> {
+                    let pid = style::properties::PropertyId::parse_enabled_for_all_content(prop).ok()?;
+                    let decl = pid.as_shorthand().err()?;
+                    Some(styles.computed_value_to_string(decl))
+                };
+                let join_2 = |a: &str, b: &str| -> Option<String> {
+                    let va = get_lh(a)?;
+                    let vb = get_lh(b)?;
+                    Some(if va == vb { va } else { format!("{va} {vb}") })
+                };
+                let join_4 = |t: &str, r: &str, b: &str, l: &str| -> Option<String> {
+                    let vt = get_lh(t)?;
+                    let vr = get_lh(r)?;
+                    let vb = get_lh(b)?;
+                    let vl = get_lh(l)?;
+                    Some(if vt == vr && vr == vb && vb == vl {
+                        vt
+                    } else if vt == vb && vr == vl {
+                        format!("{vt} {vr}")
+                    } else if vr == vl {
+                        format!("{vt} {vr} {vb}")
+                    } else {
+                        format!("{vt} {vr} {vb} {vl}")
+                    })
+                };
+                match shorthand.name() {
+                    "overflow" => join_2("overflow-x", "overflow-y"),
+                    "gap" => join_2("row-gap", "column-gap"),
+                    "margin" => join_4("margin-top", "margin-right", "margin-bottom", "margin-left"),
+                    "padding" => join_4("padding-top", "padding-right", "padding-bottom", "padding-left"),
+                    "inset" => join_4("top", "right", "bottom", "left"),
+                    "border-width" => join_4(
+                        "border-top-width",
+                        "border-right-width",
+                        "border-bottom-width",
+                        "border-left-width",
+                    ),
+                    "border-style" => join_4(
+                        "border-top-style",
+                        "border-right-style",
+                        "border-bottom-style",
+                        "border-left-style",
+                    ),
+                    "border-color" => join_4(
+                        "border-top-color",
+                        "border-right-color",
+                        "border-bottom-color",
+                        "border-left-color",
+                    ),
+                    "border-radius" => join_4(
+                        "border-top-left-radius",
+                        "border-top-right-radius",
+                        "border-bottom-right-radius",
+                        "border-bottom-left-radius",
+                    ),
+                    _ => None,
+                }
+            }
+        }
     }
 
     #[inline]
@@ -1106,14 +1228,195 @@ impl Node {
             return true;
         }
 
-        // TODO: mix-blend-mode
-        // TODO: filter
-        // TODO: clip-path
-        // TODO: mask
-        // TODO: isolation
-        // TODO: contain
+        let effects = style.get_effects();
+        if !effects.filter.0.is_empty()
+            || !effects.backdrop_filter.0.is_empty()
+            || effects.mix_blend_mode != style::computed_values::mix_blend_mode::T::Normal
+        {
+            return true;
+        }
+
+        if style.get_box().isolation == style::computed_values::isolation::T::Isolate {
+            return true;
+        }
+
+        let svg = style.get_svg();
+        if !matches!(
+            svg.clip_path,
+            style::values::generics::basic_shape::ClipPath::None
+        ) {
+            return true;
+        }
+        if svg
+            .mask_image
+            .0
+            .iter()
+            .any(|img| !matches!(img, style::values::computed::Image::None))
+        {
+            return true;
+        }
+
+        let contain = style.get_box().contain;
+        if contain.intersects(
+            style::values::specified::box_::Contain::LAYOUT
+                | style::values::specified::box_::Contain::PAINT,
+        ) {
+            return true;
+        }
 
         false
+    }
+
+    /// Whether this node is `position: fixed` attached directly to the root
+    /// viewport (no transformed/filtered ancestor containing block).
+    pub fn is_viewport_fixed(&self, root_element_id: usize) -> bool {
+        self.layout_parent.get() == Some(root_element_id)
+            && self
+                .primary_styles()
+                .is_some_and(|s| s.clone_position() == Position::Fixed)
+    }
+
+    /// Compute the dynamic visual offset `(dx, dy)` in CSS pixels for a
+    /// `position: sticky` element given the current viewport scroll and size.
+    /// Returns `(0.0, 0.0)` for non-sticky elements.
+    pub fn sticky_offset(
+        &self,
+        viewport_scroll: crate::Point<f64>,
+        viewport_size: (f64, f64),
+    ) -> (f64, f64) {
+        use style::computed_values::overflow_x::T as StyloOverflow;
+        use style::values::generics::position::GenericInset;
+
+        let Some(style) = self.primary_styles() else {
+            return (0.0, 0.0);
+        };
+        if style.clone_position() != Position::Sticky {
+            return (0.0, 0.0);
+        }
+
+        let Some(cb_id) = self.layout_parent.get() else {
+            return (0.0, 0.0);
+        };
+        let Some(cb) = self.try_with(cb_id) else {
+            return (0.0, 0.0);
+        };
+
+        // Find the nearest scroll container ancestor (or fall back to viewport).
+        let mut rel_x = self.final_layout.location.x as f64;
+        let mut rel_y = self.final_layout.location.y as f64;
+        let mut scroll_x = viewport_scroll.x;
+        let mut scroll_y = viewport_scroll.y;
+        let mut scrollport_w = viewport_size.0;
+        let mut scrollport_h = viewport_size.1;
+
+        let mut anc_id = Some(cb_id);
+        while let Some(id) = anc_id {
+            let Some(anc) = self.try_with(id) else {
+                break;
+            };
+            let is_root = anc.parent.is_none() || anc.parent == Some(0);
+            if is_root {
+                let l = &anc.final_layout;
+                scrollport_w = (scrollport_w - (l.border.left + l.border.right) as f64).max(0.0);
+                scrollport_h = (scrollport_h - (l.border.top + l.border.bottom) as f64).max(0.0);
+                rel_x -= l.border.left as f64;
+                rel_y -= l.border.top as f64;
+                break;
+            } else {
+                // Per CSS Overflow Module Level 3 §3.3, when `<html>` has `overflow: visible`
+                // on both axes, `<body>`'s overflow (e.g. `body { overflow-x: hidden }`)
+                // propagates to the viewport instead of creating an independent scroll container.
+                let is_body_propagated = anc
+                    .element_data()
+                    .is_some_and(|e| e.name.local == local_name!("body"))
+                    && anc
+                        .parent
+                        .and_then(|pid| self.try_with(pid))
+                        .and_then(|html| html.primary_styles())
+                        .is_some_and(|rs| {
+                            let rb = rs.get_box();
+                            rb.overflow_x == StyloOverflow::Visible
+                                && rb.overflow_y == StyloOverflow::Visible
+                        });
+                let is_scroller = !is_body_propagated
+                    && anc.primary_styles().is_some_and(|s| {
+                        let b = s.get_box();
+                        matches!(
+                            b.overflow_x,
+                            StyloOverflow::Hidden | StyloOverflow::Scroll | StyloOverflow::Auto
+                        ) || matches!(
+                            b.overflow_y,
+                            StyloOverflow::Hidden | StyloOverflow::Scroll | StyloOverflow::Auto
+                        )
+                    });
+                if is_scroller {
+                    scroll_x = anc.scroll_offset.x;
+                    scroll_y = anc.scroll_offset.y;
+                    let l = &anc.final_layout;
+                    scrollport_w = (l.size.width - l.border.left - l.border.right).max(0.0) as f64;
+                    scrollport_h = (l.size.height - l.border.top - l.border.bottom).max(0.0) as f64;
+                    rel_x -= l.border.left as f64;
+                    rel_y -= l.border.top as f64;
+                    break;
+                }
+            }
+            rel_x += anc.final_layout.location.x as f64 - anc.scroll_offset.x;
+            rel_y += anc.final_layout.location.y as f64 - anc.scroll_offset.y;
+            anc_id = anc.layout_parent.get();
+        }
+
+        let pos = style.get_position();
+        let resolve_inset = |inset: &style::values::computed::Inset, basis: f64| -> Option<f64> {
+            match inset {
+                GenericInset::LengthPercentage(lp) => {
+                    Some(lp.resolve(CSSPixelLength::new(basis as f32)).px() as f64)
+                }
+                _ => None,
+            }
+        };
+
+        let self_x = self.final_layout.location.x as f64;
+        let self_y = self.final_layout.location.y as f64;
+        let self_w = self.final_layout.size.width as f64;
+        let self_h = self.final_layout.size.height as f64;
+
+        let cb_l = &cb.final_layout;
+        let cb_inner_left = (cb_l.border.left + cb_l.padding.left) as f64;
+        let cb_inner_right = (cb_l.size.width - cb_l.border.right - cb_l.padding.right) as f64;
+        let cb_inner_top = (cb_l.border.top + cb_l.padding.top) as f64;
+        let cb_inner_bottom = (cb_l.size.height - cb_l.border.bottom - cb_l.padding.bottom) as f64;
+
+        let mut dx = 0.0;
+        if let Some(left) = resolve_inset(&pos.left, scrollport_w) {
+            let unstuck = rel_x - scroll_x;
+            if unstuck < left {
+                let max_right = (cb_inner_right - (self_x + self_w)).max(0.0);
+                dx = (left - unstuck).min(max_right);
+            }
+        } else if let Some(right) = resolve_inset(&pos.right, scrollport_w) {
+            let unstuck_right = scrollport_w - (rel_x + self_w - scroll_x);
+            if unstuck_right < right {
+                let max_left = (self_x - cb_inner_left).max(0.0);
+                dx = -(right - unstuck_right).min(max_left);
+            }
+        }
+
+        let mut dy = 0.0;
+        if let Some(top) = resolve_inset(&pos.top, scrollport_h) {
+            let unstuck = rel_y - scroll_y;
+            if unstuck < top {
+                let max_down = (cb_inner_bottom - (self_y + self_h)).max(0.0);
+                dy = (top - unstuck).min(max_down);
+            }
+        } else if let Some(bottom) = resolve_inset(&pos.bottom, scrollport_h) {
+            let unstuck_bottom = scrollport_h - (rel_y + self_h - scroll_y);
+            if unstuck_bottom < bottom {
+                let max_up = (self_y - cb_inner_top).max(0.0);
+                dy = -(bottom - unstuck_bottom).min(max_up);
+            }
+        }
+
+        (dx, dy)
     }
 
     /// Takes an (x, y) position (relative to the *parent's* top-left corner) and returns:
@@ -1121,16 +1424,41 @@ impl Node {
     ///    - Some(HitResult) if the position is within the node but doesn't match any children
     ///    - The result of recursively calling child.hit() on the the child element that is
     ///      positioned at that position if there is one.
-    ///
-    /// TODO: z-index
-    /// (If multiple children are positioned at the position then a random one will be recursed into)
     pub fn hit(&self, x: f32, y: f32) -> Option<HitResult> {
+        self.hit_with_viewport(x, y, crate::Point::ZERO, (0.0, 0.0), None)
+    }
+
+    pub fn hit_with_viewport(
+        &self,
+        x: f32,
+        y: f32,
+        viewport_scroll: crate::Point<f64>,
+        viewport_size: (f64, f64),
+        root_element_id: Option<usize>,
+    ) -> Option<HitResult> {
         use style::computed_values::pointer_events::T as PointerEvents;
         use style::computed_values::visibility::T as Visibility;
 
         let mut self_pointer_events_none = false;
-        let mut x = x - self.final_layout.location.x + self.scroll_offset.x as f32;
-        let mut y = y - self.final_layout.location.y + self.scroll_offset.y as f32;
+        let mut self_visible = true;
+        let is_vp_fixed = root_element_id.is_some_and(|rid| self.is_viewport_fixed(rid));
+        let (sticky_dx, sticky_dy) = self.sticky_offset(viewport_scroll, viewport_size);
+        let eff_loc_x = self.final_layout.location.x
+            + sticky_dx as f32
+            + if is_vp_fixed {
+                viewport_scroll.x as f32
+            } else {
+                0.0
+            };
+        let eff_loc_y = self.final_layout.location.y
+            + sticky_dy as f32
+            + if is_vp_fixed {
+                viewport_scroll.y as f32
+            } else {
+                0.0
+            };
+        let mut x = x - eff_loc_x + self.scroll_offset.x as f32;
+        let mut y = y - eff_loc_y + self.scroll_offset.y as f32;
         let size = self.final_layout.size;
 
         // Single primary_styles() borrow for visibility, pointer-events, and 2D transform.
@@ -1139,7 +1467,9 @@ impl Node {
                 style.clone_visibility(),
                 Visibility::Hidden | Visibility::Collapse
             ) {
-                return None;
+                // CSS Visibility: a hidden parent cannot itself be hit, but a
+                // `visibility: visible` descendant inside it CAN still be hit.
+                self_visible = false;
             }
             self_pointer_events_none = style.clone_pointer_events() == PointerEvents::None;
 
@@ -1177,10 +1507,20 @@ impl Node {
         let matches_hoisted_content = match &self.stacking_context {
             Some(sc) => {
                 let content_area = sc.content_area;
-                x >= content_area.left + self.scroll_offset.x as f32
-                    && x <= content_area.right + self.scroll_offset.x as f32
-                    && y >= content_area.top + self.scroll_offset.y as f32
-                    && y <= content_area.bottom + self.scroll_offset.y as f32
+                let scroll_pad_x = if root_element_id == Some(self.id) {
+                    viewport_scroll.x.abs() as f32
+                } else {
+                    0.0
+                };
+                let scroll_pad_y = if root_element_id == Some(self.id) {
+                    viewport_scroll.y.abs() as f32
+                } else {
+                    0.0
+                };
+                x >= content_area.left + self.scroll_offset.x as f32 - scroll_pad_x
+                    && x <= content_area.right + self.scroll_offset.x as f32 + scroll_pad_x
+                    && y >= content_area.top + self.scroll_offset.y as f32 - scroll_pad_y
+                    && y <= content_area.bottom + self.scroll_offset.y as f32 + scroll_pad_y
             }
             None => false,
         };
@@ -1207,21 +1547,33 @@ impl Node {
                     let Some(child) = self.try_with(hoisted_child.node_id) else {
                         continue;
                     };
-                    if let Some(hit) = child.hit(x, y) {
+                    if let Some(hit) = child.hit_with_viewport(
+                        x,
+                        y,
+                        viewport_scroll,
+                        viewport_size,
+                        root_element_id,
+                    ) {
                         return Some(hit);
                     }
                 }
             }
         }
 
-        // Call `.hit()` on each child in turn. If any return `Some` then return that value. Else return `Some(self.id).
+        // Call `.hit_with_viewport()` on each child in turn. If any return `Some` then return that value. Else return `Some(self.id)`.
         for child_id in self.paint_children.borrow().iter().flatten().rev() {
             // Skip ids left over from before a body swap rather than unwrapping
             // on a freed node -- see `try_with`.
             let Some(child) = self.try_with(*child_id) else {
                 continue;
             };
-            if let Some(hit) = child.hit(x, y) {
+            if let Some(hit) = child.hit_with_viewport(
+                x,
+                y,
+                viewport_scroll,
+                viewport_size,
+                root_element_id,
+            ) {
                 return Some(hit);
             }
         }
@@ -1235,7 +1587,13 @@ impl Node {
                     let Some(child) = self.try_with(hoisted_child.node_id) else {
                         continue;
                     };
-                    if let Some(hit) = child.hit(x, y) {
+                    if let Some(hit) = child.hit_with_viewport(
+                        x,
+                        y,
+                        viewport_scroll,
+                        viewport_size,
+                        root_element_id,
+                    ) {
                         return Some(hit);
                     }
                 }
@@ -1254,17 +1612,21 @@ impl Node {
                 {
                     let style_index = cluster.glyphs().next()?.style_index();
                     let node_id = layout.styles()[style_index].brush.id;
-                    let inline_pointer_none = self.try_with(node_id).is_some_and(|n| {
+                    let inline_unhittable = self.try_with(node_id).is_some_and(|n| {
                         let styled = if n.primary_styles().is_some() {
                             Some(n)
                         } else {
                             n.parent.and_then(|pid| self.try_with(pid))
                         };
-                        styled
-                            .and_then(|s| s.primary_styles())
-                            .is_some_and(|st| st.clone_pointer_events() == PointerEvents::None)
+                        styled.and_then(|s| s.primary_styles()).is_some_and(|st| {
+                            st.clone_pointer_events() == PointerEvents::None
+                                || matches!(
+                                    st.clone_visibility(),
+                                    Visibility::Hidden | Visibility::Collapse
+                                )
+                        })
                     });
-                    if !inline_pointer_none {
+                    if !inline_unhittable {
                         return Some(HitResult {
                             node_id,
                             x,
@@ -1277,7 +1639,7 @@ impl Node {
         }
 
         // Self (this node)
-        if matches_self && !self_pointer_events_none {
+        if matches_self && self_visible && !self_pointer_events_none {
             return Some(HitResult {
                 node_id: self.id,
                 x,
@@ -1448,6 +1810,8 @@ impl Node {
             button: Default::default(),
             buttons: Default::default(),
             details: Default::default(),
+            movement_x: 0.0,
+            movement_y: 0.0,
         }
     }
 }

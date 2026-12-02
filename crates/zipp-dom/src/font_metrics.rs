@@ -189,15 +189,40 @@ impl FontMetricsProvider for DomFontMetricsImpl {
         }
 
         let font_size = Size::new(font_size.px());
-        let zero_advance = advance_of(&mut query, '0', font_size, &variations);
+        // Resolve both `'0'` advance and `' '` font metrics in one `FontRef` + `Location`
+        // pass whenever the primary font covers both characters (99.9% of fonts).
+        let (zero_advance, (ascent, x_height, cap_height)) =
+            if let Some(font) = find_font_for(&mut query, '0')
+                && let Ok(font_ref) = skrifa::FontRef::from_index(font.blob.as_ref(), font.index)
+            {
+                let location = font_ref.axes().location(
+                    variations
+                        .iter()
+                        .map(|v| (skrifa::Tag::from_be_bytes(v.tag.to_bytes()), v.value)),
+                );
+                let location_ref = LocationRef::from(&location);
+                let char_map = Charmap::new(&font_ref);
+                let glyph_metrics = GlyphMetrics::new(&font_ref, font_size, location_ref);
+                let zero_adv = char_map.map('0').and_then(|gid| glyph_metrics.advance_width(gid));
+                let m = if char_map.map(' ').is_some() {
+                    let metrics = Metrics::new(&font_ref, font_size, location_ref);
+                    (metrics.ascent, metrics.x_height, metrics.cap_height)
+                } else {
+                    metrics_of(&mut query, ' ', font_size, &variations).unwrap_or((0.0, None, None))
+                };
+                (zero_adv, m)
+            } else {
+                (
+                    None,
+                    metrics_of(&mut query, ' ', font_size, &variations).unwrap_or((0.0, None, None)),
+                )
+            };
         // Only walk fallback fonts for CJK '水' (U+6C34) when an `ic` unit actually needs it.
         let ic_advance = if needs_ic {
             advance_of(&mut query, '\u{6C34}', font_size, &variations)
         } else {
             None
         };
-        let (ascent, x_height, cap_height) =
-            metrics_of(&mut query, ' ', font_size, &variations).unwrap_or((0.0, None, None));
 
         let result = FontMetrics {
             ascent: CSSPixelLength::new(ascent),

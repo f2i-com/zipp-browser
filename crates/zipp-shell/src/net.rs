@@ -66,20 +66,19 @@ type Client = reqwest_middleware::ClientWithMiddleware;
 type Client = reqwest::Client;
 
 #[cfg(feature = "cache")]
-type RequestBuilder = reqwest_middleware::RequestBuilder;
-#[cfg(not(feature = "cache"))]
-type RequestBuilder = reqwest::RequestBuilder;
-
-#[cfg(feature = "cache")]
-fn get_cache_path() -> std::path::PathBuf {
-    use directories::ProjectDirs;
-    let path = ProjectDirs::from("com", "Zipp", "Zipp")
-        .expect("Failed to find cache directory")
-        .cache_dir()
-        .to_owned();
+fn get_cache_path() -> Option<std::path::PathBuf> {
+    if crate::profile::is_incognito() {
+        return None;
+    }
+    let path = crate::profile::dir()
+        .map(|d| d.join("reqwest-cache"))
+        .or_else(|| {
+            use directories::ProjectDirs;
+            ProjectDirs::from("com", "Zipp", "Zipp").map(|p| p.cache_dir().to_owned())
+        })?;
     #[cfg(feature = "tracing")]
     tracing::info!(path = ?path.display(), "Using cache dir");
-    path
+    Some(path)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -98,11 +97,113 @@ where
     tokio::spawn(fut);
 }
 
+/// Cookie-free, no-auto-redirect async HTTP/2 client so subresource fetches and
+/// speculative preloads enforce schemeful `SameSite` and `Sec-Fetch-Site` across
+/// every hop of a redirect chain.
+static RAW_ASYNC_CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(60))
+        .tcp_nodelay(true)
+        .tcp_keepalive(Some(Duration::from_secs(60)))
+        .http2_adaptive_window(true)
+        .http2_keep_alive_interval(Some(Duration::from_secs(30)))
+        .http2_keep_alive_while_idle(true)
+        .pool_max_idle_per_host(16)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .danger_accept_invalid_certs(accept_invalid_certs())
+        .build()
+        .unwrap()
+});
+
+/// Hosts that rejected an HTTP/2 stream with a protocol/reset error so
+/// subsequent requests to that host use HTTP/1.1 keep-alive immediately.
+static HTTP1_FALLBACK_HOSTS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+pub fn prefer_http1(url: &url::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let key = host.to_ascii_lowercase();
+    HTTP1_FALLBACK_HOSTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&key)
+}
+
+pub fn mark_http1_fallback(url: &url::Url) {
+    let Some(host) = url.host_str() else {
+        return;
+    };
+    let key = host.to_ascii_lowercase();
+    let mut set = HTTP1_FALLBACK_HOSTS.lock().unwrap_or_else(|e| e.into_inner());
+    if set.len() >= 256 {
+        set.clear();
+    }
+    set.insert(key);
+}
+
+/// Returns `true` when `err` or any error in its `source()` chain indicates an
+/// HTTP/2 transport/protocol error (e.g. `RST_STREAM(PROTOCOL_ERROR)` or `GOAWAY`).
+pub fn is_http2_error(err: &reqwest::Error) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        let s = e.to_string().to_ascii_lowercase();
+        if s.contains("http2")
+            || s.contains("protocol error")
+            || s.contains("goaway")
+            || s.contains("refused_stream")
+            || s.contains("stream error")
+        {
+            return true;
+        }
+        cur = e.source();
+    }
+    false
+}
+
+static RAW_ASYNC_HTTP1_CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+    reqwest::Client::builder()
+        .http1_only()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(60))
+        .tcp_nodelay(true)
+        .tcp_keepalive(Some(Duration::from_secs(60)))
+        .pool_max_idle_per_host(16)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .danger_accept_invalid_certs(accept_invalid_certs())
+        .build()
+        .unwrap()
+});
+
+/// Shared cookie-free, no-auto-redirect async HTTP/2 client for callers that
+/// enforce per-hop `SameSite`, CORS, and `Sec-Fetch-*` headers explicitly.
+pub fn raw_async_client() -> reqwest::Client {
+    RAW_ASYNC_CLIENT.clone()
+}
+
+/// Choose the shared async HTTP/2 client, or HTTP/1.1 if `url`'s host previously
+/// rejected HTTP/2 with a protocol error.
+pub fn raw_async_client_for(url: &url::Url) -> reqwest::Client {
+    if prefer_http1(url) {
+        RAW_ASYNC_HTTP1_CLIENT.clone()
+    } else {
+        RAW_ASYNC_CLIENT.clone()
+    }
+}
+
+pub fn raw_async_http1_client() -> reqwest::Client {
+    RAW_ASYNC_HTTP1_CLIENT.clone()
+}
+
 /// Process-wide shared async HTTP client so warm TCP/TLS/HTTP2 connections are
 /// reused across navigations, tabs, iframes, and subresource fetches.
 static SHARED_CLIENT: std::sync::LazyLock<Client> = std::sync::LazyLock::new(|| {
     let builder = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::limited(10))
+        .redirect(reqwest::redirect::Policy::limited(20))
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(60))
         .tcp_nodelay(true)
@@ -120,13 +221,17 @@ static SHARED_CLIENT: std::sync::LazyLock<Client> = std::sync::LazyLock::new(|| 
     let client = builder.build().unwrap();
 
     #[cfg(feature = "cache")]
-    let client = reqwest_middleware::ClientBuilder::new(client)
-        .with(Cache(HttpCache {
-            mode: CacheMode::Default,
-            manager: CACacheManager::new(get_cache_path(), true),
-            options: HttpCacheOptions::default(),
-        }))
-        .build();
+    let client = {
+        let mut cb = reqwest_middleware::ClientBuilder::new(client);
+        if let Some(cache_path) = get_cache_path() {
+            cb = cb.with(Cache(HttpCache {
+                mode: CacheMode::Default,
+                manager: CACacheManager::new(cache_path, true),
+                options: HttpCacheOptions::default(),
+            }));
+        }
+        cb.build()
+    };
 
     client
 });
@@ -218,11 +323,31 @@ pub fn set_blob_resolver(resolver: BlobResolver) {
 
 type PreloadResult = Option<Option<(String, Bytes)>>;
 type PreloadSlot = tokio::sync::watch::Receiver<PreloadResult>;
+type PreloadKey = (u64, u64, u64, String); // (preload_gen, ua_tag, cookie_gen, url)
 const MAX_PRELOAD_SLOTS: usize = 32;
 
+static PRELOAD_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 static PRELOAD_MAP: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<(u64, String), PreloadSlot>>,
+    std::sync::Mutex<std::collections::HashMap<PreloadKey, PreloadSlot>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+#[inline]
+fn current_cookie_gen() -> u64 {
+    #[cfg(feature = "cookies")]
+    {
+        crate::cookies::generation()
+    }
+    #[cfg(not(feature = "cookies"))]
+    {
+        0
+    }
+}
+
+/// Current navigation preload generation counter.
+pub fn current_preload_gen() -> u64 {
+    PRELOAD_GEN.load(Ordering::Acquire)
+}
 
 /// RAII handle for an in-flight speculative preload; marks it failed on drop if not finished.
 pub struct PreloadHandle {
@@ -236,6 +361,13 @@ impl PreloadHandle {
             let _ = tx.send(Some(Some((final_url, Bytes::from(bytes)))));
         }
     }
+
+    /// Zero-copy completion accepting an already-shared `Arc<Vec<u8>>`.
+    pub fn finish_arc(mut self, final_url: String, bytes: Arc<Vec<u8>>) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(Some((final_url, Bytes::from_owner(SharedVec(bytes))))));
+        }
+    }
 }
 
 impl Drop for PreloadHandle {
@@ -246,19 +378,25 @@ impl Drop for PreloadHandle {
     }
 }
 
-/// Clear any unconsumed speculative preload entries from the previous navigation.
+/// Clear any unconsumed speculative preload entries from the previous navigation
+/// and bump the preload generation so in-flight workers from older navigations
+/// cannot collide with the new page.
 pub fn begin_page_preload() {
+    PRELOAD_GEN.fetch_add(1, Ordering::AcqRel);
     PRELOAD_MAP
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
 }
 
-/// Register a speculative preload for `url` scoped to the active User-Agent bucket.
+/// Register a speculative preload for `url` scoped to the active navigation
+/// generation, User-Agent bucket, and cookie jar generation.
 /// Returns `None` if already registered or full.
 pub fn register_preload(url: &str) -> Option<PreloadHandle> {
+    let gen_id = current_preload_gen();
     let ua_tag = crate::cache::global().ua_tag();
-    let key = (ua_tag, url.to_string());
+    let cgen = current_cookie_gen();
+    let key = (gen_id, ua_tag, cgen, url.to_string());
     let mut map = PRELOAD_MAP.lock().unwrap_or_else(|e| e.into_inner());
     if map.len() >= MAX_PRELOAD_SLOTS || map.contains_key(&key) {
         return None;
@@ -268,16 +406,292 @@ pub fn register_preload(url: &str) -> Option<PreloadHandle> {
     Some(PreloadHandle { tx: Some(tx) })
 }
 
+/// Shared async HTTP/2 client backed by the browser cookie jar and connection pool.
+pub fn shared_client() -> Client {
+    SHARED_CLIENT.clone()
+}
+
+/// Execute a subresource HTTP request with explicit per-hop redirect handling
+/// enforcing schemeful `SameSite`, monotonic cross-site chain tainting, and
+/// `Sec-Fetch-Site` headers.
+#[allow(clippy::too_many_arguments)]
+async fn send_subresource_manual_redirects(
+    method: reqwest::Method,
+    initial_url: url::Url,
+    base_headers: reqwest::header::HeaderMap,
+    user_agent: &str,
+    content_type: &str,
+    mut body: Body,
+    etag: Option<&str>,
+    last_modified: Option<&str>,
+) -> Result<(url::Url, reqwest::Response), ProviderError> {
+    let mut cur_url = initial_url;
+    let mut cur_method = method;
+    let has_accept = base_headers.contains_key(reqwest::header::ACCEPT);
+    let has_accept_lang = base_headers.contains_key(reqwest::header::ACCEPT_LANGUAGE);
+    #[cfg(feature = "cookies")]
+    let has_explicit_cookie = base_headers.contains_key(reqwest::header::COOKIE);
+    #[cfg(feature = "cookies")]
+    let has_explicit_sfs = base_headers.contains_key("sec-fetch-site");
+
+    #[cfg(feature = "cookies")]
+    let initiator = crate::cookies::active_document_url();
+    #[cfg(feature = "cookies")]
+    let mut chain_same_site = initiator
+        .as_ref()
+        .is_none_or(|doc| crate::cookies::is_same_site(doc, &cur_url));
+    #[cfg(feature = "cookies")]
+    let mut chain_same_origin = initiator
+        .as_ref()
+        .is_none_or(|doc| doc.origin() == cur_url.origin());
+
+    let mut strip_auth = false;
+    let orig_origin = cur_url.origin();
+
+    for hop in 0..=20u8 {
+        #[cfg(feature = "cookies")]
+        if let Some(ref doc) = initiator {
+            if !crate::cookies::is_same_site(doc, &cur_url) {
+                chain_same_site = false;
+                chain_same_origin = false;
+            } else if doc.origin() != cur_url.origin() {
+                chain_same_origin = false;
+            }
+        }
+        if cur_url.origin() != orig_origin {
+            strip_auth = true;
+        }
+
+        let can_retry = cur_method == reqwest::Method::GET && matches!(body, Body::Empty);
+        let mut attempt = 0u8;
+        let mut force_http1 = prefer_http1(&cur_url);
+        let response = loop {
+            let client = if force_http1 {
+                &*RAW_ASYNC_HTTP1_CLIENT
+            } else {
+                &*RAW_ASYNC_CLIENT
+            };
+            let mut req = client
+                .request(cur_method.clone(), cur_url.clone())
+                .header("User-Agent", user_agent);
+            for (k, v) in base_headers.iter() {
+                if strip_auth && k == reqwest::header::AUTHORIZATION {
+                    continue;
+                }
+                req = req.header(k, v);
+            }
+            if !has_accept {
+                req = req.header(reqwest::header::ACCEPT, "*/*");
+            }
+            if !has_accept_lang {
+                req = req.header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9");
+            }
+            if !content_type.is_empty() && !matches!(body, Body::Empty) {
+                req = req.header("Content-Type", content_type);
+            }
+            if hop == 0 {
+                if let Some(e) = etag {
+                    req = req.header(reqwest::header::IF_NONE_MATCH, e);
+                }
+                if let Some(lm) = last_modified {
+                    req = req.header(reqwest::header::IF_MODIFIED_SINCE, lm);
+                }
+            }
+            #[cfg(feature = "cookies")]
+            if !has_explicit_sfs {
+                let sfs = if initiator.is_none() {
+                    "none"
+                } else if chain_same_origin {
+                    "same-origin"
+                } else if chain_same_site {
+                    "same-site"
+                } else {
+                    "cross-site"
+                };
+                req = req.header("Sec-Fetch-Site", sfs);
+            }
+            #[cfg(feature = "cookies")]
+            if !has_explicit_cookie {
+                let ctx = crate::cookies::CookieRequestContext::Subresource {
+                    is_same_site: chain_same_site,
+                };
+                if let Some(cookie_hdr) = crate::cookies::jar().cookies_for_context(&cur_url, ctx) {
+                    req = req.header(reqwest::header::COOKIE, cookie_hdr);
+                }
+            }
+            let send_res = if can_retry {
+                req.send().await
+            } else {
+                let hop_body = match &body {
+                    Body::Bytes(b) => Body::Bytes(b.clone()),
+                    Body::Empty => Body::Empty,
+                    Body::Form(_) => std::mem::replace(&mut body, Body::Empty),
+                };
+                req.apply_raw_body(hop_body, content_type).await.send().await
+            };
+            match send_res {
+                Ok(resp) => break resp,
+                Err(err) if !force_http1 && is_http2_error(&err) && (can_retry || matches!(body, Body::Empty | Body::Bytes(_))) => {
+                    mark_http1_fallback(&cur_url);
+                    force_http1 = true;
+                    attempt += 1;
+                    continue;
+                }
+                Err(err)
+                    if can_retry
+                        && attempt == 0
+                        && (err.is_connect() || err.is_request()) =>
+                {
+                    attempt += 1;
+                    continue;
+                }
+                Err(err) => return Err(err.into()),
+            }
+        };
+
+        #[cfg(feature = "cookies")]
+        {
+            use reqwest::cookie::CookieStore as _;
+            let mut set_cookies = response.headers().get_all(reqwest::header::SET_COOKIE).iter();
+            crate::cookies::jar().set_cookies(&mut set_cookies, &cur_url);
+        }
+
+        let status = response.status().as_u16();
+        if matches!(status, 301 | 302 | 303 | 307 | 308)
+            && hop < 20
+            && let Some(loc) = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+        {
+            let Ok(next_url) = cur_url.join(loc.trim()) else {
+                return Ok((cur_url, response));
+            };
+            if !matches!(next_url.scheme(), "http" | "https") {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("blocked subresource redirect to scheme {}", next_url.scheme()),
+                )
+                .into());
+            }
+            if matches!(status, 301..=303) && cur_method != reqwest::Method::HEAD {
+                cur_method = reqwest::Method::GET;
+                body = Body::Empty;
+            }
+            cur_url = next_url;
+            continue;
+        }
+        return Ok((cur_url, response));
+    }
+
+    Err(std::io::Error::other("too many redirects").into())
+}
+
+/// Returns the current Tokio runtime handle if inside one, or a shared lazy
+/// background runtime for speculative HTML subresource preloads (avoiding
+/// spawning a fresh pool of OS threads on every navigation).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn preload_runtime_handle() -> tokio::runtime::Handle {
+    if let Ok(h) = tokio::runtime::Handle::try_current() {
+        return h;
+    }
+    static PRELOAD_RT: std::sync::LazyLock<tokio::runtime::Runtime> =
+        std::sync::LazyLock::new(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("zipp-preload-rt")
+                .enable_all()
+                .build()
+                .expect("failed to build preload tokio runtime")
+        });
+    PRELOAD_RT.handle().clone()
+}
+
+/// Drive a speculative HTML subresource preload on the shared async HTTP/2 pool
+/// (`RAW_ASYNC_CLIENT`) enforcing per-hop `SameSite` and bounded chunked streaming,
+/// storing cacheable non-redirect results in `HttpCache` via zero-copy `Arc<Vec<u8>>`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn spawn_preload_async(
+    rt: &tokio::runtime::Handle,
+    url: String,
+    user_agent: String,
+    handle: PreloadHandle,
+) {
+    rt.spawn(async move {
+        let cache = crate::cache::global();
+        if let Ok(crate::cache::Lookup::Fresh(entry)) = cache.lookup_mem_or_disk_hint("sub", &url) {
+            handle.finish_arc(entry.url, entry.body);
+            return;
+        }
+        let Ok(parsed_url) = url::Url::parse(&url) else {
+            return;
+        };
+        let (final_url_parsed, mut resp) = match send_subresource_manual_redirects(
+            reqwest::Method::GET,
+            parsed_url,
+            reqwest::header::HeaderMap::new(),
+            &user_agent,
+            "",
+            Body::Empty,
+            None,
+            None,
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(_) => return,
+        };
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            return;
+        }
+        if resp.content_length().is_some_and(|n| n > MAX_RESOURCE_BYTES as u64) {
+            return;
+        }
+        let headers = resp.headers().clone();
+        if !crate::cache::is_preload_safe_response(&headers) {
+            return;
+        }
+        let final_url = final_url_parsed.to_string();
+        let cap = resp
+            .content_length()
+            .map(|len| (len as usize).min(4 * 1024 * 1024))
+            .unwrap_or(0);
+        let mut buf = Vec::with_capacity(cap);
+        while let Ok(Some(chunk)) = resp.chunk().await {
+            if buf.len().saturating_add(chunk.len()) > MAX_RESOURCE_BYTES {
+                return;
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        let shared = Arc::new(buf);
+        // Only cache under the final URL when no redirect occurred (never poison
+        // the requested URL with a different redirect target's body/headers).
+        if final_url == url {
+            cache.store_arc("sub", &url, status, &headers, Arc::clone(&shared));
+        }
+        handle.finish_arc(final_url, shared);
+    });
+}
+
 async fn take_preloaded(url: &str) -> Option<(String, Bytes)> {
+    let gen_id = current_preload_gen();
     let ua_tag = crate::cache::global().ua_tag();
+    let cgen = current_cookie_gen();
+    let key = (gen_id, ua_tag, cgen, url.to_string());
     let mut rx = PRELOAD_MAP
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get(&(ua_tag, url.to_string()))
+        .get(&key)
         .cloned()?;
     // Fast path: already completed before the document requested it.
     if let Some(ref ready) = *rx.borrow() {
-        return ready.clone();
+        let out = ready.clone();
+        PRELOAD_MAP.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        if current_cookie_gen() != cgen || current_preload_gen() != gen_id {
+            return None;
+        }
+        return out;
     }
     let res = tokio::time::timeout(
         Duration::from_secs(15),
@@ -286,14 +700,20 @@ async fn take_preloaded(url: &str) -> Option<(String, Bytes)> {
     .await
     .ok()?
     .ok()?;
-    res.as_ref().and_then(|opt| opt.clone())
+    let out = res.as_ref().and_then(|opt| opt.clone());
+    PRELOAD_MAP.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+    if current_cookie_gen() != cgen || current_preload_gen() != gen_id {
+        return None;
+    }
+    out
 }
 
 impl Provider {
     async fn fetch_inner(
-        client: Client,
+        _client: Client,
         request: Request,
         user_agent: String,
+        use_preload: bool,
     ) -> Result<(String, Bytes), ProviderError> {
         Ok(match request.url.scheme() {
             "blob" => {
@@ -390,12 +810,23 @@ impl Provider {
                 let has_auth = request.headers.contains_key(reqwest::header::AUTHORIZATION);
                 let cache = crate::cache::global();
 
-                if is_get && !has_auth && let Some(hit) = take_preloaded(&url_str).await {
+                if use_preload && is_get && !has_auth && let Some(hit) = take_preloaded(&url_str).await {
                     return Ok(hit);
                 }
 
-                let revalidate = if is_get && !has_auth {
-                    match cache.lookup("sub", &url_str) {
+                let revalidate = if use_preload && is_get && !has_auth {
+                    let lookup = match cache.lookup_mem_or_disk_hint("sub", &url_str) {
+                        Ok(res) => res,
+                        Err((eff, key)) => {
+                            let url_for_disk = url_str.clone();
+                            tokio::task::spawn_blocking(move || {
+                                crate::cache::global().lookup_disk_resolved(&key, &eff, &url_for_disk)
+                            })
+                            .await
+                            .unwrap_or(crate::cache::Lookup::Miss)
+                        }
+                    };
+                    match lookup {
                         crate::cache::Lookup::Fresh(entry) => {
                             return Ok((entry.url, Bytes::from_owner(SharedVec(entry.body))));
                         }
@@ -406,26 +837,19 @@ impl Provider {
                     None
                 };
 
-                let mut req = client
-                    .request(request.method, request.url)
-                    .headers(request.headers)
-                    .header("User-Agent", user_agent.as_str());
-                if !request.content_type.is_empty() {
-                    req = req.header("Content-Type", request.content_type.as_str());
-                }
-                if let Some(ref prev) = revalidate {
-                    if let Some(ref etag) = prev.etag {
-                        req = req.header(reqwest::header::IF_NONE_MATCH, etag.as_str());
-                    }
-                    if let Some(ref lm) = prev.last_modified {
-                        req = req.header(reqwest::header::IF_MODIFIED_SINCE, lm.as_str());
-                    }
-                }
-                let mut response = req
-                    .apply_body(request.body, request.content_type.as_str())
-                    .await
-                    .send()
-                    .await?;
+                let etag_ref = revalidate.as_ref().and_then(|p| p.etag.as_deref());
+                let lm_ref = revalidate.as_ref().and_then(|p| p.last_modified.as_deref());
+                let (final_url_parsed, mut response) = send_subresource_manual_redirects(
+                    request.method,
+                    request.url,
+                    request.headers,
+                    user_agent.as_str(),
+                    request.content_type.as_str(),
+                    request.body,
+                    etag_ref,
+                    lm_ref,
+                )
+                .await?;
 
                 let status = response.status().as_u16();
                 if status == 304
@@ -447,8 +871,8 @@ impl Provider {
                     )
                     .into());
                 }
-                let final_url = response.url().to_string();
-                let will_cache = is_get && !has_auth && final_url == url_str && !cache.is_disabled();
+                let final_url = final_url_parsed.to_string();
+                let will_cache = use_preload && is_get && !has_auth && final_url == url_str && !cache.is_disabled();
                 let resp_headers = will_cache.then(|| response.headers().clone());
                 let cap = response
                     .content_length()
@@ -488,8 +912,9 @@ impl Provider {
 
         let client = self.client.clone();
         let ua = self.user_agent();
+        let use_preload = self.user_agent_override.is_none();
         spawn(async move {
-            let result = Self::fetch_inner(client, request, ua).await;
+            let result = Self::fetch_inner(client, request, ua, use_preload).await;
 
             #[cfg(feature = "tracing")]
             if let Err(e) = &result {
@@ -509,7 +934,8 @@ impl Provider {
         let url = request.url.to_string();
 
         let client = self.client.clone();
-        let result = Self::fetch_inner(client, request, self.user_agent()).await;
+        let use_preload = self.user_agent_override.is_none();
+        let result = Self::fetch_inner(client, request, self.user_agent(), use_preload).await;
 
         #[cfg(feature = "tracing")]
         if let Err(e) = &result {
@@ -528,6 +954,7 @@ impl NetProvider for Provider {
     fn fetch(&self, doc_id: usize, mut request: Request, handler: Box<dyn NetHandler>) {
         let client = self.client.clone();
         let ua = self.user_agent();
+        let use_preload = self.user_agent_override.is_none();
 
         #[cfg(feature = "tracing")]
         tracing::info!(url = request.url.as_str(), "Fetching");
@@ -545,11 +972,11 @@ impl NetProvider for Provider {
                 let ua2 = ua.clone();
                 AbortFetch::new(
                     signal,
-                    Box::pin(async move { Self::fetch_inner(client, request, ua2).await }),
+                    Box::pin(async move { Self::fetch_inner(client, request, ua2, use_preload).await }),
                 )
                 .await
             } else {
-                Self::fetch_inner(client, request, ua).await
+                Self::fetch_inner(client, request, ua, use_preload).await
             };
 
             match result {
@@ -665,11 +1092,11 @@ impl From<reqwest_middleware::Error> for ProviderError {
     }
 }
 
-trait ReqwestExt {
-    async fn apply_body(self, body: Body, content_type: &str) -> Self;
+trait RawReqwestExt {
+    async fn apply_raw_body(self, body: Body, content_type: &str) -> Self;
 }
-impl ReqwestExt for RequestBuilder {
-    async fn apply_body(self, body: Body, content_type: &str) -> Self {
+impl RawReqwestExt for reqwest::RequestBuilder {
+    async fn apply_raw_body(self, body: Body, content_type: &str) -> Self {
         match body {
             Body::Bytes(bytes) => self.body(bytes),
             Body::Form(form_data) => match content_type {

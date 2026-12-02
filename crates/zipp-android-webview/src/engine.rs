@@ -125,7 +125,9 @@ fn execute_external_http(
         let resp = resp_res.map_err(|e| format!("Network error: {e}"))?;
         let status = resp.status().as_u16();
         let resp_hdrs = collect_ureq_headers(&resp);
-        store_set_cookies(cookies, &cur_url, &resp_hdrs);
+        if send_cookies {
+            store_set_cookies(cookies, &cur_url, &resp_hdrs);
+        }
 
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
             let loc = resp_hdrs
@@ -377,9 +379,17 @@ function __zippDispatchEvent(handlerNid, targetNid, type) {
         }
     };
     ev.nativeEvent = ev;
-    for (var i = 0; i < handlers.length; i++) {
-        try { handlers[i](ev); }
-        catch (e) { env.log("error", "handler for " + type + " threw: " + ((e && (e.stack || e.message)) || e)); }
+    var snap = handlers.slice();
+    for (var i = 0; i < snap.length; i++) {
+        var h = snap[i];
+        var fn = (h && typeof h === "object" && h.fn) ? h.fn : h;
+        if (h && typeof h === "object" && h.once && currentTarget && typeof currentTarget.removeEventListener === "function") {
+            currentTarget.removeEventListener(type, h.orig || h.fn, !!h.cap);
+        }
+        try {
+            if (typeof fn === "function") fn.call(currentTarget, ev);
+            else if (fn && typeof fn.handleEvent === "function") fn.handleEvent(ev);
+        } catch (e) { env.log("error", "handler for " + type + " threw: " + ((e && (e.stack || e.message)) || e)); }
         if (immediateStopped) break;
     }
     return defaultPrevented;
@@ -2630,6 +2640,7 @@ fn boot_frontend_vm(
 
     st.run_init()
         .map_err(|e| format!("Frontend runtime init error: {e}"))?;
+    let _ = st.call_global("__zippFinishDocumentLoad", &[]);
     drain_js(&mut st);
 
     Ok(Some(st))
@@ -3126,10 +3137,26 @@ fn handle_softn_fetch(
             if resp.status == 304 {
                 if let Some(prev) = revalidate {
                     let refreshed = http_cache.revalidate_304(raw_url, prev, &resp.headers);
+                    let mut merged_hdrs = resp.headers;
+                    if !refreshed.content_type.is_empty()
+                        && !merged_hdrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                    {
+                        merged_hdrs.push(("content-type".to_string(), refreshed.content_type.clone()));
+                    }
+                    if let Some(ref e) = refreshed.etag {
+                        if !merged_hdrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("etag")) {
+                            merged_hdrs.push(("etag".to_string(), e.clone()));
+                        }
+                    }
+                    if let Some(ref lm) = refreshed.last_modified {
+                        if !merged_hdrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("last-modified")) {
+                            merged_hdrs.push(("last-modified".to_string(), lm.clone()));
+                        }
+                    }
                     return format_fetch_response(
                         &resp.final_url,
                         refreshed.status,
-                        resp.headers,
+                        merged_hdrs,
                         &refreshed.body,
                     );
                 }

@@ -11,16 +11,48 @@
 //! writes to one file into one write. A read sees a write still waiting, and
 //! `flush` finishes them all before the browser exits.
 
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 /// What a site may keep, each kind in its own folder (`session` stays in memory
-/// for the lifetime of this browser process, per origin).
+/// per `(tab_id, origin)` and is cleared when the tab closes or the browser exits).
 const KINDS: &[&str] = &["idb", "local", "session"];
 /// Per-origin storage quota (5 MiB), matching standard browser limits.
 const MAX_ORIGIN_BYTES: usize = 5 * 1024 * 1024;
+/// Monotonic counter for unique atomic temp filenames during `flush()`.
+static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// Optional per-thread tab ID override (e.g., for unit tests or background scopes).
+    static THREAD_TAB_ID: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+fn current_tab_id() -> u64 {
+    THREAD_TAB_ID.with(|t| t.get()).unwrap_or_else(crate::tabs::active_tab_id)
+}
+
+#[cfg(test)]
+pub struct TabIdGuard(Option<u64>);
+
+#[cfg(test)]
+impl TabIdGuard {
+    pub fn enter(tab_id: u64) -> Self {
+        let prev = THREAD_TAB_ID.with(|t| t.replace(Some(tab_id)));
+        Self(prev)
+    }
+}
+
+#[cfg(test)]
+impl Drop for TabIdGuard {
+    fn drop(&mut self) {
+        THREAD_TAB_ID.with(|t| t.set(self.0));
+    }
+}
 
 static SESSION_STORE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 /// In-memory-only store for `localStorage` and `IndexedDB` when running in Incognito mode.
@@ -32,6 +64,12 @@ fn session_store() -> &'static Mutex<HashMap<String, String>> {
 
 fn ephemeral_store() -> &'static Mutex<HashMap<String, String>> {
     EPHEMERAL_STORE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Remove all `sessionStorage` entries belonging to a closed tab (HTML §11.2.2).
+pub fn clear_tab_session(tab_id: u64) {
+    let prefix = format!("tab{tab_id}::");
+    lock(session_store()).retain(|k, _| !k.starts_with(&prefix));
 }
 
 fn ephemeral_key(doc: &url::Url, kind: &str, name: &str) -> Result<String, String> {
@@ -52,7 +90,15 @@ fn origin_key(doc: &url::Url) -> Option<String> {
                 .collect();
             format!("{scheme}_{host}_{}", doc.port_or_known_default()?)
         }
-        "file" => crate::app_storage_name().unwrap_or_else(|| "file".to_string()),
+        "file" => crate::app_storage_name().unwrap_or_else(|| {
+            // Isolate local HTML files per file path so unrelated downloaded files
+            // cannot read each other's localStorage/IndexedDB.
+            let mut h: u64 = 0xcbf29ce484222325;
+            for b in doc.path().as_bytes() {
+                h = (h ^ u64::from(*b)).wrapping_mul(0x100000001b3);
+            }
+            format!("file_{h:016x}")
+        }),
         _ => return None,
     };
     Some(name)
@@ -120,7 +166,8 @@ fn file_for(doc: &url::Url, kind: &str, name: &str) -> Result<PathBuf, String> {
 /// `name`'s content, `None` if the site keeps nothing under it.
 pub fn read(doc: &url::Url, kind: &str, name: &str) -> Result<Option<String>, String> {
     if kind == "session" {
-        let key = format!("{}::{name}", origin_key(doc).ok_or("SecurityError: this document cannot keep storage")?);
+        let origin = origin_key(doc).ok_or("SecurityError: this document cannot keep storage")?;
+        let key = format!("tab{}::{origin}::{name}", current_tab_id());
         return Ok(lock(session_store()).get(&key).cloned());
     }
     if zipp_shell::profile::is_incognito() {
@@ -145,7 +192,7 @@ pub fn write(doc: &url::Url, kind: &str, name: &str, data: Option<String>) -> Re
     }
     if kind == "session" {
         let origin = origin_key(doc).ok_or("SecurityError: this document cannot keep storage")?;
-        let prefix = format!("{origin}::");
+        let prefix = format!("tab{}::{origin}::", current_tab_id());
         let key = format!("{prefix}{name}");
         let mut store = lock(session_store());
         match data {
@@ -237,7 +284,8 @@ pub fn write(doc: &url::Url, kind: &str, name: &str, data: Option<String>) -> Re
 /// The names the site keeps something under, as a JSON array.
 pub fn names(doc: &url::Url, kind: &str) -> Result<String, String> {
     if kind == "session" {
-        let prefix = format!("{}::", origin_key(doc).ok_or("SecurityError: this document cannot keep storage")?);
+        let origin = origin_key(doc).ok_or("SecurityError: this document cannot keep storage")?;
+        let prefix = format!("tab{}::{origin}::", current_tab_id());
         let names: Vec<String> = lock(session_store())
             .keys()
             .filter_map(|k| k.strip_prefix(&prefix).map(str::to_string))
@@ -320,15 +368,49 @@ pub fn flush() {
                 if let Some(dir) = path.parent() {
                     let _ = std::fs::create_dir_all(dir);
                 }
-                // Whole or not at all: a write cut short would lose the lot.
-                let tmp = path.with_extension("json.tmp");
-                if std::fs::write(&tmp, data).is_ok() {
-                    let _ = std::fs::rename(&tmp, &path);
+                // Whole or not at all: unique temp filename, private perms, sync, and safe rename.
+                let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+                let tmp = path.with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
+                let wrote = write_private_storage_file(&tmp, data.as_bytes());
+                if wrote.is_ok() {
+                    if std::fs::rename(&tmp, &path).is_err() {
+                        std::thread::sleep(Duration::from_millis(10));
+                        if std::fs::rename(&tmp, &path).is_err() {
+                            let _ = std::fs::remove_file(&tmp);
+                        }
+                    }
+                } else {
+                    let _ = std::fs::remove_file(&tmp);
                 }
             }
             None => {
                 let _ = std::fs::remove_file(&path);
             }
         }
+    }
+}
+
+fn write_private_storage_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(bytes)?;
+        f.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)?;
+        f.write_all(bytes)?;
+        f.sync_all()
     }
 }

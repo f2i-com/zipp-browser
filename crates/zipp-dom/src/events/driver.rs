@@ -276,21 +276,28 @@ impl<'doc, Handler: EventHandler> EventDriver<'doc, Handler> {
         let mut should_clear_hover = false;
         let mut hover_node_id = doc.hover_node_id;
         let focussed_node_id = doc.focus_node_id;
+        let pointer_lock_node_id = doc.pointer_lock_node_id();
         drop(doc);
 
         // Update document input state (hover, focus, active, etc)
         match &event {
             UiEvent::PointerMove(event) => {
-                hover_node_id = self.handle_pointer_move(event);
+                if pointer_lock_node_id.is_none() {
+                    hover_node_id = self.handle_pointer_move(event);
+                }
             }
             UiEvent::PointerDown(event) => {
-                hover_node_id = self.handle_pointer_move(event);
+                if pointer_lock_node_id.is_none() {
+                    hover_node_id = self.handle_pointer_move(event);
+                }
                 let mut doc = self.doc.inner_mut();
                 doc.active_node();
-                doc.set_mousedown_node_id(hover_node_id);
+                doc.set_mousedown_node_id(pointer_lock_node_id.or(hover_node_id));
             }
             UiEvent::PointerUp(event) => {
-                hover_node_id = self.handle_pointer_move(event);
+                if pointer_lock_node_id.is_none() {
+                    hover_node_id = self.handle_pointer_move(event);
+                }
                 let mut doc = self.doc.inner_mut();
                 doc.unactive_node();
 
@@ -298,17 +305,50 @@ impl<'doc, Handler: EventHandler> EventDriver<'doc, Handler> {
                     should_clear_hover = true;
                 }
             }
+            UiEvent::PointerLockLost => {
+                let mut doc = self.doc.inner_mut();
+                let locked = doc.pointer_lock_node_id.take();
+                if let Some(lock_id) = locked
+                    && let Some(sub_doc) = doc.get_node_mut(lock_id).and_then(|n| n.subdoc_mut())
+                {
+                    sub_doc.handle_ui_event(UiEvent::PointerLockLost);
+                }
+                drop(doc);
+                let target = locked.unwrap_or_else(|| {
+                    self.doc
+                        .inner()
+                        .try_root_element()
+                        .map(|el| el.id)
+                        .unwrap_or(0)
+                });
+                self.handle_dom_event(DomEvent::new(target, DomEventData::PointerLockLost));
+                return;
+            }
+            UiEvent::WindowBlur => {
+                let mut doc = self.doc.inner_mut();
+                let sub_ids: Vec<usize> = doc.sub_document_nodes.iter().copied().collect();
+                for sid in sub_ids {
+                    if let Some(sub_doc) = doc.get_node_mut(sid).and_then(|n| n.subdoc_mut()) {
+                        sub_doc.handle_ui_event(UiEvent::WindowBlur);
+                    }
+                }
+                let target = doc.try_root_element().map(|el| el.id).unwrap_or(0);
+                drop(doc);
+                self.handle_dom_event(DomEvent::new(target, DomEventData::WindowBlur));
+                return;
+            }
             _ => {}
         };
 
         let target = match event {
-            UiEvent::PointerMove(_) => hover_node_id,
-            UiEvent::PointerUp(_) => hover_node_id,
-            UiEvent::PointerDown(_) => hover_node_id,
-            UiEvent::Wheel(_) => hover_node_id,
-            UiEvent::KeyUp(_) => focussed_node_id,
-            UiEvent::KeyDown(_) => focussed_node_id,
+            UiEvent::PointerMove(_) => pointer_lock_node_id.or(hover_node_id),
+            UiEvent::PointerUp(_) => pointer_lock_node_id.or(hover_node_id),
+            UiEvent::PointerDown(_) => pointer_lock_node_id.or(hover_node_id),
+            UiEvent::Wheel(_) => pointer_lock_node_id.or(hover_node_id),
+            UiEvent::KeyUp(_) => focussed_node_id.or(pointer_lock_node_id),
+            UiEvent::KeyDown(_) => focussed_node_id.or(pointer_lock_node_id),
             UiEvent::Ime(_) => focussed_node_id,
+            UiEvent::PointerLockLost | UiEvent::WindowBlur => unreachable!(),
         };
         let target = target.unwrap_or_else(|| {
             self.doc
@@ -355,6 +395,7 @@ impl<'doc, Handler: EventHandler> EventDriver<'doc, Handler> {
             UiEvent::Ime(data) => {
                 self.handle_dom_event(DomEvent::new(target, DomEventData::Ime(data)))
             }
+            UiEvent::PointerLockLost | UiEvent::WindowBlur => {}
         };
 
         // Update document input state (hover, focus, active, etc)
@@ -409,11 +450,13 @@ impl<'doc, Handler: EventHandler> EventDriver<'doc, Handler> {
         event: &mut DomEvent,
         initial_event_state: EventState,
     ) -> EventState {
-        let chain = if event.bubbles {
+        // Always compute the full ancestor chain even for non-bubbling events
+        // (`focus`, `blur`, `mouseenter`, `mouseleave`) so capture-phase
+        // listeners on `document`/`window`/ancestors (e.g. React event delegation)
+        // receive them properly.
+        let chain = {
             let doc = self.doc.inner();
             doc.node_chain(event.target)
-        } else {
-            vec![event.target]
         };
 
         let mut event_state = initial_event_state;

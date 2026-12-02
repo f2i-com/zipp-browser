@@ -147,55 +147,144 @@ pub(crate) fn style(
     let font_width = self::font_width(font_styles.font_stretch);
     let font_variations = self::font_variations(&font_styles.font_variation_settings);
 
-    // Convert font family
-    let families: Vec<_> = font_styles
-        .font_family
-        .families
-        .list
-        .iter()
-        .map(|family| match family {
-            stylo::SingleFontFamily::FamilyName(name) => {
-                'ret: {
-                    let name = name.name.as_ref();
+    // Convert font family (cached per-thread so repeated Tailwind/system stacks
+    // allocate ~10 times per page instead of ~20,000 times per layout).
+    let families: Vec<parley::FontFamilyName<'static>> = {
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+        use std::hash::{Hash, Hasher};
 
-                    // Legacy web compatibility
-                    #[cfg(target_vendor = "apple")]
-                    if name == "-apple-system" {
-                        break 'ret parley::FontFamilyName::Generic(
-                            parley::GenericFamily::SystemUi,
-                        );
-                    }
-                    #[cfg(target_os = "macos")]
-                    if name == "BlinkMacSystemFont" {
-                        break 'ret parley::FontFamilyName::Generic(
-                            parley::GenericFamily::SystemUi,
-                        );
-                    }
+        thread_local! {
+            static STACK_CACHE: RefCell<HashMap<u64, Vec<parley::FontFamilyName<'static>>>> =
+                RefCell::new(HashMap::with_capacity(32));
+        }
 
-                    break 'ret parley::FontFamilyName::Named(Cow::Owned(name.to_string()));
+        let list = &font_styles.font_family.families.list;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        list.len().hash(&mut h);
+        for f in list.iter() {
+            match f {
+                stylo::SingleFontFamily::FamilyName(name) => {
+                    1u8.hash(&mut h);
+                    name.name.as_ref().hash(&mut h);
+                }
+                stylo::SingleFontFamily::Generic(g) => {
+                    2u8.hash(&mut h);
+                    (*g as u8).hash(&mut h);
                 }
             }
-            stylo::SingleFontFamily::Generic(generic) => {
-                parley::FontFamilyName::Generic(self::generic_font_family(*generic))
+        }
+        let key = h.finish();
+        STACK_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if let Some(hit) = cache.get(&key) {
+                return hit.clone();
             }
+            let built: Vec<_> = list
+                .iter()
+                .map(|family| match family {
+                    stylo::SingleFontFamily::FamilyName(name) => {
+                        'ret: {
+                            let name = name.name.as_ref();
+
+                            #[cfg(target_vendor = "apple")]
+                            if name == "-apple-system" {
+                                break 'ret parley::FontFamilyName::Generic(
+                                    parley::GenericFamily::SystemUi,
+                                );
+                            }
+                            #[cfg(target_os = "macos")]
+                            if name == "BlinkMacSystemFont" {
+                                break 'ret parley::FontFamilyName::Generic(
+                                    parley::GenericFamily::SystemUi,
+                                );
+                            }
+
+                            break 'ret parley::FontFamilyName::Named(Cow::Owned(name.to_string()));
+                        }
+                    }
+                    stylo::SingleFontFamily::Generic(generic) => {
+                        parley::FontFamilyName::Generic(self::generic_font_family(*generic))
+                    }
+                })
+                .collect();
+            if cache.len() >= 128 {
+                cache.clear();
+            }
+            cache.insert(key, built.clone());
+            built
         })
-        .collect();
+    };
 
     // Wrapping and breaking
-    let word_break = match itext_styles.word_break {
-        stylo::WordBreak::Normal => parley::WordBreak::Normal,
-        stylo::WordBreak::BreakAll => parley::WordBreak::BreakAll,
-        stylo::WordBreak::KeepAll => parley::WordBreak::KeepAll,
+    let (word_break, word_break_implies_anywhere) = match itext_styles.word_break {
+        stylo::WordBreak::Normal => (parley::WordBreak::Normal, false),
+        stylo::WordBreak::BreakAll => (parley::WordBreak::BreakAll, false),
+        stylo::WordBreak::KeepAll => (parley::WordBreak::KeepAll, false),
+        stylo::WordBreak::BreakWord => (parley::WordBreak::Normal, true),
     };
-    let overflow_wrap = match itext_styles.overflow_wrap {
-        stylo::OverflowWrap::Normal => parley::OverflowWrap::Normal,
-        stylo::OverflowWrap::BreakWord => parley::OverflowWrap::BreakWord,
-        stylo::OverflowWrap::Anywhere => parley::OverflowWrap::Anywhere,
+    let overflow_wrap = if word_break_implies_anywhere {
+        parley::OverflowWrap::Anywhere
+    } else {
+        match itext_styles.overflow_wrap {
+            stylo::OverflowWrap::Normal => parley::OverflowWrap::Normal,
+            stylo::OverflowWrap::BreakWord => parley::OverflowWrap::BreakWord,
+            stylo::OverflowWrap::Anywhere => parley::OverflowWrap::Anywhere,
+        }
     };
     let text_wrap_mode = match itext_styles.text_wrap_mode {
         stylo::TextWrapMode::Wrap => parley::TextWrapMode::Wrap,
         stylo::TextWrapMode::Nowrap => parley::TextWrapMode::NoWrap,
     };
+
+    // Font OpenType features: `font-variant-numeric`, `font-variant-caps`, `font-feature-settings`, `text-rendering`
+    let mut font_features: Vec<parley::FontFeature> = Vec::new();
+    let fvn = font_styles.font_variant_numeric;
+    if !fvn.is_empty() {
+        use style::values::specified::font::FontVariantNumeric as FVN;
+        let mut push_feat = |tag: [u8; 4]| {
+            font_features.push(parley::FontFeature {
+                tag: parley::Tag::from_bytes(tag),
+                value: 1,
+            });
+        };
+        if fvn.contains(FVN::LINING_NUMS) { push_feat(*b"lnum"); }
+        if fvn.contains(FVN::OLDSTYLE_NUMS) { push_feat(*b"onum"); }
+        if fvn.contains(FVN::PROPORTIONAL_NUMS) { push_feat(*b"pnum"); }
+        if fvn.contains(FVN::TABULAR_NUMS) { push_feat(*b"tnum"); }
+        if fvn.contains(FVN::DIAGONAL_FRACTIONS) { push_feat(*b"frac"); }
+        if fvn.contains(FVN::STACKED_FRACTIONS) { push_feat(*b"afrc"); }
+        if fvn.contains(FVN::ORDINAL) { push_feat(*b"ordn"); }
+        if fvn.contains(FVN::SLASHED_ZERO) { push_feat(*b"zero"); }
+    }
+    if matches!(
+        font_styles.font_variant_caps,
+        style::computed_values::font_variant_caps::T::SmallCaps
+    ) {
+        font_features.push(parley::FontFeature {
+            tag: parley::Tag::from_bytes(*b"smcp"),
+            value: 1,
+        });
+    }
+    if !font_styles.font_feature_settings.0.is_empty() {
+        for f in font_styles.font_feature_settings.0.iter() {
+            font_features.push(parley::FontFeature {
+                tag: parley::Tag::from_bytes(f.tag.0.to_be_bytes()),
+                value: f.value.clamp(0, u16::MAX as i32) as u16,
+            });
+        }
+    }
+    match itext_styles.text_rendering {
+        style::computed_values::text_rendering::T::Optimizelegibility => {
+            font_features.push(parley::FontFeature { tag: parley::Tag::from_bytes(*b"liga"), value: 1 });
+            font_features.push(parley::FontFeature { tag: parley::Tag::from_bytes(*b"clig"), value: 1 });
+            font_features.push(parley::FontFeature { tag: parley::Tag::from_bytes(*b"kern"), value: 1 });
+        }
+        style::computed_values::text_rendering::T::Optimizespeed => {
+            font_features.push(parley::FontFeature { tag: parley::Tag::from_bytes(*b"liga"), value: 0 });
+        }
+        _ => {}
+    }
 
     parley::TextStyle {
         // font_family: parley::FontFamily::Single(FontFamilyName::Generic(GenericFamily::SystemUi)),
@@ -205,7 +294,11 @@ pub(crate) fn style(
         font_style,
         font_weight,
         font_variations: parley::FontVariations::List(Cow::Owned(font_variations)),
-        font_features: parley::FontFeatures::List(Cow::Borrowed(&[])),
+        font_features: if font_features.is_empty() {
+            parley::FontFeatures::List(Cow::Borrowed(&[]))
+        } else {
+            parley::FontFeatures::List(Cow::Owned(font_features))
+        },
         locale: Default::default(),
         line_height,
         word_spacing,

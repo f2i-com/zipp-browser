@@ -29,7 +29,11 @@ impl BaseDocument {
     /// the area's width -- a menu's, under a button a few words wide -- and
     /// its `min-width` widened the box only afterwards, so every item kept
     /// the height of one word per line.
-    fn layout_inline_absolute_child(&mut self, child: usize, area: Size<f32>) -> LayoutOutput {
+    pub(crate) fn layout_inline_absolute_child(
+        &mut self,
+        child: usize,
+        area: Size<f32>,
+    ) -> LayoutOutput {
         let (known, min_size, max_size) = {
             let style = &self.nodes[child].style;
             let aspect_ratio = style.aspect_ratio;
@@ -98,6 +102,123 @@ impl BaseDocument {
                 ..sizing
             },
         )
+    }
+
+    /// Lay out and position an out-of-flow child inside a containing-block
+    /// rectangle `(origin_x, origin_y, area.width, area.height)`.
+    pub(crate) fn position_absolute_child_in_area(
+        &mut self,
+        child: usize,
+        area: Size<f32>,
+        origin_x: f32,
+        origin_y: f32,
+    ) {
+        self.nodes[child].cache.clear();
+        let output = self.layout_inline_absolute_child(child, area);
+        let node = &mut self.nodes[child];
+        let padding = node
+            .style
+            .padding
+            .resolve_or_zero(Some(area.width), resolve_calc_value);
+        let border = node
+            .style
+            .border
+            .resolve_or_zero(Some(area.width), resolve_calc_value);
+        let margin_opt = node
+            .style
+            .margin
+            .map(|m| m.resolve_to_option(area.width, resolve_calc_value));
+        let left = node
+            .style
+            .inset
+            .left
+            .maybe_resolve(area.width, resolve_calc_value);
+        let right = node
+            .style
+            .inset
+            .right
+            .maybe_resolve(area.width, resolve_calc_value);
+        let top = node
+            .style
+            .inset
+            .top
+            .maybe_resolve(area.height, resolve_calc_value);
+        let bottom = node
+            .style
+            .inset
+            .bottom
+            .maybe_resolve(area.height, resolve_calc_value);
+
+        let resolve_axis = |start: Option<f32>,
+                            end: Option<f32>,
+                            m_start: Option<f32>,
+                            m_end: Option<f32>,
+                            child_len: f32,
+                            area_len: f32,
+                            fallback: f32|
+         -> (f32, f32, f32) {
+            match (start, end) {
+                (Some(s), Some(e)) => {
+                    let free = area_len - s - e - child_len;
+                    let (ms, me) = match (m_start, m_end) {
+                        (None, None) => {
+                            let half = (free * 0.5).max(0.0);
+                            (half, half)
+                        }
+                        (None, Some(me)) => ((free - me).max(0.0), me),
+                        (Some(ms), None) => (ms, (free - ms).max(0.0)),
+                        (Some(ms), Some(me)) => (ms, me),
+                    };
+                    (s + ms, ms, me)
+                }
+                (Some(s), None) => {
+                    let ms = m_start.unwrap_or(0.0);
+                    (s + ms, ms, m_end.unwrap_or(0.0))
+                }
+                (None, Some(e)) => {
+                    let me = m_end.unwrap_or(0.0);
+                    (area_len - e - child_len - me, m_start.unwrap_or(0.0), me)
+                }
+                (None, None) => (fallback, m_start.unwrap_or(0.0), m_end.unwrap_or(0.0)),
+            }
+        };
+
+        let static_x = node.unrounded_layout.location.x - origin_x;
+        let static_y = node.unrounded_layout.location.y - origin_y;
+        let (x, ml, mr) = resolve_axis(
+            left,
+            right,
+            margin_opt.left,
+            margin_opt.right,
+            output.size.width,
+            area.width,
+            static_x,
+        );
+        let (y, mt, mb) = resolve_axis(
+            top,
+            bottom,
+            margin_opt.top,
+            margin_opt.bottom,
+            output.size.height,
+            area.height,
+            static_y,
+        );
+
+        let layout = &mut node.unrounded_layout;
+        layout.size = output.size;
+        layout.content_size = output.content_size;
+        layout.location = Point {
+            x: origin_x + x,
+            y: origin_y + y,
+        };
+        layout.padding = padding;
+        layout.border = border;
+        layout.margin = taffy::Rect {
+            left: ml,
+            right: mr,
+            top: mt,
+            bottom: mb,
+        };
     }
 
     pub(crate) fn compute_inline_layout(
@@ -582,14 +703,12 @@ impl BaseDocument {
                         if !deferred_floats.is_empty() {
                             let min_y = (line_break_data.line_y_end / scale as f64) as f32;
                             for f in deferred_floats.drain(..) {
-                                let mut pos = block_ctx.place_floated_box(
+                                let pos = block_ctx.place_floated_box(
                                     f.size + f.margin.sum_axes(),
                                     min_y,
                                     f.direction,
                                     f.clear,
                                 );
-                                pos.x += container_pb.left;
-                                pos.y += container_pb.top;
                                 let layout = &mut self.nodes[f.node_id].unrounded_layout;
                                 layout.size = f.size;
                                 layout.location.x = pos.x + f.margin.left + container_pb.left;
@@ -751,20 +870,35 @@ impl BaseDocument {
         #[allow(unused_mut)]
         let mut height = inline_layout.layout.height();
 
+        // CSS Overflow 3 / `-webkit-line-clamp`: cap layout height to the first N lines
+        // when `overflow-y != visible` so clamped cards/feeds don't overflow vertically.
+        let line_clamp = self.nodes[node_id]
+            .primary_styles()
+            .map(|s| {
+                let clamp = s.get_box().clone__webkit_line_clamp().0;
+                let oy = s.clone_overflow_y();
+                if clamp > 0 && oy != style::values::computed::Overflow::Visible {
+                    clamp as usize
+                } else {
+                    0
+                }
+            })
+            .unwrap_or(0);
+        if line_clamp > 0 {
+            if let Some(nth_line) = inline_layout.layout.lines().nth(line_clamp - 1) {
+                let m = nth_line.metrics();
+                height = height.min(m.baseline + m.descent + m.leading * 0.5);
+            }
+        }
+
         #[cfg(feature = "floats")]
         {
             // Only actual floats can push a BFC root taller than its line boxes.
-            // This used to read `let contains_floats = is_bfc_root;`, treating
-            // "establishes a BFC" as "contains floats". With no floats the
-            // contribution is 0 and the clamp degenerated to
-            // `height.max(container_pb.top)` -- a floor of padding-top +
-            // border-top on the CONTENT height, which is then added a second
-            // time as part of `content_box_inset` below. Every BFC root with
-            // inline content (and the page wrapper makes that nearly every
-            // top-level box) came out padding-top too tall.
+            // `floated` is already measured in content-box coordinates (without `container_pb.top`),
+            // and `content_box_inset` is added below in `clamped_size`.
             let floated = block_ctx.floated_content_height_contribution();
             if is_bfc_root && floated > 0.0 {
-                height = height.max((floated + container_pb.top) * scale)
+                height = height.max(floated * scale);
             };
         }
 
@@ -805,18 +939,31 @@ impl BaseDocument {
                             Some("submit" | "button" | "reset")
                         ))
             });
+        let free_v = (clamped_size.height - content_box_inset.vertical_axis_sum() - height / scale).max(0.0);
         let v_center = if is_centered_control {
-            ((clamped_size.height - content_box_inset.vertical_axis_sum() - height / scale) / 2.0).max(0.0)
+            free_v / 2.0
         } else {
-            0.0
+            match self.nodes[node_id].style.align_content {
+                Some(taffy::AlignContent::CENTER) => free_v / 2.0,
+                Some(taffy::AlignContent::END | taffy::AlignContent::FLEX_END) => free_v,
+                _ => 0.0,
+            }
         };
 
         // Store sizes and positions of inline boxes (a real layout only, for the
         // same reason the lines are kept: a measurement must not move them).
+        let mut laid_out_abs_ids: Vec<usize> = Vec::new();
         for line in inline_layout.layout.lines().filter(|_| !measuring) {
             for item in line.items() {
                 if let parley::layout::PositionedLayoutItem::InlineBox(ibox) = item {
-                    let node = &mut self.nodes[ibox.id as usize];
+                    let ibox_id = ibox.id as usize;
+                    let is_abs = self.nodes[ibox_id].style.position == Position::Absolute;
+                    if is_abs && self.nodes[ibox_id].layout_parent.get() != Some(node_id) {
+                        // Out-of-flow box was reparented to its real CSS containing block;
+                        // let that containing block compute and store its layout.
+                        continue;
+                    }
+                    let node = &mut self.nodes[ibox_id];
                     let padding = node
                         .style
                         .padding
@@ -857,35 +1004,73 @@ impl BaseDocument {
                     #[cfg(not(feature = "floats"))]
                     let is_floated = false;
 
-                    if node.style.position == Position::Absolute {
+                    if is_abs {
+                        laid_out_abs_ids.push(ibox_id);
+                        let raw_margin = self.nodes[ibox_id]
+                            .style
+                            .margin
+                            .map(|m| m.resolve_to_option(final_size.width, resolve_calc_value));
                         let output =
-                            self.layout_inline_absolute_child(ibox.id as usize, final_size);
+                            self.layout_inline_absolute_child(ibox_id, final_size);
 
-                        let layout = &mut self.nodes[ibox.id as usize].unrounded_layout;
+                        let layout = &mut self.nodes[ibox_id].unrounded_layout;
                         layout.size = output.size;
 
-                        // TODO: Implement absolute positioning
+                        // CSS 2.1 §10.3.7: resolve auto margins when both opposing insets are set.
+                        let (resolved_ml, resolved_mr) = match (left, right) {
+                            (Some(l), Some(r)) => {
+                                let auto_cnt = raw_margin.left.is_none() as u8 + raw_margin.right.is_none() as u8;
+                                let non_auto = raw_margin.left.unwrap_or(0.0) + raw_margin.right.unwrap_or(0.0);
+                                let free_x = final_size.width - l - r - output.size.width - non_auto;
+                                let auto_m = if auto_cnt == 2 && free_x <= 0.0 {
+                                    0.0
+                                } else if auto_cnt > 0 {
+                                    free_x / auto_cnt as f32
+                                } else {
+                                    0.0
+                                };
+                                (raw_margin.left.unwrap_or(auto_m), raw_margin.right.unwrap_or(auto_m))
+                            }
+                            _ => (margin.left, margin.right),
+                        };
+                        let (resolved_mt, resolved_mb) = match (top, bottom) {
+                            (Some(t), Some(b)) => {
+                                let auto_cnt = raw_margin.top.is_none() as u8 + raw_margin.bottom.is_none() as u8;
+                                let non_auto = raw_margin.top.unwrap_or(0.0) + raw_margin.bottom.unwrap_or(0.0);
+                                let free_y = final_size.height - t - b - output.size.height - non_auto;
+                                let auto_m = if auto_cnt == 2 && free_y <= 0.0 {
+                                    0.0
+                                } else if auto_cnt > 0 {
+                                    free_y / auto_cnt as f32
+                                } else {
+                                    0.0
+                                };
+                                (raw_margin.top.unwrap_or(auto_m), raw_margin.bottom.unwrap_or(auto_m))
+                            }
+                            _ => (margin.top, margin.bottom),
+                        };
+
                         layout.location.x = left
-                            .map(|left| left + margin.left)
+                            .map(|left| left + resolved_ml)
                             .or_else(|| {
                                 right.map(|right| {
-                                    final_size.width - right - output.size.width - margin.right
+                                    final_size.width - right - output.size.width - resolved_mr
                                 })
                             })
                             .unwrap_or((ibox.x / scale) + margin.left + container_pb.left);
                         layout.location.y = top
-                            .map(|top| top + margin.top)
+                            .map(|top| top + resolved_mt)
                             .or_else(|| {
                                 bottom.map(|bottom| {
-                                    final_size.height - bottom - output.size.height - margin.bottom
+                                    final_size.height - bottom - output.size.height - resolved_mb
                                 })
                             })
                             .unwrap_or((ibox.y / scale) + margin.top + container_pb.top);
 
-                        layout.padding = padding; //.map(|p| p / scale);
-                        layout.border = border; //.map(|p| p / scale);
+                        layout.padding = padding;
+                        layout.border = border;
                     } else if is_floated {
-                        let layout = &mut self.nodes[ibox.id as usize].unrounded_layout;
+                        let layout = &mut self.nodes[ibox_id].unrounded_layout;
                         layout.padding = padding; //.map(|p| p / scale);
                         layout.border = border; //.map(|p| p / scale);
                     } else {
@@ -907,6 +1092,12 @@ impl BaseDocument {
         // println!("known_dimensions: w: {:?} h: {:?}", inputs.known_dimensions.width, inputs.known_dimensions.height);
         // println!("\n");
 
+        let first_baseline = inline_layout
+            .layout
+            .lines()
+            .next()
+            .map(|l| l.metrics().baseline / scale + content_box_inset.top + v_center);
+
         if !measuring {
             inline_layout.v_offset = v_center;
             inline_layout.has_committed_lines = true;
@@ -921,21 +1112,57 @@ impl BaseDocument {
 
         let measured_size = final_size;
 
+        // Only apply `aspect-ratio` to height when height wasn't explicitly constrained,
+        // and re-clamp to `min-height`/`max-height`.
+        let ar_height = if inputs.known_dimensions.height.is_none() && node_size.height.is_none() {
+            aspect_ratio
+                .map(|ratio| (clamped_size.width / ratio).maybe_clamp(node_min_size.height, node_max_size.height))
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
         let size = Size {
             width: clamped_size.width,
-            height: f32_max(
-                clamped_size.height,
-                aspect_ratio
-                    .map(|ratio| clamped_size.width / ratio)
-                    .unwrap_or(0.0),
-            ),
+            height: f32_max(clamped_size.height, ar_height),
         };
         let size = size.maybe_max(container_pb.sum_axes().map(Some));
+
+        // Lay out any out-of-flow children adopted into this inline root from
+        // nested inline-blocks (not present as direct Parley inline boxes).
+        if !measuring {
+            let adopted: Vec<usize> = self.nodes[node_id]
+                .layout_children
+                .borrow()
+                .as_ref()
+                .map(|children| {
+                    children
+                        .iter()
+                        .copied()
+                        .filter(|&cid| {
+                            self.nodes[cid].style.position == Position::Absolute
+                                && !laid_out_abs_ids.contains(&cid)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !adopted.is_empty() {
+                let cb_size = Size {
+                    width: (size.width - border.left - border.right).max(0.0),
+                    height: (size.height - border.top - border.bottom).max(0.0),
+                };
+                for cid in adopted {
+                    self.position_absolute_child_in_area(cid, cb_size, border.left, border.top);
+                }
+            }
+        }
 
         LayoutOutput {
             size,
             content_size: text_size + padding.sum_axes(),
-            first_baselines: Point::NONE,
+            first_baselines: Point {
+                x: None,
+                y: first_baseline,
+            },
             top_margin: CollapsibleMarginSet::ZERO,
             bottom_margin: CollapsibleMarginSet::ZERO,
             margins_can_collapse_through: !has_styles_preventing_being_collapsed_through

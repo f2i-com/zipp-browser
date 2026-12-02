@@ -139,7 +139,7 @@ var __zippVideoSync = function (json) {
       var img = this;
       setTimeout(function () {
         img.complete = true;
-        if (img.dispatchEvent) { try { img.dispatchEvent({ type: "load", target: img }); } catch (e) {} }
+        if (img.dispatchEvent) { try { img.dispatchEvent(typeof Event === "function" ? new Event("load") : { type: "load", target: img }); } catch (e) {} }
       }, 0);
     },
   });

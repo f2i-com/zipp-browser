@@ -27,6 +27,13 @@ pub trait ShellProvider: Send + Sync + 'static {
     fn set_fullscreen(&self, on: bool) {
         let _ = on;
     }
+    /// Lock and hide the pointer for the Pointer Lock API, or release it.
+    /// Returns `true` if accepted (headless/dummy providers accept by default;
+    /// windowed shells return `false` if the OS refuses cursor grab).
+    fn set_pointer_lock(&self, locked: bool) -> bool {
+        let _ = locked;
+        true
+    }
     fn set_ime_enabled(&self, is_enabled: bool) {
         let _ = is_enabled;
     }

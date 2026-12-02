@@ -411,11 +411,13 @@ fn program(url: &str, module: bool) -> Result<String, String> {
     if !module {
         let source = crate::fetch(url).map_err(|e| format!("worker script {url} failed to load: {e}"))?;
         crate::devtools::record_script(crate::devtools::ScriptKind::Worker, url, source.clone(), None);
-        return Ok(format!("{prelude}\n;\n{source}"));
+        let prepared = crate::js_opt::prepare_script_owned(source);
+        return Ok(format!("{prelude}\n;\n{prepared}"));
     }
     let import_map = crate::esm::ImportMap::default();
     let resolve_module = |base: &str, spec: &str| import_map.resolve_specifier(base, spec, &crate::resolve);
-    let linked = crate::esm::link_graph(&[url.to_string()], &crate::fetch, &resolve_module);
+    let fetch_mod = |u: &str| crate::fetch_module_with_final_url(u).map(|(src, _)| src);
+    let linked = crate::esm::link_graph(&[url.to_string()], &fetch_mod, &resolve_module);
     for (mod_url, mod_src) in &linked.loaded_modules {
         crate::devtools::record_script(crate::devtools::ScriptKind::Worker, mod_url, mod_src.clone(), None);
     }
@@ -427,7 +429,8 @@ fn program(url: &str, module: bool) -> Result<String, String> {
     if linked.module_count == 0 {
         return Err(format!("worker module {url} failed to load"));
     }
-    Ok(format!("{prelude}\n{}\n{}", crate::esm::MODULE_RUNTIME_JS, linked.source))
+    let prepared = crate::js_opt::prepare_script_owned(linked.source);
+    Ok(format!("{prelude}\n{}\n{prepared}", crate::esm::MODULE_RUNTIME_JS))
 }
 
 /// Run what is due -- promise jobs, timers -- until the worker is quiet, and
@@ -471,7 +474,15 @@ fn host_call(ctx: &mut dyn HostCtx, kind: &str, args: &[String]) -> Result<Strin
         "worker_error" => send(FromWorker::Error(args.first().cloned().unwrap_or_default())),
         "worker_close" => CLOSED.set(true),
         "worker_start" => return Err("Error: a worker cannot start workers yet".into()),
-        "window_title" | "fullscreen" | "clipboard_read" | "clipboard_write" | "navigate" | "open_tab" | "choose_file" => {
+        "window_title"
+        | "fullscreen"
+        | "clipboard_read"
+        | "clipboard_write"
+        | "navigate"
+        | "open_tab"
+        | "choose_file"
+        | "submit_form"
+        | "history_go" => {
             return Err(format!("SecurityError: {kind} is not available in a Worker"));
         }
         _ if debug() => {

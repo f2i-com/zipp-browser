@@ -40,17 +40,34 @@ impl LayerManager {
         shape: &impl Shape,
         paint_layer: F,
     ) {
-        let layer_used = self.maybe_push_layer(scene, condition, opacity, transform, shape);
+        self.maybe_with_blend_layer(scene, condition, Mix::Normal, opacity, transform, shape, paint_layer);
+    }
+
+    /// Conditionally pushes a compositing layer with an explicit blend mode,
+    /// runs `paint_layer`, then pops.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn maybe_with_blend_layer<S: PaintScene, F: FnOnce(&mut S)>(
+        &self,
+        scene: &mut S,
+        condition: bool,
+        mix: Mix,
+        opacity: f32,
+        transform: Affine,
+        shape: &impl Shape,
+        paint_layer: F,
+    ) {
+        let layer_used = self.maybe_push_blend_layer(scene, condition, mix, opacity, transform, shape);
         paint_layer(scene);
         self.maybe_pop_layer(scene, layer_used);
     }
 
     /// Pushes a layer if `condition` is true and the layer budget has not been
     /// exhausted. Returns `true` when a layer was actually pushed.
-    pub(crate) fn maybe_push_layer(
+    pub(crate) fn maybe_push_blend_layer(
         &self,
         scene: &mut impl PaintScene,
         condition: bool,
+        mix: Mix,
         opacity: f32,
         transform: Affine,
         shape: &impl Shape,
@@ -60,24 +77,15 @@ impl LayerManager {
         }
         self.requested_count.update(|x| x + 1);
 
-        // Refuse only when nesting is genuinely too deep.
-        //
-        // This used to test `active_count`, which was incremented on push and
-        // never decremented on pop — a cumulative tally of every layer the frame
-        // had drawn. On any page with more than 1024 clipped boxes it latched
-        // false partway down, and from that point every clip was silently
-        // skipped for the rest of the frame: overflow:hidden stopped clipping,
-        // rounded corners stopped masking, and (now that text honours the clip)
-        // glyphs started escaping their boxes — all with no diagnostic.
         if self.current_depth.get() >= LAYER_LIMIT {
             return false;
         }
 
         // Actually push the layer
-        if opacity == 1.0 {
+        if opacity == 1.0 && mix == Mix::Normal {
             scene.push_clip_layer(transform, shape);
         } else {
-            scene.push_layer(Mix::Normal, opacity, transform, shape);
+            scene.push_layer(mix, opacity, transform, shape);
         };
 
         // Update accounting

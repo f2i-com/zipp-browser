@@ -63,6 +63,10 @@ pub enum UiEvent {
     KeyUp(KeyEvent),
     KeyDown(KeyEvent),
     Ime(ImeEvent),
+    /// The OS window released pointer lock (e.g. user pressed Escape or window lost focus).
+    PointerLockLost,
+    /// The OS window lost focus (Alt-Tab / clicking another app).
+    WindowBlur,
 }
 impl UiEvent {
     pub fn discriminant(&self) -> u8 {
@@ -133,12 +137,17 @@ pub enum DomEventKind {
     KeyDown,
     KeyUp,
     Input,
+    Change,
+    Submit,
     Ime,
 
     Focus,
     Blur,
     FocusIn,
     FocusOut,
+
+    PointerLockLost,
+    WindowBlur,
 }
 impl DomEventKind {
     pub fn discriminant(self) -> u8 {
@@ -176,6 +185,8 @@ impl FromStr for DomEventKind {
             "keydown" => Ok(Self::KeyDown),
             "keyup" => Ok(Self::KeyUp),
             "input" => Ok(Self::Input),
+            "change" => Ok(Self::Change),
+            "submit" => Ok(Self::Submit),
             "composition" => Ok(Self::Ime),
 
             "focus" => Ok(Self::Focus),
@@ -217,12 +228,17 @@ pub enum DomEventData {
     KeyDown(KeyEvent),
     KeyUp(KeyEvent),
     Input(InputEvent),
+    Change(InputEvent),
+    Submit(SubmitEvent),
     Ime(ImeEvent),
 
     Focus(FocusEvent),
     Blur(FocusEvent),
     FocusIn(FocusEvent),
     FocusOut(FocusEvent),
+
+    PointerLockLost,
+    WindowBlur,
 }
 impl DomEventData {
     pub fn discriminant(&self) -> u8 {
@@ -264,12 +280,16 @@ impl DomEventData {
             Self::KeyDown { .. } => "keydown",
             Self::KeyUp { .. } => "keyup",
             Self::Input { .. } => "input",
+            Self::Change { .. } => "change",
+            Self::Submit { .. } => "submit",
             Self::Ime { .. } => "composition",
 
             Self::Focus { .. } => "focus",
             Self::Blur { .. } => "blur",
             Self::FocusIn { .. } => "focusin",
             Self::FocusOut { .. } => "focusout",
+            Self::PointerLockLost => "pointerlockchange",
+            Self::WindowBlur => "blur",
         }
     }
 
@@ -302,12 +322,16 @@ impl DomEventData {
             Self::KeyDown { .. } => DomEventKind::KeyDown,
             Self::KeyUp { .. } => DomEventKind::KeyUp,
             Self::Input { .. } => DomEventKind::Input,
+            Self::Change { .. } => DomEventKind::Change,
+            Self::Submit { .. } => DomEventKind::Submit,
             Self::Ime { .. } => DomEventKind::Ime,
 
             Self::Focus { .. } => DomEventKind::Focus,
             Self::Blur { .. } => DomEventKind::Blur,
             Self::FocusIn { .. } => DomEventKind::FocusIn,
             Self::FocusOut { .. } => DomEventKind::FocusOut,
+            Self::PointerLockLost => DomEventKind::PointerLockLost,
+            Self::WindowBlur => DomEventKind::WindowBlur,
         }
     }
 
@@ -341,11 +365,15 @@ impl DomEventData {
             Self::KeyPress { .. } => true,
             Self::Ime { .. } => true,
             Self::Input { .. } => false,
+            Self::Change { .. } => false,
+            Self::Submit { .. } => true,
 
             Self::Focus { .. } => false,
             Self::Blur { .. } => false,
             Self::FocusIn { .. } => false,
             Self::FocusOut { .. } => false,
+            Self::PointerLockLost => false,
+            Self::WindowBlur => false,
         }
     }
 
@@ -379,11 +407,15 @@ impl DomEventData {
             Self::KeyPress { .. } => true,
             Self::Ime { .. } => true,
             Self::Input { .. } => true,
+            Self::Change { .. } => true,
+            Self::Submit { .. } => true,
 
             Self::Focus { .. } => false,
             Self::Blur { .. } => false,
             Self::FocusIn { .. } => true,
             Self::FocusOut { .. } => true,
+            Self::PointerLockLost => true,
+            Self::WindowBlur => false,
         }
     }
 }
@@ -437,6 +469,10 @@ pub struct PointerEvent {
     pub buttons: MouseEventButtons,
     pub mods: Modifiers,
     pub details: PointerDetails,
+    /// Relative horizontal pointer motion (`MouseEvent.movementX`).
+    pub movement_x: f32,
+    /// Relative vertical pointer motion (`MouseEvent.movementY`).
+    pub movement_y: f32,
 }
 
 impl PointerEvent {
@@ -630,6 +666,11 @@ pub struct KeyEvent {
 #[derive(Clone, Debug)]
 pub struct InputEvent {
     pub value: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct SubmitEvent {
+    pub submitter: Option<usize>,
 }
 
 #[derive(Clone, Debug)]

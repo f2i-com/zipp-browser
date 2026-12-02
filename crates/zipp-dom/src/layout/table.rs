@@ -26,31 +26,141 @@ pub struct TableTreeWrapper<'doc> {
 #[derive(Debug, Clone)]
 pub struct TableContext {
     pub style: taffy::Style<Atom>,
+    /// Keeps the table's `ComputedValues` alive while `style` holds raw `calc()` pointers.
+    _style_owner: ServoArc<style::properties::ComputedValues>,
     pub cells: Vec<TableCell>,
     pub rows: Vec<TableRow>,
     pub computed_grid_info: AtomicRefCell<Option<DetailedGridInfo>>,
     pub border_style: Option<ServoArc<Border>>,
     pub border_collapse: BorderCollapse,
+    pub num_cols: u16,
+    pub num_rows: u16,
 }
-
-// #[derive(Debug, Clone, Eq, PartialEq)]
-// pub enum TableItemKind {
-//     Row,
-//     Cell,
-// }
 
 #[derive(Debug, Clone)]
 pub struct TableCell {
-    // kind: TableItemKind,
-    node_id: usize,
+    pub node_id: usize,
+    /// 0-based grid column range `[col_start, col_end)`
+    pub col_start: u16,
+    pub col_end: u16,
+    /// 0-based grid row range `[row_start, row_end)`
+    pub row_start: u16,
+    pub row_end: u16,
     style: taffy::Style<Atom>,
+    /// Keeps the cell's `ComputedValues` alive while `style` holds raw `calc()` pointers.
+    _style_owner: ServoArc<style::properties::ComputedValues>,
 }
 
 #[derive(Debug, Clone)]
 pub struct TableRow {
-    // kind: TableItemKind,
     pub node_id: usize,
+    pub row_group_id: Option<usize>,
     pub height: f32,
+}
+
+#[inline]
+fn effective_border_px(width: app_units::Au, style: style::values::specified::BorderStyle) -> f32 {
+    if style.none_or_hidden() {
+        0.0
+    } else {
+        width.to_f32_px()
+    }
+}
+
+/// Map CSS `vertical-align` on a table cell to Taffy `AlignContent`.
+fn cell_vertical_align_to_align_content(
+    stylo_style: &style::properties::ComputedValues,
+) -> Option<taffy::AlignContent> {
+    use style::values::generics::box_::{BaselineShift, BaselineShiftKeyword};
+    use style::values::specified::AlignmentBaseline;
+
+    let bx = stylo_style.get_box();
+    match bx.clone_baseline_shift() {
+        BaselineShift::Keyword(BaselineShiftKeyword::Top) => return Some(taffy::AlignContent::START),
+        BaselineShift::Keyword(BaselineShiftKeyword::Bottom) => return Some(taffy::AlignContent::END),
+        BaselineShift::Keyword(BaselineShiftKeyword::Center) => return Some(taffy::AlignContent::CENTER),
+        _ => {}
+    }
+    match bx.clone_alignment_baseline() {
+        AlignmentBaseline::Middle => Some(taffy::AlignContent::CENTER),
+        AlignmentBaseline::TextTop => Some(taffy::AlignContent::START),
+        AlignmentBaseline::TextBottom => Some(taffy::AlignContent::END),
+        _ => None,
+    }
+}
+
+fn collect_col_widths(doc: &BaseDocument, node_id: usize, columns: &mut Vec<TrackSizingFunction>) {
+    let Some(node) = doc.nodes.get(node_id) else {
+        return;
+    };
+    let Some(display) = node.primary_styles().map(|s| s.clone_display()) else {
+        return;
+    };
+    if display.outside() == DisplayOutside::None {
+        return;
+    }
+    match display.inside() {
+        DisplayInside::TableColumnGroup => {
+            let children = &node.children;
+            if children.is_empty() {
+                let span = node
+                    .attr(local_name!("span"))
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .map(|n| n.clamp(1, 1000))
+                    .unwrap_or(1);
+                let w = node
+                    .primary_styles()
+                    .map(|s| col_width_to_track(&s))
+                    .unwrap_or_else(style_helpers::auto);
+                for _ in 0..span {
+                    columns.push(w);
+                }
+            } else {
+                for &cid in children {
+                    collect_col_widths(doc, cid, columns);
+                }
+            }
+        }
+        DisplayInside::TableColumn => {
+            let span = node
+                .attr(local_name!("span"))
+                .and_then(|v| v.parse::<usize>().ok())
+                .map(|n| n.clamp(1, 1000))
+                .unwrap_or(1);
+            let w = node
+                .primary_styles()
+                .map(|s| col_width_to_track(&s))
+                .unwrap_or_else(style_helpers::auto);
+            for _ in 0..span {
+                columns.push(w);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn col_width_to_track(stylo_style: &style::properties::ComputedValues) -> TrackSizingFunction {
+    let style = crate::stylo_bridge::to_taffy_style(stylo_style);
+    match style.size.width.tag() {
+        taffy::CompactLength::LENGTH_TAG => style_helpers::length(style.size.width.value()),
+        taffy::CompactLength::PERCENT_TAG => style_helpers::percent(style.size.width.value()),
+        _ => style_helpers::auto(),
+    }
+}
+
+fn add_length_to_dimension(
+    dim: taffy::LengthPercentage,
+    extra: f32,
+) -> taffy::LengthPercentage {
+    if extra <= 0.0 {
+        return dim;
+    }
+    let raw = dim.into_raw();
+    if raw.tag() == taffy::CompactLength::LENGTH_TAG {
+        style_helpers::length(raw.value() + extra)
+    } else {
+        style_helpers::length(extra)
+    }
 }
 
 /// Whether the `display:table` element at `node_id` has any table parts among
@@ -96,6 +206,7 @@ pub(crate) fn build_table_context(
         panic!("Ignoring table because it has no styles");
     };
 
+    let table_style_owner = (*stylo_styles).clone();
     let mut style = crate::stylo_bridge::to_taffy_style(&stylo_styles);
     style.item_is_table = true;
     style.grid_auto_columns = Vec::new();
@@ -108,66 +219,115 @@ pub(crate) fn build_table_context(
 
     let border_collapse = stylo_styles.clone_border_collapse();
     let border_spacing = stylo_styles.clone_border_spacing().0;
+    let table_border = stylo_styles.clone_border();
 
     drop(stylo_styles);
 
     let mut column_sizes: Vec<taffy::TrackSizingFunction> = Vec::new();
     let mut first_cell_border: Option<ServoArc<Border>> = None;
+    let mut max_cols: usize = 0;
+    let mut max_collapse_x: f32 = 0.0;
+    let mut max_collapse_y: f32 = 0.0;
     let mut occupied: Vec<u16> = Vec::new();
+
+    // Pre-pass 1: collect `<colgroup>` / `<col>` explicit column widths.
     for child_id in children.iter().copied() {
+        collect_col_widths(doc, child_id, &mut column_sizes);
+    }
+
+    // Pre-pass 2: CSS 2.1 §17.2.1 visual rowgroup ordering (`thead` -> body/rows -> `tfoot`).
+    let mut head_groups: Vec<usize> = Vec::new();
+    let mut body_items: Vec<usize> = Vec::new();
+    let mut foot_groups: Vec<usize> = Vec::new();
+    for child_id in children.iter().copied() {
+        let disp = doc.nodes[child_id]
+            .primary_styles()
+            .map(|s| s.clone_display());
+        match disp.map(|d| d.inside()) {
+            Some(DisplayInside::TableHeaderGroup) => head_groups.push(child_id),
+            Some(DisplayInside::TableFooterGroup) => foot_groups.push(child_id),
+            _ => body_items.push(child_id),
+        }
+    }
+
+    for child_id in head_groups
+        .into_iter()
+        .chain(body_items)
+        .chain(foot_groups)
+    {
         collect_table_cells(
             doc,
             child_id,
-            is_fixed,
+            None,
             border_collapse,
             &mut row,
             &mut col,
+            &mut max_cols,
             &mut cells,
             &mut rows,
             &mut column_sizes,
             &mut first_cell_border,
+            &mut max_collapse_x,
+            &mut max_collapse_y,
             &mut occupied,
         );
     }
-    // `col` alone is the LAST row's width, which a rowspan can leave short of
-    // the table's real column count.
-    column_sizes.resize((col as usize).max(occupied.len()), style_helpers::auto());
+    // Never shrink `column_sizes` to the last row's width; always grow monotonically
+    // to `max_cols` (the widest row across the entire table).
+    let final_cols = max_cols.max(col as usize).max(occupied.len()).max(column_sizes.len());
+    let default_col_track = if is_fixed {
+        style_helpers::minmax(style_helpers::length(0.0), style_helpers::fr(1.0))
+    } else {
+        style_helpers::auto()
+    };
+    if is_fixed {
+        for slot in &mut column_sizes {
+            if *slot == style_helpers::auto() {
+                *slot = default_col_track;
+            }
+        }
+    }
+    column_sizes.resize(final_cols, default_col_track);
 
     style.grid_template_columns = column_sizes.into_iter().map(|dim| dim.into()).collect();
     style.grid_template_rows = vec![style_helpers::auto(); row as usize];
 
     style.gap = match border_collapse {
-        BorderCollapse::Separate => taffy::Size {
-            width: style_helpers::length(border_spacing.width.px()),
-            height: style_helpers::length(border_spacing.height.px()),
-        },
-        BorderCollapse::Collapse => first_cell_border
-            .as_ref()
-            .map(|border| {
-                let x = border
-                    .border_left_width
-                    .0
-                    .max(border.border_right_width.0)
-                    .to_f32_px();
-                let y = border
-                    .border_top_width
-                    .0
-                    .max(border.border_bottom_width.0)
-                    .to_f32_px();
-                taffy::Size {
-                    width: style_helpers::length(x),
-                    height: style_helpers::length(y),
-                }
-            })
-            .unwrap_or(taffy::Size::ZERO.map(style_helpers::length)),
+        BorderCollapse::Separate => {
+            // CSS 2.1 §17.6.1: in separate border model, border-spacing also
+            // applies between the table border and the outermost cells.
+            let sx = border_spacing.width.px();
+            let sy = border_spacing.height.px();
+            style.padding.left = add_length_to_dimension(style.padding.left, sx);
+            style.padding.right = add_length_to_dimension(style.padding.right, sx);
+            style.padding.top = add_length_to_dimension(style.padding.top, sy);
+            style.padding.bottom = add_length_to_dimension(style.padding.bottom, sy);
+            taffy::Size {
+                width: style_helpers::length(sx),
+                height: style_helpers::length(sy),
+            }
+        }
+        BorderCollapse::Collapse => {
+            // Only count borders whose style is neither `none` nor `hidden`.
+            // Using raw `border_*_width` without checking style turned default
+            // `medium` (3px) + `none` into phantom 3px gaps on every table.
+            taffy::Size {
+                width: style_helpers::length(max_collapse_x),
+                height: style_helpers::length(max_collapse_y),
+            }
+        }
     };
 
     if border_collapse == BorderCollapse::Collapse {
+        let tbl_left = effective_border_px(table_border.border_left_width.0, table_border.border_left_style);
+        let tbl_right = effective_border_px(table_border.border_right_width.0, table_border.border_right_style);
+        let tbl_top = effective_border_px(table_border.border_top_width.0, table_border.border_top_style);
+        let tbl_bottom = effective_border_px(table_border.border_bottom_width.0, table_border.border_bottom_style);
         style.border = taffy::Rect {
-            left: style.gap.width,
-            right: style.gap.width,
-            top: style.gap.height,
-            bottom: style.gap.height,
+            left: style_helpers::length(tbl_left.max(max_collapse_x)),
+            right: style_helpers::length(tbl_right.max(max_collapse_x)),
+            top: style_helpers::length(tbl_top.max(max_collapse_y)),
+            bottom: style_helpers::length(tbl_bottom.max(max_collapse_y)),
         };
     }
 
@@ -178,11 +338,14 @@ pub(crate) fn build_table_context(
     (
         TableContext {
             style,
+            _style_owner: table_style_owner,
             cells,
             rows,
             computed_grid_info: AtomicRefCell::new(None),
             border_collapse,
             border_style: first_cell_border,
+            num_cols: final_cols.min(u16::MAX as usize) as u16,
+            num_rows: row,
         },
         layout_children,
     )
@@ -192,17 +355,19 @@ pub(crate) fn build_table_context(
 pub(crate) fn collect_table_cells(
     doc: &mut BaseDocument,
     node_id: usize,
-    is_fixed: bool,
+    row_group_id: Option<usize>,
     border_collapse: BorderCollapse,
     row: &mut u16,
     col: &mut u16,
+    max_cols: &mut usize,
     cells: &mut Vec<TableCell>,
     rows: &mut Vec<TableRow>,
     columns: &mut Vec<TrackSizingFunction>,
     first_cell_border: &mut Option<ServoArc<Border>>,
+    max_collapse_x: &mut f32,
+    max_collapse_y: &mut f32,
     // Per column, the last row index a `rowspan` keeps that column covered
-    // through. Without it every row restarted at column 0 and slid underneath
-    // the cells above it.
+    // through. Reset per row group (CSS 2.1 §17.5: rowspans never cross groups).
     occupied: &mut Vec<u16>,
 ) {
     let node = &mut doc.nodes[node_id];
@@ -225,8 +390,11 @@ pub(crate) fn collect_table_cells(
     match display.inside() {
         DisplayInside::TableRowGroup
         | DisplayInside::TableHeaderGroup
-        | DisplayInside::TableFooterGroup
-        | DisplayInside::Contents => {
+        | DisplayInside::TableFooterGroup => {
+            // Rowspans cannot cross rowgroup boundaries (HTML §4.9.12).
+            let group_start_row = *row;
+            let group_start_cell_idx = cells.len();
+            occupied.clear();
             let children = std::mem::take(&mut doc.nodes[node_id].children);
             for child_id in children.iter().copied() {
                 doc.nodes[child_id]
@@ -234,14 +402,53 @@ pub(crate) fn collect_table_cells(
                 collect_table_cells(
                     doc,
                     child_id,
-                    is_fixed,
+                    Some(node_id),
                     border_collapse,
                     row,
                     col,
+                    max_cols,
                     cells,
                     rows,
                     columns,
                     first_cell_border,
+                    max_collapse_x,
+                    max_collapse_y,
+                    occupied,
+                );
+            }
+            doc.nodes[node_id].children = children;
+            let group_end_row = *row;
+            // Clamp any rowspan (including rowspan="0") to this rowgroup's end.
+            if group_end_row > group_start_row {
+                for cell in &mut cells[group_start_cell_idx..] {
+                    if cell.row_end > group_end_row {
+                        cell.row_end = group_end_row;
+                        let clamped_span = cell.row_end.saturating_sub(cell.row_start).max(1);
+                        cell.style.grid_row.end = style_helpers::span(clamped_span);
+                    }
+                }
+            }
+            occupied.clear();
+        }
+        DisplayInside::Contents => {
+            let children = std::mem::take(&mut doc.nodes[node_id].children);
+            for child_id in children.iter().copied() {
+                doc.nodes[child_id]
+                    .remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
+                collect_table_cells(
+                    doc,
+                    child_id,
+                    row_group_id,
+                    border_collapse,
+                    row,
+                    col,
+                    max_cols,
+                    cells,
+                    rows,
+                    columns,
+                    first_cell_border,
+                    max_collapse_x,
+                    max_collapse_y,
                     occupied,
                 );
             }
@@ -254,6 +461,7 @@ pub(crate) fn collect_table_cells(
 
             rows.push(TableRow {
                 node_id,
+                row_group_id,
                 height: 0.0,
             });
 
@@ -262,75 +470,124 @@ pub(crate) fn collect_table_cells(
                 collect_table_cells(
                     doc,
                     child_id,
-                    is_fixed,
+                    row_group_id,
                     border_collapse,
                     row,
                     col,
+                    max_cols,
                     cells,
                     rows,
                     columns,
                     first_cell_border,
+                    max_collapse_x,
+                    max_collapse_y,
                     occupied,
                 );
             }
             doc.nodes[node_id].children = children;
+            *max_cols = (*max_cols).max(*col as usize).max(occupied.len());
         }
         DisplayInside::TableCell => {
-            // node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
-            let stylo_style = &node.primary_styles().unwrap();
+            // Synthesize an anonymous row when `display: table-cell` appears directly
+            // inside `display: table` without an intermediate `<tr>` / `table-row`.
+            if *row == 0 {
+                *row = 1;
+                *col = 0;
+            }
+            let stylo_style = node.primary_styles().unwrap();
             let colspan: u16 = node
                 .attr(local_name!("colspan"))
                 .and_then(|val| val.parse::<u16>().ok())
                 .map(|n| n.clamp(1, 1000))
                 .unwrap_or(1);
-            let rowspan: u16 = node
+            let raw_rowspan: Option<u16> = node
                 .attr(local_name!("rowspan"))
-                .and_then(|val| val.parse::<u16>().ok())
-                .map(|n| n.clamp(1, 1000))
-                .unwrap_or(1);
+                .and_then(|val| val.parse::<u16>().ok());
+            // HTML §4.9.12: `rowspan="0"` means span to the end of the rowgroup
+            // (clamped when the rowgroup closes above).
+            let rowspan: u16 = match raw_rowspan {
+                Some(0) => 1000,
+                Some(n) => n.clamp(1, 1000),
+                None => 1,
+            };
 
             // Step over columns still covered by a rowspan from an earlier row.
-            // `col` is reset to 0 at the start of every row, so without this a
-            // cell was placed in a column another cell already occupied and the
-            // whole row shifted left underneath the spanning cell.
             while (*col as usize) < occupied.len() && occupied[*col as usize] >= *row {
                 *col += 1;
             }
-            let mut style = crate::stylo_bridge::to_taffy_style(stylo_style);
+            let cell_style_owner = (*stylo_style).clone();
+            let mut style = crate::stylo_bridge::to_taffy_style(&stylo_style);
+            let cell_v_align = cell_vertical_align_to_align_content(&stylo_style);
+            let cell_border = stylo_style.clone_border();
+            drop(stylo_style);
+
+            if let Some(ac) = cell_v_align {
+                style.align_content = Some(ac);
+                node.style.align_content = Some(ac);
+            }
 
             if first_cell_border.is_none() {
-                *first_cell_border = Some(stylo_style.clone_border());
+                *first_cell_border = Some(cell_border.clone());
             }
 
-            // TODO: account for padding/border/margin
-            if *row == 1 {
-                let column = match style.size.width.tag() {
+            if border_collapse == BorderCollapse::Collapse {
+                let cx = effective_border_px(cell_border.border_left_width.0, cell_border.border_left_style)
+                    .max(effective_border_px(cell_border.border_right_width.0, cell_border.border_right_style));
+                let cy = effective_border_px(cell_border.border_top_width.0, cell_border.border_top_style)
+                    .max(effective_border_px(cell_border.border_bottom_width.0, cell_border.border_bottom_style));
+                *max_collapse_x = (*max_collapse_x).max(cx);
+                *max_collapse_y = (*max_collapse_y).max(cy);
+            }
+
+            // Record explicit column widths for single-column cells (from any row if
+            // not already set by `<col>` or an earlier row), honoring `box-sizing`.
+            let col_idx = *col as usize;
+            let end_col_idx = col_idx.saturating_add(colspan as usize);
+            if columns.len() < end_col_idx {
+                columns.resize(end_col_idx, style_helpers::auto());
+            }
+            if colspan == 1 && columns[col_idx] == style_helpers::auto() {
+                let track = match style.size.width.tag() {
                     taffy::CompactLength::LENGTH_TAG => {
                         let len = style.size.width.value();
-                        let padding = style.padding.resolve_or_zero(None, resolve_calc_value);
-                        style_helpers::length(len + padding.left + padding.right)
-                    }
-                    taffy::CompactLength::PERCENT_TAG => {
-                        if is_fixed {
-                            style_helpers::percent(style.size.width.value())
+                        if style.box_sizing == taffy::BoxSizing::ContentBox {
+                            let padding = style.padding.resolve_or_zero(None, resolve_calc_value);
+                            let border = if border_collapse == BorderCollapse::Collapse {
+                                taffy::Rect::ZERO
+                            } else {
+                                style.border.resolve_or_zero(None, resolve_calc_value)
+                            };
+                            style_helpers::length(
+                                len + padding.left + padding.right + border.left + border.right,
+                            )
                         } else {
-                            style_helpers::auto()
+                            style_helpers::length(len)
                         }
                     }
-                    taffy::CompactLength::AUTO_TAG => style_helpers::auto(),
+                    taffy::CompactLength::PERCENT_TAG => {
+                        style_helpers::percent(style.size.width.value())
+                    }
                     _ => style_helpers::auto(),
                 };
-                columns.push(column);
+                if track != style_helpers::auto() {
+                    columns[col_idx] = track;
+                }
             }
 
-            // Zero-out cell borders is BorderCollapse is Collapse
-            // Borders are handled at the table level in this mode
+            // Zero-out cell borders in BorderCollapse::Collapse (borders are
+            // drawn at the table level with per-edge CSS 2.1 §17.6.2.1 conflict resolution).
             if border_collapse == BorderCollapse::Collapse {
                 style.border = taffy::Rect::ZERO.map(style_helpers::length);
+                node.style.border = taffy::Rect::ZERO.map(style_helpers::length);
             }
 
+            let col_start = *col;
+            let col_end = col_start.saturating_add(colspan);
+            let row_start = row.saturating_sub(1);
+            let row_end = row_start.saturating_add(rowspan);
+
             style.grid_column = taffy::Line {
-                start: style_helpers::line((*col).saturating_add(1).min(i16::MAX as u16) as i16),
+                start: style_helpers::line(col_start.saturating_add(1).min(i16::MAX as u16) as i16),
                 end: style_helpers::span(colspan),
             };
             style.grid_row = taffy::Line {
@@ -338,32 +595,36 @@ pub(crate) fn collect_table_cells(
                 end: style_helpers::span(rowspan),
             };
             style.size.width = style_helpers::auto();
-            cells.push(TableCell { node_id, style });
+            cells.push(TableCell {
+                node_id,
+                col_start,
+                col_end,
+                row_start,
+                row_end,
+                style,
+                _style_owner: cell_style_owner,
+            });
 
             // Record the coverage so the following rows skip these columns.
             if rowspan > 1 {
                 let last_row = (*row).saturating_add(rowspan - 1);
-                let end = (*col as usize).saturating_add(colspan as usize);
-                if occupied.len() < end {
-                    occupied.resize(end, 0);
+                if occupied.len() < end_col_idx {
+                    occupied.resize(end_col_idx, 0);
                 }
-                for slot in &mut occupied[(*col as usize)..end] {
+                for slot in &mut occupied[col_idx..end_col_idx] {
                     *slot = (*slot).max(last_row);
                 }
             }
 
-            *col = (*col).saturating_add(colspan);
+            *col = col_end;
+            *max_cols = (*max_cols).max(*col as usize);
         }
         DisplayInside::Flow
         | DisplayInside::FlowRoot
         | DisplayInside::Flex
+        | DisplayInside::WebkitBox
         | DisplayInside::Grid => {
             node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
-            // Probably a table caption: ignore
-            // println!(
-            //     "Warning: ignoring non-table typed descendent of table ({:?})",
-            //     display.inside()
-            // );
         }
         DisplayInside::TableColumnGroup | DisplayInside::TableColumn | DisplayInside::Table => {
             node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);

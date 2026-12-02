@@ -53,50 +53,213 @@ pub(crate) fn to_peniko_gradient(
     scale: f64,
     current_color: &AbsoluteColor,
 ) -> (peniko::Gradient, Option<Affine>) {
-    match gradient {
+    let (mut gradient, transform) = match gradient {
         // https://developer.mozilla.org/en-US/docs/Web/CSS/gradient/linear-gradient
         GenericGradient::Linear {
             direction,
+            color_interpolation_method,
             items,
             flags,
-            // compat_mode,
             ..
-        } => linear_gradient(
-            (direction, items, *flags),
-            origin_rect,
-            bounding_box,
-            scale,
-            current_color,
-        ),
+        } => {
+            let mut res = linear_gradient(
+                (direction, items, *flags),
+                origin_rect,
+                bounding_box,
+                scale,
+                current_color,
+            );
+            subdivide_color_space_stops(&mut res.0, *color_interpolation_method);
+            res
+        }
         GenericGradient::Radial {
             shape,
             position,
+            color_interpolation_method,
             items,
             flags,
-            // compat_mode,
             ..
-        } => radial_gradient((shape, position, items, *flags), origin_rect, current_color),
+        } => {
+            let mut res = radial_gradient(
+                (shape, position, items, *flags),
+                origin_rect,
+                scale,
+                current_color,
+            );
+            subdivide_color_space_stops(&mut res.0, *color_interpolation_method);
+            res
+        }
         GenericGradient::Conic {
             angle,
             position,
+            color_interpolation_method,
             items,
             flags,
             ..
-        } => conic_gradient((angle, position, items, *flags), origin_rect, current_color),
+        } => {
+            let mut res = conic_gradient(
+                (angle, position, items, *flags),
+                origin_rect,
+                scale,
+                current_color,
+            );
+            subdivide_color_space_stops(&mut res.0, *color_interpolation_method);
+            res
+        }
+    };
+    clamp_and_normalize_non_repeating_stops(&mut gradient);
+    (gradient, transform)
+}
+
+/// Subdivide gradient stops in perceptual/polar CSS color spaces (`in oklab`, `in oklch`,
+/// `in hsl`, `in hwb`, `in lab`, `in lch`, `in srgb-linear`, `in display-p3`) so TinySkia's
+/// sRGB shader renders Tailwind v4 and CSS Color 4 gradients accurately.
+fn subdivide_color_space_stops(
+    gradient: &mut peniko::Gradient,
+    method: style::color::mix::ColorInterpolationMethod,
+) {
+    use style::color::ColorSpace as SC;
+    use style::color::mix::HueInterpolationMethod as SH;
+
+    if matches!(method.space, SC::Srgb) || gradient.stops.len() < 2 {
+        return;
     }
+
+    let cs = match method.space {
+        SC::Srgb => return,
+        SC::SrgbLinear => color::ColorSpaceTag::LinearSrgb,
+        SC::Lab => color::ColorSpaceTag::Lab,
+        SC::Lch => color::ColorSpaceTag::Lch,
+        SC::Oklab => color::ColorSpaceTag::Oklab,
+        SC::Oklch => color::ColorSpaceTag::Oklch,
+        SC::Hsl => color::ColorSpaceTag::Hsl,
+        SC::Hwb => color::ColorSpaceTag::Hwb,
+        SC::DisplayP3 => color::ColorSpaceTag::DisplayP3,
+        SC::A98Rgb => color::ColorSpaceTag::A98Rgb,
+        SC::ProphotoRgb => color::ColorSpaceTag::ProphotoRgb,
+        SC::Rec2020 => color::ColorSpaceTag::Rec2020,
+        SC::XyzD50 => color::ColorSpaceTag::XyzD50,
+        SC::XyzD65 => color::ColorSpaceTag::XyzD65,
+        _ => color::ColorSpaceTag::Oklab,
+    };
+    let hue = match method.hue {
+        SH::Shorter => color::HueDirection::Shorter,
+        SH::Longer => color::HueDirection::Longer,
+        SH::Increasing => color::HueDirection::Increasing,
+        SH::Decreasing => color::HueDirection::Decreasing,
+        SH::Specified => color::HueDirection::Shorter,
+    };
+
+    const SUBSTEPS: usize = 8;
+    let orig = gradient.stops.clone();
+    let mut out: Vec<peniko::ColorStop> = Vec::with_capacity(orig.len() * SUBSTEPS);
+    for (idx, pair) in orig.windows(2).enumerate() {
+        let a = pair[0];
+        let b = pair[1];
+        if idx == 0 {
+            out.push(a);
+        }
+        let span = b.offset - a.offset;
+        if span > 1e-4 && a.color != b.color {
+            let interp = a.color.interpolate(b.color, cs, hue);
+            for step in 1..SUBSTEPS {
+                let t = step as f32 / SUBSTEPS as f32;
+                let c = interp.eval(t).convert(color::ColorSpaceTag::Srgb);
+                out.push(peniko::ColorStop {
+                    color: c,
+                    offset: a.offset + span * t,
+                });
+            }
+        }
+        out.push(b);
+    }
+    gradient.stops = out.as_slice().into();
+}
+
+/// For non-repeating gradients containing stops outside `[0.0, 1.0]` (e.g.
+/// `linear-gradient(red -50%, blue 150%)`), interpolate exact boundary colors at
+/// `0.0` and `1.0` instead of letting `tiny-skia` blindly clamp them to the ends.
+fn clamp_and_normalize_non_repeating_stops(gradient: &mut peniko::Gradient) {
+    if gradient.extend == peniko::Extend::Repeat || gradient.stops.len() < 2 {
+        return;
+    }
+    let has_oob = gradient
+        .stops
+        .iter()
+        .any(|s| s.offset < 0.0 || s.offset > 1.0);
+    if !has_oob {
+        return;
+    }
+
+    let lerp_color = |a: DynamicColor, b: DynamicColor, t: f32| -> DynamicColor {
+        let ca = a.to_alpha_color::<color::Srgb>().components;
+        let cb = b.to_alpha_color::<color::Srgb>().components;
+        // Premultiplied sRGB interpolation
+        let pa = [ca[0] * ca[3], ca[1] * ca[3], ca[2] * ca[3], ca[3]];
+        let pb = [cb[0] * cb[3], cb[1] * cb[3], cb[2] * cb[3], cb[3]];
+        let p = [
+            pa[0] + (pb[0] - pa[0]) * t,
+            pa[1] + (pb[1] - pa[1]) * t,
+            pa[2] + (pb[2] - pa[2]) * t,
+            pa[3] + (pb[3] - pa[3]) * t,
+        ];
+        let alpha = p[3].clamp(0.0, 1.0);
+        let rgba = if alpha > 1e-6 {
+            [p[0] / alpha, p[1] / alpha, p[2] / alpha, alpha]
+        } else {
+            [0.0, 0.0, 0.0, 0.0]
+        };
+        DynamicColor::from_alpha_color(Color::new(rgba))
+    };
+
+    let sample_at = |stops: &[peniko::ColorStop], pos: f32| -> DynamicColor {
+        if pos <= stops[0].offset {
+            return stops[0].color;
+        }
+        if pos >= stops.last().unwrap().offset {
+            return stops.last().unwrap().color;
+        }
+        for pair in stops.windows(2) {
+            if pos >= pair[0].offset && pos <= pair[1].offset {
+                let d = pair[1].offset - pair[0].offset;
+                if d <= 1e-6 {
+                    return pair[1].color;
+                }
+                return lerp_color(pair[0].color, pair[1].color, (pos - pair[0].offset) / d);
+            }
+        }
+        stops.last().unwrap().color
+    };
+
+    let orig = gradient.stops.clone();
+    let mut clipped: Vec<peniko::ColorStop> = Vec::with_capacity(orig.len() + 2);
+    clipped.push(peniko::ColorStop {
+        color: sample_at(&orig, 0.0),
+        offset: 0.0,
+    });
+    for stop in orig.iter() {
+        if stop.offset > 0.0 && stop.offset < 1.0 {
+            clipped.push(*stop);
+        }
+    }
+    clipped.push(peniko::ColorStop {
+        color: sample_at(&orig, 1.0),
+        offset: 1.0,
+    });
+    gradient.stops = clipped.as_slice().into();
 }
 
 #[inline]
 fn linear_gradient(
     gradient: LinearGradient,
     rect: Rect,
-    bounding_box: Rect,
+    _bounding_box: Rect,
     scale: f64,
     current_color: &AbsoluteColor,
 ) -> (peniko::Gradient, Option<Affine>) {
     let (direction, items, flags) = gradient;
 
-    let center = bounding_box.center();
+    let center = rect.center();
     let (start, end) = match direction {
         LineDirection::Angle(angle) => {
             let angle = -angle.radians64() + std::f64::consts::PI;
@@ -122,15 +285,28 @@ fn linear_gradient(
             }
         }
         LineDirection::Corner(horizontal, vertical) => {
-            let (start_x, end_x) = match horizontal {
-                HorizontalPositionKeyword::Right => (rect.x0, rect.x1),
-                HorizontalPositionKeyword::Left => (rect.x1, rect.x0),
+            // CSS Images 3 §3.2.1 ("magic corners"): the gradient line is perpendicular
+            // to the diagonal connecting the two adjacent corners, NOT the corner-to-corner
+            // line itself (`angle = atan2(h, w)` rather than `atan2(w, h)`).
+            let sx = match horizontal {
+                HorizontalPositionKeyword::Right => 1.0,
+                HorizontalPositionKeyword::Left => -1.0,
             };
-            let (start_y, end_y) = match vertical {
-                VerticalPositionKeyword::Top => (rect.y1, rect.y0),
-                VerticalPositionKeyword::Bottom => (rect.y0, rect.y1),
+            let sy = match vertical {
+                VerticalPositionKeyword::Top => -1.0,
+                VerticalPositionKeyword::Bottom => 1.0,
             };
-            (Point::new(start_x, start_y), Point::new(end_x, end_y))
+            let dir = Vec2::new(sx * rect.height(), sy * rect.width());
+            let len = dir.hypot();
+            if len > 1e-6 {
+                let unit = dir / len;
+                let offset_length =
+                    rect.width() / 2.0 * unit.x.abs() + rect.height() / 2.0 * unit.y.abs();
+                let offset_vec = unit * offset_length;
+                (center - offset_vec, center + offset_vec)
+            } else {
+                (center, center)
+            }
         }
     };
 
@@ -164,6 +340,7 @@ fn linear_gradient(
 fn radial_gradient(
     gradient: RadialGradient,
     rect: Rect,
+    scale: f64,
     current_color: &AbsoluteColor,
 ) -> (peniko::Gradient, Option<Affine>) {
     let (shape, position, items, flags) = gradient;
@@ -175,20 +352,23 @@ fn radial_gradient(
         peniko::Extend::Pad
     });
 
+    let inv_scale = if scale > 0.0 { 1.0 / scale } else { 1.0 };
     let (width_px, height_px) = (
         position
             .horizontal
-            .resolve(CSSPixelLength::new(rect.width() as f32))
-            .px() as f64,
+            .resolve(CSSPixelLength::new((rect.width() * inv_scale) as f32))
+            .px() as f64
+            * scale,
         position
             .vertical
-            .resolve(CSSPixelLength::new(rect.height() as f32))
-            .px() as f64,
+            .resolve(CSSPixelLength::new((rect.height() * inv_scale) as f32))
+            .px() as f64
+            * scale,
     );
 
     let gradient_scale: Option<Vec2> = match shape {
         GenericEndingShape::Circle(circle) => {
-            let scale = match circle {
+            let radius_px = match circle {
                 GenericCircle::Extent(extent) => match extent {
                     ShapeExtent::FarthestSide => width_px
                         .max(rect.width() - width_px)
@@ -196,49 +376,49 @@ fn radial_gradient(
                     ShapeExtent::ClosestSide => width_px
                         .min(rect.width() - width_px)
                         .min(height_px.min(rect.height() - height_px)),
-                    ShapeExtent::FarthestCorner => {
-                        (width_px.max(rect.width() - width_px)
-                            + height_px.max(rect.height() - height_px))
-                            * 0.5_f64.sqrt()
-                    }
-                    ShapeExtent::ClosestCorner => {
-                        (width_px.min(rect.width() - width_px)
-                            + height_px.min(rect.height() - height_px))
-                            * 0.5_f64.sqrt()
-                    }
+                    ShapeExtent::FarthestCorner => width_px
+                        .max(rect.width() - width_px)
+                        .hypot(height_px.max(rect.height() - height_px)),
+                    ShapeExtent::ClosestCorner => width_px
+                        .min(rect.width() - width_px)
+                        .hypot(height_px.min(rect.height() - height_px)),
                     _ => 0.0,
                 },
-                GenericCircle::Radius(radius) => radius.0.px() as f64,
+                GenericCircle::Radius(radius) => radius.0.px() as f64 * scale,
             };
-            Some(Vec2::new(scale, scale))
+            Some(Vec2::new(radius_px, radius_px))
         }
         GenericEndingShape::Ellipse(ellipse) => match ellipse {
             GenericEllipse::Extent(extent) => match extent {
                 ShapeExtent::FarthestCorner | ShapeExtent::FarthestSide => {
-                    let mut scale = Vec2::new(
+                    let mut radii = Vec2::new(
                         width_px.max(rect.width() - width_px),
                         height_px.max(rect.height() - height_px),
                     );
                     if *extent == ShapeExtent::FarthestCorner {
-                        scale *= 2.0_f64.sqrt();
+                        radii *= 2.0_f64.sqrt();
                     }
-                    Some(scale)
+                    Some(radii)
                 }
                 ShapeExtent::ClosestCorner | ShapeExtent::ClosestSide => {
-                    let mut scale = Vec2::new(
+                    let mut radii = Vec2::new(
                         width_px.min(rect.width() - width_px),
                         height_px.min(rect.height() - height_px),
                     );
                     if *extent == ShapeExtent::ClosestCorner {
-                        scale *= 2.0_f64.sqrt();
+                        radii *= 2.0_f64.sqrt();
                     }
-                    Some(scale)
+                    Some(radii)
                 }
                 _ => None,
             },
             GenericEllipse::Radii(x, y) => Some(Vec2::new(
-                x.0.resolve(CSSPixelLength::new(rect.width() as f32)).px() as f64,
-                y.0.resolve(CSSPixelLength::new(rect.height() as f32)).px() as f64,
+                x.0.resolve(CSSPixelLength::new((rect.width() * inv_scale) as f32))
+                    .px() as f64
+                    * scale,
+                y.0.resolve(CSSPixelLength::new((rect.height() * inv_scale) as f32))
+                    .px() as f64
+                    * scale,
             )),
         },
     };
@@ -249,18 +429,21 @@ fn radial_gradient(
             let (first_offset, last_offset) = resolve_length_color_stops(
                 current_color,
                 items,
-                CSSPixelLength::new(gradient_scale.x as f32),
+                CSSPixelLength::new((gradient_scale.x * inv_scale) as f32),
                 &mut gradient,
                 repeating,
             );
-            let scale = if repeating && gradient.stops.len() >= 2 {
+            let rep_scale = if repeating && gradient.stops.len() >= 2 {
                 (last_offset - first_offset) as f64
             } else {
                 1.0
             };
             Some(
-                Affine::scale_non_uniform(gradient_scale.x * scale, gradient_scale.y * scale)
-                    .then_translate(get_translation(position, rect)),
+                Affine::scale_non_uniform(
+                    gradient_scale.x * rep_scale,
+                    gradient_scale.y * rep_scale,
+                )
+                .then_translate(get_translation(position, rect, scale)),
             )
         } else {
             None
@@ -274,6 +457,7 @@ fn radial_gradient(
 fn conic_gradient(
     gradient: ConicGradient,
     rect: Rect,
+    scale: f64,
     current_color: &AbsoluteColor,
 ) -> (peniko::Gradient, Option<Affine>) {
     let (angle, position, items, flags) = gradient;
@@ -303,7 +487,7 @@ fn conic_gradient(
 
     let gradient_transform = Some(
         Affine::rotate(angle.radians() as f64 - std::f64::consts::PI / 2.0)
-            .then_translate(get_translation(position, rect)),
+            .then_translate(get_translation(position, rect, scale)),
     );
 
     (gradient, gradient_transform)
@@ -340,45 +524,99 @@ fn resolve_color_stops<T>(
     repeating: bool,
     item_resolver: impl Fn(CSSPixelLength, &T) -> Option<f32>,
 ) -> (f32, f32) {
-    let mut hint: Option<f32> = None;
+    // CSS Images 3 §3.4.3 color stop fixup:
+    // 1. Collect stops with optional explicit positions + preceding interpolation hints.
+    // 2. Default first stop to 0.0 and last stop to 1.0 if omitted.
+    // 3. Clamp each explicit stop so positions are monotonically non-decreasing.
+    // 4. Evenly distribute any contiguous run of omitted stops between their
+    //    nearest positioned neighbors.
+    struct RawStop {
+        color: DynamicColor,
+        offset: Option<f32>,
+        hint: Option<f32>,
+    }
 
-    for (idx, item) in items.iter().enumerate() {
-        let (color, offset) = match item {
+    let mut raw: Vec<RawStop> = Vec::with_capacity(items.len());
+    let mut pending_hint: Option<f32> = None;
+
+    for item in items.iter() {
+        match item {
             GenericGradientItem::SimpleColorStop(color) => {
-                let step = if items.len() <= 1 {
-                    0.0
-                } else {
-                    1.0 / (items.len() as f32 - 1.0)
-                };
-                (
-                    color.resolve_to_absolute(current_color).as_dynamic_color(),
-                    step * idx as f32,
-                )
+                raw.push(RawStop {
+                    color: color.resolve_to_absolute(current_color).as_dynamic_color(),
+                    offset: None,
+                    hint: pending_hint.take(),
+                });
             }
             GenericGradientItem::ComplexColorStop { color, position } => {
                 let offset = item_resolver(gradient_length, position);
-                if let Some(offset) = offset {
-                    (
-                        color.resolve_to_absolute(current_color).as_dynamic_color(),
-                        offset,
-                    )
-                } else {
-                    continue;
-                }
+                raw.push(RawStop {
+                    color: color.resolve_to_absolute(current_color).as_dynamic_color(),
+                    offset,
+                    hint: pending_hint.take(),
+                });
             }
             GenericGradientItem::InterpolationHint(position) => {
-                hint = item_resolver(gradient_length, position);
-                continue;
+                pending_hint = item_resolver(gradient_length, position);
             }
-        };
+        }
+    }
 
-        if idx == 0 && !repeating && offset != 0.0 {
+    if raw.is_empty() {
+        return (0.0, 1.0);
+    }
+    if raw[0].offset.is_none() {
+        raw[0].offset = Some(0.0);
+    }
+    if raw.len() > 1 && raw.last().unwrap().offset.is_none() {
+        raw.last_mut().unwrap().offset = Some(1.0);
+    }
+
+    // Step 3: enforce monotonic non-decreasing explicit positions.
+    let mut max_pos = raw[0].offset.unwrap_or(0.0);
+    for stop in raw.iter_mut().skip(1) {
+        if let Some(pos) = stop.offset {
+            if pos < max_pos {
+                stop.offset = Some(max_pos);
+            } else {
+                max_pos = pos;
+            }
+        }
+    }
+
+    // Step 4: evenly distribute runs of unpositioned stops.
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i].offset.is_none() {
+            let start_idx = i - 1;
+            let start_pos = raw[start_idx].offset.unwrap_or(0.0);
+            let mut end_idx = i + 1;
+            while end_idx < raw.len() && raw[end_idx].offset.is_none() {
+                end_idx += 1;
+            }
+            let end_pos = raw[end_idx].offset.unwrap_or(1.0);
+            let count = (end_idx - start_idx) as f32;
+            for (k, stop) in raw[i..end_idx].iter_mut().enumerate() {
+                stop.offset = Some(start_pos + (end_pos - start_pos) * ((k + 1) as f32 / count));
+            }
+            i = end_idx;
+        } else {
+            i += 1;
+        }
+    }
+
+    for (idx, stop) in raw.into_iter().enumerate() {
+        let color = stop.color;
+        let offset = stop.offset.unwrap_or(0.0);
+        let hint = stop.hint;
+
+        if idx == 0 && !repeating && offset > 0.0 {
             gradient
                 .stops
                 .push(peniko::ColorStop { color, offset: 0.0 });
         }
 
-        match hint.take() {
+        match hint {
             None => gradient.stops.push(peniko::ColorStop { color, offset }),
             Some(hint) => {
                 let Some(&last_stop) = gradient.stops.last() else {
@@ -387,7 +625,6 @@ fn resolve_color_stops<T>(
                 };
 
                 if hint <= last_stop.offset {
-                    // Upstream code has a bug here, so we're going to do something different
                     match gradient.stops.len() {
                         0 => (),
                         1 => {
@@ -407,11 +644,11 @@ fn resolve_color_stops<T>(
                 } else if hint >= offset {
                     gradient.stops.push(peniko::ColorStop {
                         color: last_stop.color,
-                        offset: hint,
+                        offset,
                     });
                     gradient.stops.push(peniko::ColorStop {
                         color,
-                        offset: last_stop.offset,
+                        offset,
                     });
                 } else if hint == (last_stop.offset + offset) / 2.0 {
                     gradient.stops.push(peniko::ColorStop { color, offset });
@@ -521,17 +758,21 @@ fn resolve_angle_color_stops(
 fn get_translation(
     position: &GenericPosition<LengthPercentage, LengthPercentage>,
     rect: Rect,
+    scale: f64,
 ) -> Vec2 {
+    let inv_scale = if scale > 0.0 { 1.0 / scale } else { 1.0 };
     Vec2::new(
         rect.x0
             + position
                 .horizontal
-                .resolve(CSSPixelLength::new(rect.width() as f32))
-                .px() as f64,
+                .resolve(CSSPixelLength::new((rect.width() * inv_scale) as f32))
+                .px() as f64
+                * scale,
         rect.y0
             + position
                 .vertical
-                .resolve(CSSPixelLength::new(rect.height() as f32))
-                .px() as f64,
+                .resolve(CSSPixelLength::new((rect.height() * inv_scale) as f32))
+                .px() as f64
+                * scale,
     )
 }

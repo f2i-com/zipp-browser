@@ -446,6 +446,9 @@ pub struct Style<S: CheapCloneStr = DefaultCheapStr> {
     /// Is it a replaced element like an image or form field?
     /// <https://drafts.csswg.org/css-sizing-3/#min-content-zero>
     pub item_is_replaced: bool,
+    /// Whether this element explicitly establishes a new Block Formatting Context
+    /// (e.g. `display: flow-root` or auto-height `overflow: hidden`).
+    pub establishes_bfc: bool,
     /// Should size styles apply to the content box or the border box of the node
     pub box_sizing: BoxSizing,
     /// Sets the direction of text, table and grid columns, and horizontal overflow.
@@ -596,6 +599,7 @@ impl<S: CheapCloneStr> Style<S> {
         item_is_table: false,
         item_intrinsic_width: None,
         item_is_replaced: false,
+        establishes_bfc: false,
         box_sizing: BoxSizing::BorderBox,
         direction: Direction::Ltr,
         overflow: Point { x: Overflow::Visible, y: Overflow::Visible },
@@ -825,6 +829,11 @@ impl<S: CheapCloneStr> BlockContainerStyle for Style<S> {
     fn align_content(&self) -> Option<AlignContent> {
         self.align_content
     }
+
+    #[inline(always)]
+    fn establishes_bfc(&self) -> bool {
+        self.establishes_bfc
+    }
 }
 
 #[cfg(feature = "block_layout")]
@@ -838,6 +847,11 @@ impl<T: BlockContainerStyle> BlockContainerStyle for &'_ T {
     fn align_content(&self) -> Option<AlignContent> {
         (*self).align_content()
     }
+
+    #[inline(always)]
+    fn establishes_bfc(&self) -> bool {
+        (*self).establishes_bfc()
+    }
 }
 
 #[cfg(feature = "block_layout")]
@@ -845,6 +859,11 @@ impl<S: CheapCloneStr> BlockItemStyle for Style<S> {
     #[inline(always)]
     fn is_table(&self) -> bool {
         self.item_is_table
+    }
+
+    #[inline(always)]
+    fn establishes_bfc(&self) -> bool {
+        self.establishes_bfc
     }
 
     #[inline(always)]
@@ -870,6 +889,11 @@ impl<T: BlockItemStyle> BlockItemStyle for &'_ T {
     #[inline(always)]
     fn is_table(&self) -> bool {
         (*self).is_table()
+    }
+
+    #[inline(always)]
+    fn establishes_bfc(&self) -> bool {
+        (*self).establishes_bfc()
     }
 
     #[inline(always)]
@@ -1224,6 +1248,7 @@ mod tests {
             item_is_table: false,
             item_intrinsic_width: None,
             item_is_replaced: false,
+            establishes_bfc: false,
             box_sizing: Default::default(),
             #[cfg(feature = "float_layout")]
             float: Default::default(),

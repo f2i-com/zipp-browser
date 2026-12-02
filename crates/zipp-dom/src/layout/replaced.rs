@@ -51,11 +51,16 @@ pub fn replaced_measure_function(
         Size::ZERO
     };
 
-    // Use aspect_ratio from style, fall back to inherent aspect ratio when both
-    // dimensions are positive (avoids 0.0 / 0.0 = NaN on pending images / canvases).
+    // Use aspect_ratio from style, fall back to inherent aspect ratio, and if the
+    // image has not decoded yet (`inherent_size == 0x0`), fall back to HTML
+    // `width`/`height` attributes (prevents CLS on `<img width=800 height=600 style="width:100%;height:auto">`).
     let s_aspect_ratio = style.aspect_ratio;
     let inherent_ratio = (inherent_size.width > 0.0 && inherent_size.height > 0.0)
-        .then(|| inherent_size.width / inherent_size.height);
+        .then(|| inherent_size.width / inherent_size.height)
+        .or_else(|| match (image_context.attr_size.width, image_context.attr_size.height) {
+            (Some(w), Some(h)) if w > 0.0 && h > 0.0 => Some(w / h),
+            _ => None,
+        });
     let aspect_ratio = s_aspect_ratio.or(inherent_ratio);
     let inv_aspect_ratio = aspect_ratio.map(|r| 1.0 / r);
 

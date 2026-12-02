@@ -87,25 +87,175 @@ const AGGRESSIVE: Config = Config {
 };
 
 fn run_pipeline(source: &str, cfg: Config) -> Option<String> {
-    let (pass1, needs_chunk1, saw_large_lit1) = run_pass(source, cfg, false, false);
-    if saw_large_lit1 {
-        let cur1 = pass1.as_deref().unwrap_or(source);
-        let (pass2, needs_chunk2, _) = run_pass(cur1, cfg, true, false);
-        let merged2 = pass2.or(pass1);
-        if needs_chunk2 || needs_chunk1 {
+    let (pass1, needs_chunk1, saw_large_lit1, did_split1) = run_pass(source, cfg, false, false);
+    // If Pass 1 split giant `var`/comma statements without walking their children,
+    // run another pass over the split output so nested large literals, `try { function }`,
+    // and `.__proto__ =` inside the split statements are still rewritten.
+    let (base, needs_chunk_base, saw_large_lit_base) = if did_split1 {
+        let cur = pass1.as_deref().unwrap_or(source);
+        let (p1b, nc1b, sl1b, _) = run_pass(cur, cfg, false, false);
+        (p1b.or(pass1), needs_chunk1 || nc1b, saw_large_lit1 || sl1b)
+    } else {
+        (pass1, needs_chunk1, saw_large_lit1)
+    };
+    let structural = if saw_large_lit_base {
+        let cur1 = base.as_deref().unwrap_or(source);
+        let (pass2, needs_chunk2, _, _) = run_pass(cur1, cfg, true, false);
+        let merged2 = pass2.or(base);
+        if needs_chunk2 || needs_chunk_base {
             let cur2 = merged2.as_deref().unwrap_or(source);
-            let (pass3, _, _) = run_pass(cur2, cfg, false, true);
+            let (pass3, _, _, _) = run_pass(cur2, cfg, false, true);
             pass3.or(merged2)
         } else {
             merged2
         }
-    } else if needs_chunk1 {
-        let cur1 = pass1.as_deref().unwrap_or(source);
-        let (pass2, _, _) = run_pass(cur1, cfg, false, true);
-        pass2.or(pass1)
+    } else if needs_chunk_base {
+        let cur1 = base.as_deref().unwrap_or(source);
+        let (pass2, _, _, _) = run_pass(cur1, cfg, false, true);
+        pass2.or(base)
     } else {
-        pass1
+        base
+    };
+    // Work around `zipp-vm v0.0.44`'s `keyed_memo_slot` panic when `k in classInstance`
+    // populates `KSM_CLASS_PRESENT`/`KSM_CLASS_ABSENT` in `keyed_slot_memo` and a
+    // subsequent `o[k] = v` reads `slot` (which holds `version_of(cidx)`) as an index.
+    let cur = structural.as_deref().unwrap_or(source);
+    rewrite_in_operators(cur).or(structural)
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+fn contains_in_keyword(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    while i + 2 <= len {
+        if bytes[i] == b'i' && bytes[i + 1] == b'n' {
+            let left_ok = i == 0 || !is_ident_byte(bytes[i - 1]);
+            let right_ok = i + 2 == len || !is_ident_byte(bytes[i + 2]);
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+        i += 1;
     }
+    false
+}
+
+/// Find the exact 2-byte `in` operator token between `left_end` and `right_start`,
+/// skipping whitespace and JS comments (`//...`, `/*...*/`).
+fn find_in_token(source: &str, left_end: usize, right_start: usize) -> Option<(u32, u32)> {
+    let bytes = source.as_bytes();
+    let end = right_start.min(bytes.len());
+    let mut i = left_end.min(end);
+    while i < end {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < end {
+            if bytes[i + 1] == b'/' {
+                i += 2;
+                while i < end && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes[i + 1] == b'*' {
+                i += 2;
+                while i + 1 < end && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(end);
+                continue;
+            }
+        }
+        if i + 2 <= end && bytes[i] == b'i' && bytes[i + 1] == b'n' {
+            let right_ok = i + 2 == end || !is_ident_byte(bytes[i + 2]);
+            if right_ok {
+                return Some((i as u32, (i + 2) as u32));
+            }
+        }
+        // Skip any non-ASCII whitespace (e.g. NBSP / BOM) or unexpected tokens.
+        i += 1;
+    }
+    None
+}
+
+struct InRewriteVisitor<'a> {
+    source: &'a str,
+    edits: Vec<Edit>,
+}
+
+impl<'a> Visit<'a> for InRewriteVisitor<'a> {
+    fn visit_binary_expression(&mut self, expr: &ox::BinaryExpression<'a>) {
+        if expr.operator == ox::BinaryOperator::In
+            && let Some((in_start, in_end)) = find_in_token(
+                self.source,
+                expr.left.span().end as usize,
+                expr.right.span().start as usize,
+            )
+        {
+            self.edits.push(Edit {
+                start: expr.span.start,
+                end: expr.span.start,
+                text: " __zippIn(".to_string(),
+            });
+            self.edits.push(Edit {
+                start: in_start,
+                end: in_end,
+                text: ",".to_string(),
+            });
+            self.edits.push(Edit {
+                start: expr.span.end,
+                end: expr.span.end,
+                text: ")".to_string(),
+            });
+        }
+        oxc_ast_visit::walk::walk_binary_expression(self, expr);
+    }
+}
+
+fn rewrite_in_operators(source: &str) -> Option<String> {
+    if !contains_in_keyword(source) {
+        return None;
+    }
+    let allocator = Allocator::default();
+    let ret = Parser::new(&allocator, source, SourceType::script()).parse();
+    if !ret.errors.is_empty() {
+        return None;
+    }
+    let mut visitor = InRewriteVisitor {
+        source,
+        edits: Vec::new(),
+    };
+    visitor.visit_program(&ret.program);
+    if visitor.edits.is_empty() {
+        return None;
+    }
+    // Sort by `(start, end)` ascending so a zero-width `)` closing an inner `in`
+    // at byte `p..p` is emitted BEFORE an immediately-adjacent outer `in` token
+    // replacement at `p..p+2` (e.g. `"a"in"b"in c`).
+    let mut edits = visitor.edits;
+    edits.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| a.end.cmp(&b.end)));
+    let extra: usize = edits.iter().map(|e| e.text.len()).sum();
+    let mut out = String::with_capacity(source.len().saturating_add(extra));
+    let mut cursor = 0usize;
+    for e in edits {
+        let start = e.start as usize;
+        let end = e.end as usize;
+        if start < cursor || end > source.len() || start > end {
+            continue;
+        }
+        out.push_str(&source[cursor..start]);
+        out.push_str(&e.text);
+        cursor = end;
+    }
+    out.push_str(&source[cursor..]);
+    Some(out)
 }
 
 fn needs_ast_pass(source: &str) -> bool {
@@ -113,6 +263,7 @@ fn needs_ast_pass(source: &str) -> bool {
         || source.contains(".setValue(")
         || source.contains(".__proto__")
         || (source.contains("try") && source.contains("function"))
+        || contains_in_keyword(source)
 }
 
 /// Prepare a classic script before handing it to `zipp-vm`.
@@ -132,7 +283,7 @@ pub(crate) fn prepare_script(source: &str) -> String {
     }
     let rewritten = run_pipeline(source, STANDARD);
     let mut cache = script_cache().lock().unwrap_or_else(|e| e.into_inner());
-    if cache.len() >= 64 {
+    if cache.len() >= 512 {
         cache.clear();
     }
     match rewritten {
@@ -162,7 +313,7 @@ pub(crate) fn prepare_script_owned(source: String) -> String {
     }
     let rewritten = run_pipeline(&source, STANDARD);
     let mut cache = script_cache().lock().unwrap_or_else(|e| e.into_inner());
-    if cache.len() >= 64 {
+    if cache.len() >= 512 {
         cache.clear();
     }
     match rewritten {
@@ -189,7 +340,7 @@ pub(crate) fn prepare_script_aggressive(source: &str) -> String {
     }
     let rewritten = run_pipeline(source, AGGRESSIVE);
     let mut cache = aggressive_cache().lock().unwrap_or_else(|e| e.into_inner());
-    if cache.len() >= 32 {
+    if cache.len() >= 128 {
         cache.clear();
     }
     match rewritten {
@@ -209,11 +360,16 @@ pub(crate) fn is_register_limit_error(err: &str) -> bool {
     err.contains("more than 32768 registers") || err.contains("too many locals, temporaries or literal elements")
 }
 
-fn run_pass(source: &str, cfg: Config, enable_builders: bool, enable_chunking: bool) -> (Option<String>, bool, bool) {
+fn run_pass(
+    source: &str,
+    cfg: Config,
+    enable_builders: bool,
+    enable_chunking: bool,
+) -> (Option<String>, bool, bool, bool) {
     let allocator = Allocator::default();
     let ret = Parser::new(&allocator, source, SourceType::script()).parse();
     if !ret.errors.is_empty() {
-        return (None, false, false);
+        return (None, false, false, false);
     }
 
     let mut edits: Vec<Edit> = Vec::new();
@@ -225,16 +381,18 @@ fn run_pass(source: &str, cfg: Config, enable_builders: bool, enable_chunking: b
         in_unsafe_control_flow: 0,
         saw_large_stmt_list: false,
         saw_large_literal: false,
+        did_split_stmt: false,
         edits: &mut edits,
     };
     visitor.visit_program(&ret.program);
     let needs_chunk = visitor.saw_large_stmt_list;
     let saw_large_lit = visitor.saw_large_literal;
+    let did_split = visitor.did_split_stmt;
 
     if edits.is_empty() {
-        return (None, needs_chunk, saw_large_lit);
+        return (None, needs_chunk, saw_large_lit, did_split);
     }
-    (Some(apply_edits(source, edits)), needs_chunk, saw_large_lit)
+    (Some(apply_edits(source, edits)), needs_chunk, saw_large_lit, did_split)
 }
 
 fn apply_edits(source: &str, mut edits: Vec<Edit>) -> String {
@@ -268,6 +426,7 @@ struct OptVisitor<'a, 'b> {
     in_unsafe_control_flow: u32,
     saw_large_stmt_list: bool,
     saw_large_literal: bool,
+    did_split_stmt: bool,
     edits: &'b mut Vec<Edit>,
 }
 
@@ -330,6 +489,7 @@ impl<'a> OptVisitor<'a, '_> {
                     end: span.end,
                     text: rebuilt,
                 });
+                self.did_split_stmt = true;
                 continue;
             }
 
@@ -368,6 +528,7 @@ impl<'a> OptVisitor<'a, '_> {
                     end: span.end,
                     text: rebuilt,
                 });
+                self.did_split_stmt = true;
                 continue;
             }
 
@@ -665,32 +826,68 @@ fn stmt_is_fn_decl(stmt: &ox::Statement<'_>) -> bool {
     }
 }
 
-/// Emit `JSON.parse("...")` with safe JS string escaping (including U+2028/U+2029).
+/// Emit `JSON.parse("...")` with safe JS string escaping (including U+2028/U+2029),
+/// bulk-copying unescaped spans to avoid per-character UTF-8 push overhead.
 fn wrap_json_parse(json: &str) -> String {
     let mut out = String::with_capacity(json.len() + 24);
     out.push_str("JSON.parse(\"");
-    for ch in json.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\u{2028}' => out.push_str("\\u2028"),
-            '\u{2029}' => out.push_str("\\u2029"),
-            c => out.push(c),
+    let mut last = 0usize;
+    for (idx, ch) in json.char_indices() {
+        let esc = match ch {
+            '\\' => "\\\\",
+            '"' => "\\\"",
+            '\n' => "\\n",
+            '\r' => "\\r",
+            '\u{2028}' => "\\u2028",
+            '\u{2029}' => "\\u2029",
+            _ => continue,
+        };
+        if idx > last {
+            out.push_str(&json[last..idx]);
         }
+        out.push_str(esc);
+        last = idx + ch.len_utf8();
+    }
+    if last < json.len() {
+        out.push_str(&json[last..]);
     }
     out.push_str("\")");
     out
 }
 
 fn push_json_string(s: &str, out: &mut String) {
-    if let Ok(encoded) = serde_json::to_string(s) {
-        out.push_str(&encoded);
+    use std::fmt::Write as _;
+    out.push('"');
+    let mut last = 0usize;
+    for (idx, ch) in s.char_indices() {
+        let code = ch as u32;
+        if ch == '"' || ch == '\\' || code < 0x20 {
+            if idx > last {
+                out.push_str(&s[last..idx]);
+            }
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\x08' => out.push_str("\\b"),
+                '\x0c' => out.push_str("\\f"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                _ => {
+                    let _ = write!(out, "\\u{code:04x}");
+                }
+            }
+            last = idx + ch.len_utf8();
+        }
     }
+    if last < s.len() {
+        out.push_str(&s[last..]);
+    }
+    out.push('"');
 }
 
 fn write_json_expr(expr: &ox::Expression<'_>, out: &mut String) -> bool {
+    use std::fmt::Write as _;
     match expr {
         ox::Expression::NullLiteral(_) => {
             out.push_str("null");
@@ -701,6 +898,9 @@ fn write_json_expr(expr: &ox::Expression<'_>, out: &mut String) -> bool {
             true
         }
         ox::Expression::StringLiteral(s) => {
+            if s.lone_surrogates {
+                return false;
+            }
             push_json_string(s.value.as_str(), out);
             true
         }
@@ -709,7 +909,7 @@ fn write_json_expr(expr: &ox::Expression<'_>, out: &mut String) -> bool {
                 return false;
             }
             if let Some(num) = serde_json::Number::from_f64(n.value) {
-                out.push_str(&num.to_string());
+                let _ = write!(out, "{num}");
                 true
             } else {
                 false
@@ -722,7 +922,7 @@ fn write_json_expr(expr: &ox::Expression<'_>, out: &mut String) -> bool {
                 && n.value != 0.0
                 && let Some(num) = serde_json::Number::from_f64(-n.value)
             {
-                out.push_str(&num.to_string());
+                let _ = write!(out, "{num}");
                 return true;
             }
             false
@@ -1041,22 +1241,56 @@ fn build_object_iife(obj: &ox::ObjectExpression<'_>, source: &str) -> Option<Str
                 }
                 let val_span = prop.value.span();
                 let val_src = &source[val_span.start as usize..val_span.end as usize];
+                let needs_parens = matches!(prop.value, ox::Expression::SequenceExpression(_));
                 if prop.computed {
                     let ks = prop.key.span();
                     let key_src = &source[ks.start as usize..ks.end as usize];
-                    out.push_str("__zo[");
-                    out.push_str(key_src);
-                    out.push_str("]=(");
-                    out.push_str(val_src);
-                    out.push_str(");");
+                    let key_needs_parens = matches!(
+                        prop.key,
+                        ox::PropertyKey::SequenceExpression(_)
+                    );
+                    // Use Object.defineProperty so computed key "__proto__" defines an own property
+                    // rather than mutating the prototype chain.
+                    out.push_str("Object.defineProperty(__zo,");
+                    if key_needs_parens {
+                        out.push('(');
+                        out.push_str(key_src);
+                        out.push(')');
+                    } else {
+                        out.push_str(key_src);
+                    }
+                    out.push_str(",{value:");
+                    if needs_parens {
+                        out.push('(');
+                        out.push_str(val_src);
+                        out.push(')');
+                    } else {
+                        out.push_str(val_src);
+                    }
+                    out.push_str(",writable:true,enumerable:true,configurable:true});");
                 } else {
                     let key_owned: String;
                     let key: &str = match &prop.key {
                         ox::PropertyKey::StaticIdentifier(id) => id.name.as_str(),
-                        ox::PropertyKey::StringLiteral(s) => s.value.as_str(),
+                        ox::PropertyKey::StringLiteral(s) => {
+                            if s.lone_surrogates {
+                                return None;
+                            }
+                            s.value.as_str()
+                        }
                         ox::PropertyKey::NumericLiteral(n) if n.value.is_finite() => {
-                            key_owned = n.value.to_string();
-                            &key_owned
+                            if n.value.fract() == 0.0
+                                && n.value >= 0.0
+                                && n.value <= 9_007_199_254_740_991.0
+                            {
+                                key_owned = format!("{}", n.value as u64);
+                                &key_owned
+                            } else if n.value.abs() < 1e21 && (n.value == 0.0 || n.value.abs() >= 1e-6) {
+                                key_owned = n.value.to_string();
+                                &key_owned
+                            } else {
+                                return None;
+                            }
                         }
                         _ => return None,
                     };
@@ -1065,15 +1299,28 @@ fn build_object_iife(obj: &ox::ObjectExpression<'_>, source: &str) -> Option<Str
                     }
                     out.push_str("__zo[");
                     push_json_string(key, &mut out);
-                    out.push_str("]=(");
-                    out.push_str(val_src);
-                    out.push_str(");");
+                    if needs_parens {
+                        out.push_str("]=(");
+                        out.push_str(val_src);
+                        out.push_str(");");
+                    } else {
+                        out.push_str("]=");
+                        out.push_str(val_src);
+                        out.push(';');
+                    }
                 }
             }
             ox::ObjectPropertyKind::SpreadProperty(sp) => {
                 let s = sp.argument.span();
+                let arg_src = &source[s.start as usize..s.end as usize];
                 out.push_str("Object.assign(__zo,");
-                out.push_str(&source[s.start as usize..s.end as usize]);
+                if matches!(sp.argument, ox::Expression::SequenceExpression(_)) {
+                    out.push('(');
+                    out.push_str(arg_src);
+                    out.push(')');
+                } else {
+                    out.push_str(arg_src);
+                }
                 out.push_str(");");
             }
         }
@@ -1103,9 +1350,12 @@ fn build_array_iife(arr: &ox::ArrayExpression<'_>, source: &str) -> Option<Strin
             other => {
                 let expr = other.as_expression()?;
                 let s = expr.span();
-                out.push_str("__za.push(");
+                // Always parenthesize elements because oxc strips outer parens from
+                // SequenceExpressions like `(0, _mod.fn)()` — without parens,
+                // `__za.push(0, _mod.fn())` would push TWO elements instead of one!
+                out.push_str("__za.push((");
                 out.push_str(&source[s.start as usize..s.end as usize]);
-                out.push_str(");");
+                out.push_str("));");
             }
         }
     }
@@ -1292,5 +1542,75 @@ mod tests {
         assert_eq!(err, JsValue::String(String::new()));
         let ares = state.run_script("asyncOk").expect("asyncOk readable");
         assert_eq!(ares, JsValue::Number(42.0));
+    }
+
+    #[test]
+    fn round3_array_sequence_parens_and_nested_split_rewrites() {
+        // Large array containing `(0, fn)()` SequenceExpressions must wrap elements in parens
+        // so `__za.push((0, fn)())` does NOT become `__za.push(0, fn())` (2 elements!).
+        let mut elems = Vec::with_capacity(450);
+        for i in 0..450 {
+            elems.push(format!("(0, f)({i})"));
+        }
+        let arr_src = format!("function f(x) {{ return x + 1; }} var arr = [{}]; var res = arr.length + ':' + arr[0] + ':' + arr[449];", elems.join(","));
+        let prepared_arr = prepare_script(&arr_src);
+        assert!(prepared_arr.contains("__za.push(("), "array elements must be parenthesized: {}", &prepared_arr[..prepared_arr.len().min(300)]);
+        let mut st = compile_script(&prepared_arr).expect("array script compiles");
+        st.run_init().unwrap();
+        assert_eq!(st.run_script("res").unwrap(), JsValue::String("450:1:450".to_string()));
+
+        // A large split `var` statement containing a `try { function }` MUST still get nested rewrites!
+        let mut decls = Vec::with_capacity(140);
+        decls.push("run = function() { try { return h(); function h() { return 77; } } catch (e) { return -1; } }".to_string());
+        for i in 0..139 {
+            decls.push(format!("v{i} = {i}"));
+        }
+        let split_src = format!("var {}; var got = run();", decls.join(", "));
+        let prepared_split = prepare_script(&split_src);
+        assert!(prepared_split.contains("try {{"), "nested try-fn rewrite must run after var split: {prepared_split}");
+        let mut st2 = compile_script(&prepared_split).expect("split var script compiles");
+        st2.run_init().unwrap();
+        assert_eq!(st2.run_script("got").unwrap(), JsValue::Number(77.0));
+    }
+
+    #[test]
+    fn rewrites_in_operator_safely_avoiding_zipp_vm_class_has_memo_bug() {
+        let src = r#"
+            function __zippIn(k, o) {
+                if (o === null || (typeof o !== "object" && typeof o !== "function")) {
+                    throw new TypeError("in on non-object");
+                }
+                var cur = o;
+                while (cur !== null) {
+                    if (Object.prototype.hasOwnProperty.call(cur, k)) return true;
+                    cur = Object.getPrototypeOf(cur);
+                }
+                return false;
+            }
+            class C { foo() {} }
+            var k = "foo";
+            var hasFoo = k in new C();
+            var o = {};
+            o[k] = 1;
+            var chained = (function() { return"a"in{a:1}&&("b"in{b:2}); })();
+            var seq = (1, "foo") in new C();
+            var commented = "foo"/* in */in/* in */new C();
+            var forInSum = 0;
+            var obj = { x: 2, y: 3 };
+            for (var key in obj) { forInSum += obj[key]; }
+            class Priv { #p = 1; has(x) { return #p in x; } }
+            var privOk = new Priv().has(new Priv()) && !new Priv().has({});
+            var out = [hasFoo, o[k], chained, seq, commented, forInSum, privOk].join(",");
+        "#;
+        let prepared = prepare_script(src);
+        assert!(prepared.contains("__zippIn("), "expected __zippIn rewrite: {prepared}");
+        assert!(prepared.contains("for (var key in obj)"), "for..in must stay intact: {prepared}");
+        assert!(prepared.contains("#p in x"), "private brand check must stay intact: {prepared}");
+        let mut st = compile_script(&prepared).expect("prepared in-rewrite compiles");
+        st.run_init().unwrap();
+        assert_eq!(
+            st.run_script("out").unwrap(),
+            JsValue::String("true,1,true,true,true,5,true".to_string())
+        );
     }
 }

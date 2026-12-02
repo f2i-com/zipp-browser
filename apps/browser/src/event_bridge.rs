@@ -136,39 +136,10 @@ pub(crate) fn run_page_tasks_with_wait(
     ran
 }
 
-/// Walk every node in the parsed blitz-dom document and collect the
-/// `data-flid` attribute values.  Returns a map from JS node ID (the flid
-/// integer) to the blitz-dom slab node ID.
+/// Return a snapshot of the incrementally-maintained `data-flid -> slab node ID`
+/// map on `doc` (O(flids) HashMap clone instead of walking the full DOM slab).
 pub fn build_flid_map(doc: &BaseDocument) -> HashMap<u32, usize> {
-    let mut map = HashMap::new();
-    let flid_attr = LocalName::from("data-flid");
-    // Recursive tree walk starting from the root node (id 0).
-    walk_node(doc, 0, &flid_attr, &mut map, 0);
-    map
-}
-
-const MAX_WALK_DEPTH: usize = 512;
-
-/// Recursively visit `node_id` and all descendants, collecting data-flid attrs.
-fn walk_node(
-    doc: &BaseDocument,
-    node_id: usize,
-    flid_attr: &LocalName,
-    map: &mut HashMap<u32, usize>,
-    depth: usize,
-) {
-    if depth > MAX_WALK_DEPTH {
-        return;
-    }
-    if let Some(node) = doc.get_node(node_id) {
-        if let Some(val) = node.attr(flid_attr.clone())
-            && let Ok(flid) = val.parse::<u32>() {
-                map.insert(flid, node_id);
-            }
-        for &child_id in &node.children {
-            walk_node(doc, child_id, flid_attr, map, depth + 1);
-        }
-    }
+    doc.flid_to_node().clone()
 }
 
 // ---------------------------------------------------------------------------
@@ -225,6 +196,9 @@ pub struct JsEventBridge {
     /// The viewport's size as the script was last told it (`innerWidth`,
     /// `innerHeight`); `None` until the first task.
     viewport_told: Option<(u32, u32)>,
+    /// The viewport's scroll offset as the script was last told it
+    /// (`window.scrollX`, `window.scrollY`).
+    viewport_scroll_told: (f64, f64),
     /// A hash of the tree as last rendered: background work (timers, worker
     /// messages) compares against it, which sees every kind of change.
     rendered_hash: Option<u64>,
@@ -249,6 +223,9 @@ pub struct JsEventBridge {
     doc_event_types: Option<HashSet<String>>,
     /// True when the DOM may have added/removed/updated `<iframe>` elements and needs `sync_iframes`.
     iframes_dirty: bool,
+    /// Known `data-flid` values of `<iframe>` elements currently in the DOM so
+    /// `removeAttribute("src"/"srcdoc")` still flags `iframes_dirty`.
+    iframe_flids: HashSet<u32>,
     /// True when this bridge drives an embedded `<iframe>` sub-document (no chrome).
     is_subdocument: bool,
     /// Nesting depth of this document (0 = top-level page, 1+ = iframe).
@@ -259,6 +236,49 @@ pub struct JsEventBridge {
     head_extras_seen: HashSet<String>,
     /// Async `window.fetch()` scope ID owned by this document bridge.
     fetch_scope: u64,
+    /// Text inputs (`<input>` / `<textarea>`) whose value changed since focus, so
+    /// blurring them dispatches a standard DOM `change` event.
+    dirty_text_inputs: HashSet<usize>,
+    /// Element `data-flid` waiting for Pointer Lock once a pending DOM re-render lands.
+    pending_pointer_lock: Option<u32>,
+    /// Active non-blocking progressive page load state (background script fetch,
+    /// time-sliced JS execution, and critical-resource settle).
+    progressive: Option<ProgressiveJs>,
+}
+
+enum ProgressiveJs {
+    Waiting {
+        tab_id: u64,
+        nav_gen: u64,
+    },
+    Running(Box<ProgressiveRunner>),
+    Settling {
+        tab_id: u64,
+        nav_gen: u64,
+        since: Instant,
+    },
+}
+
+struct ProgressiveRunner {
+    prep: crate::PreparedPageScripts,
+    state: Option<ScriptState>,
+    phase: u8,
+    idx: usize,
+    compile_ms: u128,
+    started: Instant,
+}
+
+impl ProgressiveRunner {
+    fn new(prep: crate::PreparedPageScripts) -> Self {
+        Self {
+            prep,
+            state: None,
+            phase: 0,
+            idx: 0,
+            compile_ms: 0,
+            started: Instant::now(),
+        }
+    }
 }
 
 /// The console panel refreshes at most this often, so a page logging every
@@ -301,6 +321,7 @@ impl JsEventBridge {
             scrollers: None,
             scroll_metrics: HashMap::new(),
             viewport_told: None,
+            viewport_scroll_told: (0.0, 0.0),
             rendered_hash: None,
             console_shown: 0,
             console_refreshed: Instant::now(),
@@ -312,14 +333,43 @@ impl JsEventBridge {
             video_synced: Instant::now(),
             doc_event_types,
             iframes_dirty: true,
+            iframe_flids: HashSet::new(),
             is_subdocument: false,
             iframe_depth: 0,
             head_version_seen: -1.0,
             head_extras_seen: HashSet::new(),
             fetch_scope: crate::async_fetch::take_last_scope(),
+            dirty_text_inputs: HashSet::new(),
+            pending_pointer_lock: None,
+            progressive: None,
         };
         bridge.note_rendered();
         bridge.refresh_next_timer();
+        bridge
+    }
+
+    /// Build a progressive event bridge for an immediately-painted initial HTML
+    /// document whose scripts are downloading/preparing on a background thread.
+    pub fn new_progressive(
+        flid_map: HashMap<u32, usize>,
+        page_url: &str,
+        tab_id: u64,
+        nav_gen: u64,
+        fetch_scope: u64,
+        has_scripts: bool,
+    ) -> Self {
+        let mut bridge = Self::new(flid_map, "{}", None, page_url);
+        bridge.fetch_scope = fetch_scope;
+        bridge.live_dom = false;
+        bridge.progressive = Some(if has_scripts {
+            ProgressiveJs::Waiting { tab_id, nav_gen }
+        } else {
+            ProgressiveJs::Settling {
+                tab_id,
+                nav_gen,
+                since: Instant::now(),
+            }
+        });
         bridge
     }
 
@@ -379,8 +429,9 @@ impl JsEventBridge {
     }
 
     /// Listeners added to elements already drawn (or taken from them), which
-    /// no re-render announced: the handler map is read again.
-    fn refresh_listeners(&mut self, doc: &BaseDocument) {
+    /// no re-render announced: the handler map is read again without rebuilding
+    /// `flid_to_dom`, `reverse_flid`, or dropping `video_nodes`.
+    fn refresh_listeners(&mut self, _doc: &BaseDocument) {
         let Some(state) = self.js_state.as_mut() else {
             return;
         };
@@ -394,14 +445,10 @@ impl JsEventBridge {
             return;
         };
         self.listener_version = version;
-        let flid_map = build_flid_map(doc);
-        let (handler_map, doc_event_types) = parse_event_map_with_doc(&flid_map, &event_map_json);
+        let (handler_map, doc_event_types) =
+            parse_event_map_with_doc(&self.flid_to_dom, &event_map_json);
         self.handler_map = handler_map;
         self.doc_event_types = doc_event_types;
-        self.reverse_flid = flid_map.iter().map(|(&flid, &node)| (node, flid)).collect();
-        self.flid_to_dom = Arc::new(flid_map);
-        self.video_nodes = None;
-        update_layout_flids(&self.flid_to_dom);
     }
 
     /// What the page changed since it was last drawn, ready for the shell:
@@ -441,11 +488,12 @@ impl JsEventBridge {
                             .filter_map(|pair| {
                                 let name = pair[0].as_str()?.to_string();
                                 let mut value = pair[1].as_str()?.to_string();
-                                // As the whole body's markup has them: absolute.
+                                // As the whole body's markup has them: absolute (preserving
+                                // empty strings, fragments `#sec`, `javascript:`, `data:`, etc.).
                                 if matches!(name.as_str(), "src" | "href" | "poster" | "action")
-                                    && let Some(full) = base.as_ref().and_then(|b| b.join(&value).ok())
+                                    && let Some(full) = base.as_ref().and_then(|b| crate::absolutize(b, &value))
                                 {
-                                    value = full.to_string();
+                                    value = full;
                                 }
                                 Some((name, value))
                             })
@@ -453,7 +501,11 @@ impl JsEventBridge {
                         self.pending_patches.push(zipp_dom::DomPatch::Attributes { flid, attrs });
                     }
                     Some("k") => {
-                        let html = crate::make_urls_absolute(op[2].as_str().unwrap_or(""), &self.page_url);
+                        let html = crate::make_urls_absolute_with_base(
+                            op[2].as_str().unwrap_or(""),
+                            base.as_ref(),
+                        )
+                        .into_owned();
                         self.pending_patches.push(zipp_dom::DomPatch::Children { flid, html });
                     }
                     _ => {}
@@ -526,10 +578,11 @@ impl JsEventBridge {
     }
 
     /// Bring scrolling into line both ways. Where the script scrolled an
-    /// element (`scrollTop = ...`), scroll it -- to where it asked: the layout
-    /// clamps it to the element's range. And tell the script where its scroll
-    /// containers are and how big, so that `scrollHeight` and `clientHeight`
-    /// mean something and a console can keep its newest line in view.
+    /// element (`scrollTop = ...`) or the window (`window.scrollTo(...)`),
+    /// scroll it -- to where it asked: the layout clamps it to the range.
+    /// And tell the script where its scroll containers are and how big, so
+    /// that `scrollHeight` and `clientHeight` mean something and a console can
+    /// keep its newest line in view.
     fn sync_scrolls(&mut self, doc: &mut BaseDocument) {
         let Some(state) = self.js_state.as_mut() else {
             return;
@@ -538,6 +591,20 @@ impl JsEventBridge {
             && let Ok(serde_json::Value::Object(asked)) = serde_json::from_str(&json)
         {
             for (nid, to) in asked {
+                if nid == "window" {
+                    let mut cur = doc.viewport_scroll();
+                    if let Some(top) = to.get(0).and_then(serde_json::Value::as_f64) {
+                        cur.y = top;
+                    }
+                    if let Some(left) = to.get(1).and_then(serde_json::Value::as_f64) {
+                        cur.x = left;
+                    }
+                    doc.set_viewport_scroll(cur);
+                    doc.scroll_viewport_by(0.0, 0.0);
+                    let clamped = doc.viewport_scroll();
+                    self.viewport_scroll_told = (clamped.x, clamped.y);
+                    continue;
+                }
                 let Ok(flid) = nid.parse::<u32>() else { continue };
                 let Some(&node) = self.flid_to_dom.get(&flid) else {
                     continue;
@@ -576,6 +643,29 @@ impl JsEventBridge {
             self.tell_scroll_metrics(doc, &scrollers);
             self.scrollers = Some(scrollers);
         }
+    }
+
+    /// Notify JS when the viewport scroll offset has changed (mouse wheel,
+    /// keyboard scroll, anchor jump, smooth scroll), updating `window.scrollX/Y`,
+    /// re-evaluating every `IntersectionObserver`, and dispatching `scroll`.
+    fn sync_viewport_scroll(&mut self, doc: &BaseDocument) -> bool {
+        let scroll = doc.viewport_scroll();
+        let pair = (scroll.x, scroll.y);
+        if pair == self.viewport_scroll_told {
+            return false;
+        }
+        self.viewport_scroll_told = pair;
+        let Some(state) = self.js_state.as_mut() else {
+            return false;
+        };
+        let args = [JsValue::Number(scroll.x), JsValue::Number(scroll.y)];
+        if let Err(e) = state.call_global("__zippViewportScrolled", &args) {
+            crate::blog!("[EVENT] telling the page its viewport scroll failed: {e}");
+            return false;
+        }
+        state.run_microtasks();
+        print_console(state);
+        true
     }
 
     /// Tell the script how these nodes are scrolled, where that has changed.
@@ -623,6 +713,62 @@ impl JsEventBridge {
         }
     }
 
+    /// Apply any pending `requestPointerLock()` / `exitPointerLock()` calls made by
+    /// this document's script (both top-level pages and embedded iframes).
+    fn apply_pointer_lock_requests(&mut self, doc: &mut BaseDocument) {
+        let requests = crate::take_pointer_lock_requests(self.fetch_scope);
+        for req in requests {
+            match req {
+                Some(flid) => {
+                    // Blur browser chrome (e.g. address bar / console input) so
+                    // WASD/Space/Arrows always go straight to the locked game.
+                    if !self.is_subdocument
+                        && let Some(focused) = doc.get_focussed_node_id()
+                        && node_in_chrome(doc, focused)
+                    {
+                        doc.clear_focus();
+                    }
+                    match self.flid_to_dom.get(&flid).copied() {
+                        Some(node) => {
+                            self.pending_pointer_lock = None;
+                            doc.set_pointer_lock(Some(node));
+                            if doc.get_node(node).is_some_and(|n| n.is_focussable()) {
+                                doc.set_focus_to(node);
+                            } else if doc.get_focussed_node_id().is_some() {
+                                doc.clear_focus();
+                            }
+                            if !doc.shell_provider.set_pointer_lock(true) {
+                                doc.set_pointer_lock(None);
+                                self.notify_pointer_lock_lost(true);
+                            }
+                        }
+                        None => {
+                            self.pending_pointer_lock = Some(flid);
+                        }
+                    }
+                }
+                None => {
+                    self.pending_pointer_lock = None;
+                    doc.set_pointer_lock(None);
+                    doc.shell_provider.set_pointer_lock(false);
+                }
+            }
+        }
+    }
+
+    fn notify_pointer_lock_lost(&mut self, is_error: bool) {
+        if let Some(state) = self.js_state.as_mut() {
+            let _ = state.call_global("__zippPointerLockLost", &[JsValue::Bool(is_error)]);
+            state.run_microtasks();
+            print_console(state);
+            if self.dom_changed() {
+                self.collect_render(true);
+                self.note_rendered();
+            }
+            self.refresh_next_timer();
+        }
+    }
+
     /// Whether the page changed its tree since it was last shown.
     fn dom_changed(&mut self) -> bool {
         self.js_state.as_mut().is_some_and(|state| {
@@ -662,8 +808,10 @@ impl JsEventBridge {
         };
         run_page_tasks_with_wait(state, 250, 0, std::time::Duration::from_millis(250), false);
         print_console(state);
-        self.collect_render(true);
-        self.note_rendered();
+        if self.dom_changed() {
+            self.collect_render(true);
+            self.note_rendered();
+        }
         self.refresh_next_timer();
     }
 
@@ -767,7 +915,7 @@ impl JsEventBridge {
         let Ok(JsValue::String(json)) = state.call_global("__getHeadExtras", &[]) else {
             return;
         };
-        let Ok(items) = serde_json::from_str::<Vec<(String, String)>>(&json) else {
+        let Ok(items) = serde_json::from_str::<Vec<Vec<String>>>(&json) else {
             return;
         };
         let Ok(Some(head_id)) = doc.query_selector("head") else {
@@ -786,7 +934,12 @@ impl JsEventBridge {
         };
         const MAX_HEAD_EXTRAS: usize = 2048;
         let page_is_file = self.page_url.starts_with("file:");
-        for (kind, val) in items {
+        for item in items {
+            if item.len() < 2 {
+                continue;
+            }
+            let kind = item[0].as_str();
+            let val = item[1].as_str();
             if self.head_extras_seen.len() >= MAX_HEAD_EXTRAS {
                 break;
             }
@@ -908,18 +1061,312 @@ impl JsEventBridge {
         doc.shell_provider.request_redraw();
     }
 
-    /// Refresh `#__zipp_tabbar` in-place whenever tabs are opened/closed in the
-    /// background or a tab's title/loading state changes without a full page reload.
+    /// Refresh `#__zipp_tabbar`, the Reload/Stop button, and the top loading
+    /// progress bar whenever tabs or loading state change without a full reload.
     fn refresh_tabbar(&mut self, doc: &mut BaseDocument) {
         let generation = crate::tabs::generation();
         if generation == self.tabbar_shown {
             return;
         }
         self.tabbar_shown = generation;
+        let mut updated = false;
         if let Some(tabbar) = find_chrome_element(doc, "__zipp_tabbar") {
             doc.mutate()
                 .set_inner_html(tabbar, &crate::tabbar_inner_html(&self.page_url));
+            updated = true;
+        }
+        let is_loading = crate::tabs::active_is_loading();
+        if let Some(reload_btn) = find_chrome_element(doc, "__zipp_reload_btn") {
+            let mut m = doc.mutate();
+            m.set_inner_html(reload_btn, crate::reload_button_inner(is_loading));
+            m.set_attribute(
+                reload_btn,
+                zipp_dom::QualName::new(None, zipp_dom::ns!(), zipp_dom::local_name!("title")),
+                if is_loading { "Stop loading (Esc)" } else { "Reload (F5)" },
+            );
+            updated = true;
+        }
+        if let Some(prog) = find_chrome_element(doc, "__zipp_progress") {
+            doc.mutate()
+                .set_inner_html(prog, crate::progress_bar_inner(is_loading));
+            updated = true;
+        }
+        if updated {
             doc.shell_provider.request_redraw();
+        }
+    }
+
+    /// Advance non-blocking progressive page loading (background script handoff,
+    /// time-sliced JS execution, and critical-resource settle) and return when
+    /// `run_tasks` should next wake.
+    fn step_progressive(&mut self, doc: &mut BaseDocument, now: Instant) -> Option<Instant> {
+        let state = self.progressive.take()?;
+        match state {
+            ProgressiveJs::Waiting { tab_id, nav_gen } => {
+                if !crate::tabs::is_active_nav_gen(tab_id, nav_gen) {
+                    return None;
+                }
+                match crate::take_progressive_payload(tab_id, nav_gen) {
+                    Some(crate::ProgressivePayload::Ready(prep)) => {
+                        self.progressive = Some(ProgressiveJs::Running(Box::new(
+                            ProgressiveRunner::new(*prep),
+                        )));
+                        // Step immediately into shim compilation on this tick.
+                        self.step_progressive(doc, Instant::now())
+                    }
+                    Some(crate::ProgressivePayload::NoScripts { tab_id, nav_gen }) => {
+                        self.progressive = Some(ProgressiveJs::Settling {
+                            tab_id,
+                            nav_gen,
+                            since: Instant::now(),
+                        });
+                        Some(now + std::time::Duration::from_millis(25))
+                    }
+                    None => {
+                        self.progressive = Some(ProgressiveJs::Waiting { tab_id, nav_gen });
+                        Some(now + std::time::Duration::from_millis(25))
+                    }
+                }
+            }
+            ProgressiveJs::Running(mut runner) => {
+                let tab_id = runner.prep.tab_id;
+                let nav_gen = runner.prep.nav_gen;
+                if !crate::tabs::is_active_nav_gen(tab_id, nav_gen) {
+                    return None;
+                }
+                const SLICE_BUDGET: std::time::Duration = std::time::Duration::from_millis(25);
+                let slice_start = Instant::now();
+                let mut finished_js: Option<ScriptState> = None;
+
+                {
+                    let _layout = LayoutScope::enter(
+                        doc,
+                        &self.flid_to_dom,
+                        &self.page_url,
+                        self.fetch_scope,
+                        self.is_subdocument,
+                    );
+                    loop {
+                        match runner.phase {
+                            0 => {
+                                match crate::init_script_state_from_prepared(&runner.prep) {
+                                    Ok((st, compile_ms)) => {
+                                        runner.state = Some(st);
+                                        runner.compile_ms = compile_ms;
+                                        runner.phase = 1;
+                                        runner.idx = 0;
+                                    }
+                                    Err(e) => {
+                                        crate::blog!("[JS] Shim compile/init error: {e}");
+                                        console::push(
+                                            console::Level::Error,
+                                            format!("SyntaxError: {e}"),
+                                        );
+                                        runner.phase = 99;
+                                        break;
+                                    }
+                                }
+                            }
+                            1 => {
+                                // Non-defer classic scripts in document order.
+                                let Some(st) = runner.state.as_mut() else {
+                                    runner.phase = 99;
+                                    break;
+                                };
+                                while runner.idx < runner.prep.prepared_scripts.len() {
+                                    let (ref url, ref code, is_defer, dom_idx) =
+                                        runner.prep.prepared_scripts[runner.idx];
+                                    runner.idx += 1;
+                                    if !is_defer {
+                                        crate::run_classic_page_script(st, url, code, dom_idx);
+                                        if slice_start.elapsed() >= SLICE_BUDGET {
+                                            break;
+                                        }
+                                    }
+                                }
+                                if runner.idx >= runner.prep.prepared_scripts.len() {
+                                    runner.phase = 2;
+                                    runner.idx = 0;
+                                }
+                            }
+                            2 => {
+                                // Deferred classic scripts in document order.
+                                let Some(st) = runner.state.as_mut() else {
+                                    runner.phase = 99;
+                                    break;
+                                };
+                                while runner.idx < runner.prep.prepared_scripts.len() {
+                                    let (ref url, ref code, is_defer, dom_idx) =
+                                        runner.prep.prepared_scripts[runner.idx];
+                                    runner.idx += 1;
+                                    if is_defer {
+                                        crate::run_classic_page_script(st, url, code, dom_idx);
+                                        if slice_start.elapsed() >= SLICE_BUDGET {
+                                            break;
+                                        }
+                                    }
+                                }
+                                if runner.idx >= runner.prep.prepared_scripts.len() {
+                                    runner.phase = 3;
+                                    runner.idx = 0;
+                                }
+                            }
+                            3 => {
+                                // ES module runtime preamble.
+                                let Some(st) = runner.state.as_mut() else {
+                                    runner.phase = 99;
+                                    break;
+                                };
+                                if let Some(ref preamble) = runner.prep.esm_runtime_preamble {
+                                    crate::run_one_page_script(st, "esm-runtime", preamble);
+                                    runner.phase = 4;
+                                    runner.idx = 0;
+                                } else {
+                                    runner.phase = 6;
+                                }
+                            }
+                            4 => {
+                                // ES module registrations.
+                                let Some(st) = runner.state.as_mut() else {
+                                    runner.phase = 99;
+                                    break;
+                                };
+                                while runner.idx < runner.prep.esm_module_defs.len() {
+                                    let (ref mod_url, ref def_code) =
+                                        runner.prep.esm_module_defs[runner.idx];
+                                    runner.idx += 1;
+                                    crate::run_one_page_script(st, mod_url, def_code);
+                                    if slice_start.elapsed() >= SLICE_BUDGET {
+                                        break;
+                                    }
+                                }
+                                if runner.idx >= runner.prep.esm_module_defs.len() {
+                                    runner.phase = 5;
+                                    runner.idx = 0;
+                                }
+                            }
+                            5 => {
+                                // ES module entry evaluations.
+                                let Some(st) = runner.state.as_mut() else {
+                                    runner.phase = 99;
+                                    break;
+                                };
+                                while runner.idx < runner.prep.esm_entry_runs.len() {
+                                    let entry_url = &runner.prep.esm_entry_runs[runner.idx];
+                                    runner.idx += 1;
+                                    crate::run_esm_entry_call(st, entry_url);
+                                    if slice_start.elapsed() >= SLICE_BUDGET {
+                                        break;
+                                    }
+                                }
+                                if runner.idx >= runner.prep.esm_entry_runs.len() {
+                                    runner.phase = 6;
+                                }
+                            }
+                            6 => {
+                                // Lifecycle finish (`DOMContentLoaded`, `load`, `pageshow`) +
+                                // brief non-blocking microtask/timer pump (never blocking 3s!).
+                                if let Some(mut st) = runner.state.take() {
+                                    let _ = st.call_global("__zippFinishDocumentLoad", &[]);
+                                    st.run_microtasks();
+                                    run_page_tasks_with_wait(
+                                        &mut st,
+                                        120,
+                                        1,
+                                        std::time::Duration::from_millis(25),
+                                        false,
+                                    );
+                                    let _ = st.call_global("__zippEndSettle", &[]);
+                                    if matches!(
+                                        st.call_global("__zippWebGLContexts", &[]),
+                                        Ok(JsValue::Number(n)) if n > 0.0
+                                    ) {
+                                        let _ = st.call_global(
+                                            "__zippAnimationFrame",
+                                            &[JsValue::Number(0.0)],
+                                        );
+                                        st.run_microtasks();
+                                    }
+                                    print_console(&mut st);
+                                    crate::blog!(
+                                        "[PERF] Progressive JS: compile={}ms total={}ms",
+                                        runner.compile_ms,
+                                        runner.started.elapsed().as_millis()
+                                    );
+                                    finished_js = Some(st);
+                                }
+                                runner.phase = 99;
+                                break;
+                            }
+                            _ => break,
+                        }
+                        if slice_start.elapsed() >= SLICE_BUDGET {
+                            break;
+                        }
+                    }
+                }
+
+                if let Some(st) = finished_js {
+                    self.js_state = Some(st);
+                    self.live_dom = true;
+                    {
+                        let _layout = LayoutScope::enter(
+                            doc,
+                            &self.flid_to_dom,
+                            &self.page_url,
+                            self.fetch_scope,
+                            self.is_subdocument,
+                        );
+                        self.refresh_listeners(doc);
+                        self.collect_render(false);
+                        self.note_rendered();
+                        self.refresh_next_timer();
+                    }
+                    self.iframes_dirty = true;
+                    self.progressive = Some(ProgressiveJs::Settling {
+                        tab_id,
+                        nav_gen,
+                        since: Instant::now(),
+                    });
+                    doc.shell_provider.request_redraw();
+                    return Some(Instant::now() + std::time::Duration::from_millis(16));
+                }
+
+                if runner.phase >= 99 {
+                    self.progressive = Some(ProgressiveJs::Settling {
+                        tab_id,
+                        nav_gen,
+                        since: Instant::now(),
+                    });
+                    return Some(Instant::now() + std::time::Duration::from_millis(25));
+                }
+
+                // More JS slices remain: yield to paint the loading wheel & keep UI responsive!
+                self.progressive = Some(ProgressiveJs::Running(runner));
+                doc.shell_provider.request_redraw();
+                Some(Instant::now() + std::time::Duration::from_millis(4))
+            }
+            ProgressiveJs::Settling {
+                tab_id,
+                nav_gen,
+                since,
+            } => {
+                if !crate::tabs::is_active_nav_gen(tab_id, nav_gen) {
+                    return None;
+                }
+                let still_busy = doc.has_pending_critical_resources()
+                    || crate::async_fetch::has_pending(self.fetch_scope);
+                if !still_busy || since.elapsed() >= std::time::Duration::from_secs(4) {
+                    crate::tabs::set_tab_loading(tab_id, nav_gen, false);
+                    return None;
+                }
+                self.progressive = Some(ProgressiveJs::Settling {
+                    tab_id,
+                    nav_gen,
+                    since,
+                });
+                Some(now + std::time::Duration::from_millis(60))
+            }
         }
     }
 
@@ -1147,6 +1594,14 @@ impl EventHandler for JsEventBridge {
         if crate::apply_canvas_frames_with_map(doc, self.fetch_scope, &self.flid_to_dom) {
             doc.shell_provider.request_paint();
         }
+        {
+            let _ctx = PageContextGuard::enter(&self.page_url, self.fetch_scope, self.is_subdocument);
+            self.apply_focus_request(doc);
+            self.apply_pointer_lock_requests(doc);
+            if !self.is_subdocument {
+                crate::apply_window_requests(doc);
+            }
+        }
         more_raf
     }
 
@@ -1157,15 +1612,101 @@ impl EventHandler for JsEventBridge {
         _doc: &mut dyn Document,
         event_state: &mut EventState,
     ) {
+        // OS-level Pointer Lock release (Escape / window focus loss): inform JS
+        // so `document.pointerLockElement` clears and `pointerlockchange` fires.
+        if matches!(event.data, DomEventData::PointerLockLost) {
+            let _ctx = PageContextGuard::enter(&self.page_url, self.fetch_scope, self.is_subdocument);
+            {
+                let _layout = LayoutScope::enter(
+                    &_doc.inner(),
+                    &self.flid_to_dom,
+                    &self.page_url,
+                    self.fetch_scope,
+                    self.is_subdocument,
+                );
+                self.notify_pointer_lock_lost(false);
+            }
+            let mut inner = _doc.inner_mut();
+            self.apply_focus_request(&mut inner);
+            self.apply_pointer_lock_requests(&mut inner);
+            return;
+        }
+        // OS window lost focus (Alt-Tab): dispatch a non-bubbling `blur` to
+        // `window`/`document` so games release held movement keys.
+        if matches!(event.data, DomEventData::WindowBlur) {
+            let _ctx = PageContextGuard::enter(&self.page_url, self.fetch_scope, self.is_subdocument);
+            {
+                let _layout = LayoutScope::enter(
+                    &_doc.inner(),
+                    &self.flid_to_dom,
+                    &self.page_url,
+                    self.fetch_scope,
+                    self.is_subdocument,
+                );
+                if let Some(state) = self.js_state.as_mut() {
+                    let _ = state.call_global("__zippWindowBlur", &[]);
+                    state.run_microtasks();
+                    print_console(state);
+                    if self.dom_changed() {
+                        self.collect_render(true);
+                        self.note_rendered();
+                    }
+                    self.refresh_next_timer();
+                }
+            }
+            return;
+        }
         let event_name = event.data.name();
         let has_chrome = !self.is_subdocument && crate::chrome_shown();
         let event_in_chrome = has_chrome && in_chrome(_doc, chain);
+        // Clicking anywhere on the page moves keyboard focus out of the browser
+        // toolbar/console (even if the page calls `preventDefault()` on
+        // `pointerdown`, as 3D canvases and games commonly do).
+        if has_chrome
+            && !event_in_chrome
+            && matches!(event.data, DomEventData::PointerDown(_))
+        {
+            let chrome_focused = {
+                let inner = _doc.inner();
+                inner
+                    .get_focussed_node_id()
+                    .is_some_and(|fid| node_in_chrome(&inner, fid))
+            };
+            if chrome_focused {
+                _doc.inner_mut().clear_focus();
+            }
+        }
         // Only page input reaches here: a page's own dispatchEvent stays in script,
         // and clicking in browser chrome never grants a user gesture to page scripts.
         if !event_in_chrome
-            && matches!(event.data, DomEventData::Click(_) | DomEventData::KeyDown(_) | DomEventData::MouseDown(_))
+            && matches!(
+                event.data,
+                DomEventData::Click(_)
+                    | DomEventData::KeyDown(_)
+                    | DomEventData::MouseDown(_)
+                    | DomEventData::PointerDown(_)
+            )
         {
             crate::note_user_gesture(self.fetch_scope);
+        }
+        // Bulletproof omnibox Enter submission: navigate directly from `#__zipp_url_input`
+        // without relying on HTML `<form>` ownership (immune to pages with unclosed `<form>` tags).
+        if event_in_chrome
+            && let DomEventData::KeyDown(k) = &event.data
+            && k.key == keyboard_types::Key::Enter
+            && chain_element_id(_doc, chain, &["__zipp_url_input"]).is_some()
+        {
+            let typed = _doc
+                .inner()
+                .get_node(event.target)
+                .and_then(|n| n.element_data())
+                .and_then(|el| el.text_input_data())
+                .map(|ti| ti.editor.raw_text().to_string())
+                .unwrap_or_default();
+            event_state.prevent_default();
+            event_state.stop_propagation();
+            let _ = crate::navigate_from_address_bar(&typed);
+            return;
         }
         // Desktop <-> Mobile View toggle (toolbar phone icon or Ctrl+Shift+M).
         let mobile_key = has_chrome
@@ -1446,25 +1987,83 @@ impl EventHandler for JsEventBridge {
         let ran_listener = {
             let _layout = LayoutScope::enter(&_doc.inner(), &self.flid_to_dom, &self.page_url, self.fetch_scope, self.is_subdocument);
             self.refresh_listeners(&_doc.inner());
-            // An element scrolled: its script reads where to before its `scroll`
-            // listeners run -- a code editor moving its highlighting with it.
+            // An element or the viewport scrolled: sync scroll positions and
+            // re-evaluate IntersectionObservers so scroll-reveal UI (React
+            // sections, lazy cards) updates immediately.
             let scrolled = matches!(event.data, DomEventData::Scroll(_));
+            let mut viewport_scroll_handled = false;
+            let mut ran_listener = false;
             if scrolled {
-                self.tell_scroll_metrics(&_doc.inner(), &[event.target]);
-            }
-            // Typing in a text field: the script's node has the text before its
-            // listeners run, as a browser's `input` event finds it. Before, a code
-            // editor reading `value` back saw nothing typed at all.
-            if let DomEventData::Input(input) = &event.data
-                && is_text_field(_doc, event.target)
-                && let (Some(&flid), Some(state)) = (self.reverse_flid.get(&event.target), self.js_state.as_mut())
-            {
-                let args = [JsValue::Number(f64::from(flid)), JsValue::String(input.value.clone())];
-                if let Err(e) = state.call_global("__zippSetValue", &args) {
-                    crate::blog!("[EVENT] passing on what was typed failed: {e}");
+                let is_vp_scroll = _doc
+                    .inner()
+                    .try_root_element()
+                    .is_some_and(|r| r.id == event.target);
+                if is_vp_scroll {
+                    if self.sync_viewport_scroll(&_doc.inner()) {
+                        ran_listener = true;
+                        viewport_scroll_handled = true;
+                    }
+                } else {
+                    self.tell_scroll_metrics(&_doc.inner(), &[event.target]);
+                    if let Some(state) = self.js_state.as_mut() {
+                        let _ = state.call_global("__zippOnLayoutUpdated", &[]);
+                        state.run_microtasks();
+                        print_console(state);
+                        ran_listener = true;
+                    }
                 }
             }
-            let mut ran_listener = false;
+            // Sync typed text values and checkbox/radio checked state into the JS DOM
+            // BEFORE listeners run, as browsers do prior to `input`/`change`.
+            if let DomEventData::Input(input) = &event.data {
+                if is_text_field(_doc, event.target) {
+                    self.dirty_text_inputs.insert(event.target);
+                    if let (Some(&flid), Some(state)) =
+                        (self.reverse_flid.get(&event.target), self.js_state.as_mut())
+                    {
+                        let args = [JsValue::Number(f64::from(flid)), JsValue::String(input.value.clone())];
+                        if let Err(e) = state.call_global("__zippSetValue", &args) {
+                            crate::blog!("[EVENT] passing on what was typed failed: {e}");
+                        }
+                    }
+                } else if is_check_input(_doc, event.target)
+                    && let (Some(&flid), Some(state)) =
+                        (self.reverse_flid.get(&event.target), self.js_state.as_mut())
+                {
+                    let args = [
+                        JsValue::Number(f64::from(flid)),
+                        JsValue::Bool(input.value == "true"),
+                    ];
+                    if let Err(e) = state.call_global("__zippSetChecked", &args) {
+                        crate::blog!("[EVENT] syncing checkbox/radio state failed: {e}");
+                    }
+                }
+            }
+
+            // If blurring a text input that was edited while focused, fire `change` first.
+            if matches!(event.data, DomEventData::Blur(_))
+                && self.dirty_text_inputs.remove(&event.target)
+                && let (Some(&flid), Some(state)) =
+                    (self.reverse_flid.get(&event.target), self.js_state.as_mut())
+            {
+                let change_res = state.call_global(
+                    "__zippDispatchFullEvent",
+                    &[
+                        JsValue::Number(f64::from(flid)),
+                        JsValue::String("change".to_string()),
+                        JsValue::String("{}".to_string()),
+                        JsValue::Bool(true),
+                        JsValue::Bool(false),
+                    ],
+                );
+                if let Ok(JsValue::Number(n)) = change_res
+                    && (n as u32 & 1) != 0
+                {
+                    ran_listener = true;
+                    state.run_microtasks();
+                    print_console(state);
+                }
+            }
 
             let target_entry = chain
                 .iter()
@@ -1473,118 +2072,74 @@ impl EventHandler for JsEventBridge {
             let target_flid = target_entry.map(|(_, flid)| flid).unwrap_or(0);
 
             let bubbles = event.bubbles && !scrolled;
-            let dispatch_chain = if bubbles {
-                chain
-            } else if let Some((idx, _)) = target_entry {
-                &chain[idx..=idx]
-            } else {
-                &chain[..chain.len().min(1)]
-            };
-            let any_node_handler = dispatch_chain.iter().any(|node_id| {
+            // Check ALL ancestors on `chain` even for non-bubbling events (`focus`/`blur`)
+            // so capture-phase listeners on ancestors / document / window (e.g. React) run!
+            let any_node_handler = chain.iter().any(|node_id| {
                 self.handler_map
                     .get(node_id)
                     .is_some_and(|types| types.iter().any(|t| t == event_name))
             });
             let doc_listens = self.live_dom
-                && bubbles
                 && !event_in_chrome
                 && self
                     .doc_event_types
                     .as_ref()
                     .is_none_or(|types| types.contains(event_name));
 
-            if any_node_handler || doc_listens {
+            if !viewport_scroll_handled && ((any_node_handler && target_flid > 0) || doc_listens) {
                 static DEBUG_EVENTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                 let debug_events = *DEBUG_EVENTS.get_or_init(|| std::env::var_os("ZIPP_DEBUG_EVENTS").is_some());
-                let details = event_details(&event.data);
-                if any_node_handler {
-                    for &node_id in dispatch_chain {
-                        if let Some(types) = self.handler_map.get(&node_id)
-                            && types.iter().any(|t| t == event_name)
-                        {
-                            let flid = self.reverse_flid.get(&node_id).copied();
-
-                            if debug_events {
-                                crate::blog!(
-                                    "[EVDBG] {event_name}: handler node={node_id} flid={flid:?} target_flid={target_flid} chain={:?}",
-                                    &chain[..chain.len().min(6)]
-                                );
-                            }
-                            if let (Some(flid), Some(state)) = (flid, &mut self.js_state) {
-                                let dispatched = state.call_global(
-                                    "__zippDispatchEvent",
-                                    &[
-                                        JsValue::Number(f64::from(flid)),
-                                        JsValue::Number(f64::from(target_flid)),
-                                        JsValue::String(event_name.to_string()),
-                                        JsValue::String(details.clone()),
-                                    ],
-                                );
-                                ran_listener = true;
-                                match &dispatched {
-                                    Err(e) => {
-                                        crate::blog!("[EVENT] handler for \"{event_name}\" failed: {e}")
-                                    }
-                                    Ok(JsValue::Number(n)) => {
-                                        let asked = *n as u32;
-                                        if asked & 1 != 0 {
-                                            event_state.prevent_default();
-                                        }
-                                        if asked & 2 != 0 {
-                                            event_state.stop_propagation();
-                                        }
-                                    }
-                                    Ok(_) => {}
-                                }
-                                state.run_microtasks();
-                                print_console(state);
-                            } else {
-                                crate::blog!(
-                                    "[EVENT] Would call JS handler for \"{event_name}\" on node {node_id} (no live state)"
-                                );
-                            }
-                        }
-                        if event_state.propagation_is_stopped() {
-                            break;
-                        }
-                    }
-                }
-
-                if self.live_dom
-                    && bubbles
-                    && !event_state.propagation_is_stopped()
-                    && !event_in_chrome
-                    && (doc_listens || ran_listener)
-                    && let Some(state) = self.js_state.as_mut()
-                {
+                let target_origin = _doc
+                    .inner()
+                    .get_node(event.target)
+                    .map(|n| {
+                        let p = n.absolute_position(0.0, 0.0);
+                        (p.x, p.y)
+                    });
+                let details = event_details_with_flids(&event.data, &self.reverse_flid, target_origin);
+                if let Some(state) = self.js_state.as_mut() {
                     let result = state.call_global(
-                        "__zippDispatchToDocument",
+                        "__zippDispatchFullEvent",
                         &[
                             JsValue::Number(f64::from(target_flid)),
                             JsValue::String(event_name.to_string()),
                             JsValue::String(details),
+                            JsValue::Bool(bubbles),
+                            JsValue::Bool(event.cancelable),
                         ],
                     );
                     match result {
-                        Ok(JsValue::Number(n)) if n as u32 & 1 != 0 => {
-                            if debug_events {
-                                crate::blog!("[EVDBG-DOC] {event_name}: target_flid={target_flid} ret={n}");
+                        Ok(JsValue::Number(n)) => {
+                            let bits = n as u32;
+                            if debug_events && bits != 0 {
+                                crate::blog!(
+                                    "[EVDBG] {event_name}: target_flid={target_flid} bubbles={bubbles} bits={bits}"
+                                );
                             }
-                            if n as u32 & 2 != 0 {
+                            if bits & 1 != 0 {
+                                ran_listener = true;
+                            }
+                            if bits & 2 != 0 {
                                 event_state.prevent_default();
                             }
-                            ran_listener = true;
-                            state.run_microtasks();
-                            print_console(state);
+                            if bits & 4 != 0 {
+                                event_state.stop_propagation();
+                            }
+                            if bits & 1 != 0 {
+                                state.run_microtasks();
+                                print_console(state);
+                            }
                         }
                         Ok(_) => {}
-                        Err(e) => crate::blog!("[EVENT] document handler for \"{event_name}\" failed: {e}"),
+                        Err(e) => crate::blog!("[EVENT] handler for \"{event_name}\" failed: {e}"),
                     }
                 }
             }
-            if ran_listener && event_name == "click" {
+            if ran_listener
+                && matches!(event_name, "click" | "input" | "change" | "submit")
+            {
                 self.settle_after_click();
-            } else if ran_listener && self.dom_changed() {
+            } else if ran_listener && (self.dom_changed() || scrolled) {
                 self.run_due_work();
             } else if ran_listener {
                 self.refresh_next_timer();
@@ -1596,6 +2151,7 @@ impl EventHandler for JsEventBridge {
             let mut doc = _doc.inner_mut();
             self.apply_pending_video_ops(&mut doc);
             self.apply_focus_request(&mut doc);
+            self.apply_pointer_lock_requests(&mut doc);
             self.sync_scrolls(&mut doc);
             // If a passive listener (e.g. rAF-coalesced drag/mousemove) drew to a
             // canvas, queued rAF, or scheduled an earlier timer, wake the paint/task loop.
@@ -1620,11 +2176,32 @@ impl EventHandler for JsEventBridge {
     fn run_tasks(&mut self, doc: &mut BaseDocument) -> Option<Instant> {
         let _ctx = PageContextGuard::enter(&self.page_url, self.fetch_scope, self.is_subdocument);
         let now = Instant::now();
+        let progressive_due = if !self.is_subdocument {
+            self.step_progressive(doc, now)
+        } else {
+            None
+        };
         let mut reset_console_form = false;
         let mut wake_raf_paint = false;
         {
             let _layout = LayoutScope::enter(doc, &self.flid_to_dom, &self.page_url, self.fetch_scope, self.is_subdocument);
             self.refresh_listeners(doc);
+            // Execute any `javascript:` link payloads clicked on the top-level document.
+            if !self.is_subdocument {
+                let js_urls = crate::take_pending_js_urls();
+                if !js_urls.is_empty() {
+                    if let Some(state) = self.js_state.as_mut() {
+                        for code in js_urls {
+                            if let Err(e) = state.run_script(&code) {
+                                crate::blog!("[JS] javascript: URL error: {e}");
+                                crate::console::push(crate::console::Level::Error, e);
+                            }
+                            state.run_microtasks();
+                        }
+                    }
+                    self.run_due_work();
+                }
+            }
             // Deliver any background `window.fetch()` responses that arrived for this document.
             let fetched = self.js_state.as_mut().map_or(0, deliver_async_fetches);
             if fetched > 0 {
@@ -1638,7 +2215,11 @@ impl EventHandler for JsEventBridge {
                 (viewport.window_size.0 as f32 / viewport.scale()).round() as u32,
                 (viewport.window_size.1 as f32 / viewport.scale()).round() as u32,
             );
-            if self.viewport_told.is_some_and(|told| told != size) && size.0 > 0 && size.1 > 0 {
+            if self.js_state.is_some()
+                && self.viewport_told != Some(size)
+                && size.0 > 0
+                && size.1 > 0
+            {
                 if let Some(state) = self.js_state.as_mut() {
                     let args = [JsValue::Number(size.0 as f64), JsValue::Number(size.1 as f64)];
                     if let Err(e) = state.call_global("__zippViewportResized", &args) {
@@ -1648,7 +2229,15 @@ impl EventHandler for JsEventBridge {
                 }
                 self.run_due_work();
             }
-            self.viewport_told = Some(size);
+            if self.js_state.is_some() {
+                self.viewport_told = Some(size);
+            }
+            // Catch any viewport scroll offset change (wheel, keyboard, anchor
+            // jump, resize clamping) so `IntersectionObserver` and `scroll`
+            // listeners always stay in sync with the visible viewport.
+            if self.sync_viewport_scroll(doc) {
+                self.run_due_work();
+            }
             // What this document's own workers sent (top-level page OR embedded
             // iframe): scoped by `fetch_scope` so parents and iframes never steal
             // each other's worker replies.
@@ -1773,12 +2362,14 @@ impl EventHandler for JsEventBridge {
         }
         self.apply_pending_video_ops(doc);
         self.apply_focus_request(doc);
+        self.apply_pointer_lock_requests(doc);
         self.sync_scrolls(doc);
         self.sync_head_extras(doc);
         self.sync_location_url(doc);
         if self.iframes_dirty {
             self.iframes_dirty = false;
             crate::sync_iframes(doc, &self.page_url, self.iframe_depth);
+            self.refresh_iframe_flids(doc);
         }
         let video_due = self.sync_videos(doc, now);
         let fetch_due = crate::async_fetch::has_pending(self.fetch_scope)
@@ -1797,10 +2388,17 @@ impl EventHandler for JsEventBridge {
             }
         }
         let console_due = self.refresh_console(doc, now, false);
-        [self.next_timer, console_due, video_due, fetch_due, self.console_copied_until]
-            .into_iter()
-            .flatten()
-            .min()
+        [
+            progressive_due,
+            self.next_timer,
+            console_due,
+            video_due,
+            fetch_due,
+            self.console_copied_until,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     fn take_pending_rerender(&mut self) -> Option<String> {
@@ -1809,8 +2407,24 @@ impl EventHandler for JsEventBridge {
 
     fn take_pending_patches(&mut self) -> Vec<zipp_dom::DomPatch> {
         let patches = std::mem::take(&mut self.pending_patches);
-        if !patches.is_empty() {
+        if !self.iframes_dirty
+            && patches.iter().any(|p| match p {
+                zipp_dom::DomPatch::Children { html, .. } => {
+                    html.as_bytes()
+                        .windows(7)
+                        .any(|w| w.eq_ignore_ascii_case(b"<iframe"))
+                        || !self.iframe_flids.is_empty()
+                }
+                zipp_dom::DomPatch::Attributes { flid, attrs } => {
+                    self.iframe_flids.contains(flid)
+                        || attrs.iter().any(|(k, _)| {
+                            k.eq_ignore_ascii_case("src") || k.eq_ignore_ascii_case("srcdoc")
+                        })
+                }
+            })
+        {
             self.iframes_dirty = true;
+            crate::worker::wake();
         }
         patches
     }
@@ -1853,9 +2467,9 @@ impl EventHandler for JsEventBridge {
         self.live_dom = true;
         // Its scroll containers are new nodes: find them again.
         self.scrollers = None;
-        // The canvases are new nodes now: give them back the frames they showed.
-        crate::reapply_canvas_frames(doc, self.fetch_scope);
+        // Build the flid map once and reuse it for canvas restoration and listeners.
         let flid_map = build_flid_map(doc);
+        crate::reapply_canvas_frames_with_flids(doc, self.fetch_scope, &flid_map);
         let event_map_json = self
             .js_state
             .as_mut()
@@ -1882,6 +2496,20 @@ impl EventHandler for JsEventBridge {
         {
             doc.set_focus_to(node);
         }
+        if let Some(flid) = self.pending_pointer_lock.take()
+            && let Some(&node) = flid_map.get(&flid)
+        {
+            doc.set_pointer_lock(Some(node));
+            if doc.get_node(node).is_some_and(|n| n.is_focussable()) {
+                doc.set_focus_to(node);
+            } else if doc.get_focussed_node_id().is_some() {
+                doc.clear_focus();
+            }
+            if !doc.shell_provider.set_pointer_lock(true) {
+                doc.set_pointer_lock(None);
+                self.notify_pointer_lock_lost(true);
+            }
+        }
         self.flid_to_dom = Arc::new(flid_map);
         self.video_nodes = None;
         update_layout_flids(&self.flid_to_dom);
@@ -1891,6 +2519,26 @@ impl EventHandler for JsEventBridge {
         self.sync_location_url(doc);
         self.iframes_dirty = false;
         crate::sync_iframes(doc, &self.page_url, self.iframe_depth);
+        self.refresh_iframe_flids(doc);
+        if let Some(state) = self.js_state.as_mut() {
+            let _layout = LayoutScope::enter(doc, &self.flid_to_dom, &self.page_url, self.fetch_scope, self.is_subdocument);
+            let _ = state.call_global("__zippOnLayoutUpdated", &[]);
+            state.run_microtasks();
+            print_console(state);
+        }
+    }
+}
+
+impl JsEventBridge {
+    fn refresh_iframe_flids(&mut self, doc: &BaseDocument) {
+        self.iframe_flids.clear();
+        if let Ok(ids) = doc.query_selector_all("iframe") {
+            for id in ids {
+                if let Some(&flid) = self.reverse_flid.get(&id) {
+                    self.iframe_flids.insert(flid);
+                }
+            }
+        }
     }
 }
 
@@ -2169,7 +2817,28 @@ pub(crate) fn layout_rect(nid: &str) -> String {
         };
         let (x, y, w, h) = node.transformed_border_rect();
         let scroll = doc.viewport_scroll();
-        format!("[{},{},{},{}]", x - scroll.x, y - scroll.y, w, h)
+        let root_id = doc.try_root_element().map(|r| r.id);
+        let vp_size = doc.viewport();
+        let vp_dims = (
+            vp_size.window_size.0 as f64 / vp_size.scale_f64(),
+            vp_size.window_size.1 as f64 / vp_size.scale_f64(),
+        );
+        let mut is_fixed = false;
+        let mut sticky_dx = 0.0;
+        let mut sticky_dy = 0.0;
+        let mut cur = Some(node);
+        while let Some(n) = cur {
+            if root_id.is_some_and(|rid| n.is_viewport_fixed(rid)) {
+                is_fixed = true;
+            }
+            let (sdx, sdy) = n.sticky_offset(scroll, vp_dims);
+            sticky_dx += sdx;
+            sticky_dy += sdy;
+            cur = n.layout_parent.get().and_then(|pid| doc.get_node(pid));
+        }
+        let sx = if is_fixed { 0.0 } else { scroll.x };
+        let sy = if is_fixed { 0.0 } else { scroll.y };
+        format!("[{},{},{},{}]", x + sticky_dx - sx, y + sticky_dy - sy, w, h)
     })
 }
 
@@ -2187,8 +2856,11 @@ pub(crate) fn layout_hit(x: &str, y: &str) -> String {
         }
         // SAFETY: as in `layout_rect`.
         let doc = unsafe { &*ptr };
+        let scroll = doc.viewport_scroll();
         let flid = LocalName::from("data-flid");
-        let mut at = doc.hit(x, y).map(|hit| hit.node_id);
+        let mut at = doc
+            .hit(x + scroll.x as f32, y + scroll.y as f32)
+            .map(|hit| hit.node_id);
         while let Some(node) = at.and_then(|id| doc.get_node(id)) {
             if let Some(val) = node.attr(flid.clone()) {
                 return val.to_string();
@@ -2258,6 +2930,19 @@ fn is_text_field(doc: &dyn Document, node: usize) -> bool {
         .is_some_and(|el| el.text_input_data().is_some())
 }
 
+/// Whether `node` is an `<input type=checkbox>` or `<input type=radio>`.
+fn is_check_input(doc: &dyn Document, node: usize) -> bool {
+    doc.inner()
+        .get_node(node)
+        .and_then(|n| n.element_data())
+        .is_some_and(|el| {
+            &*el.name.local == "input"
+                && el.attr(LocalName::from("type")).is_some_and(|t| {
+                    t.eq_ignore_ascii_case("checkbox") || t.eq_ignore_ascii_case("radio")
+                })
+        })
+}
+
 /// Whether `node` is an `<input type=file>`.
 fn is_file_input(doc: &dyn Document, node: usize) -> bool {
     doc.inner()
@@ -2312,6 +2997,18 @@ fn find_chrome_element(doc: &BaseDocument, want_id: &str) -> Option<usize> {
     None
 }
 
+/// Whether `node_id` sits inside the browser's mounted toolbar or console rather than the page.
+fn node_in_chrome(doc: &BaseDocument, node_id: usize) -> bool {
+    let chrome = mounted_chrome_node(doc, "__zipp_chrome");
+    let console = mounted_chrome_node(doc, "__zipp_console");
+    if chrome.is_none() && console.is_none() {
+        return false;
+    }
+    doc.node_chain(node_id)
+        .iter()
+        .any(|&id| Some(id) == chrome || Some(id) == console)
+}
+
 /// Whether an event happened in the browser's mounted toolbar or console rather than the page.
 fn in_chrome(doc: &dyn Document, chain: &[usize]) -> bool {
     let doc = doc.inner();
@@ -2331,9 +3028,13 @@ fn finite_f64(v: f64) -> f64 {
 }
 
 /// What a listener reads off an event besides its type and target, as a JSON
-/// object for `__zippDispatchEvent`: where the pointer is, its buttons, the
-/// modifier keys, how far the wheel turned, which key.
-fn event_details(data: &DomEventData) -> String {
+/// object for `__zippDispatchFullEvent`: where the pointer is, its buttons, the
+/// modifier keys, how far the wheel turned, which key, or form submitter flid.
+fn event_details_with_flids(
+    data: &DomEventData,
+    reverse_flid: &HashMap<usize, u32>,
+    target_origin: Option<(f32, f32)>,
+) -> String {
     use keyboard_types::{Location, Modifiers};
     use std::fmt::Write;
     let mut out = String::from("{");
@@ -2344,9 +3045,13 @@ fn event_details(data: &DomEventData) -> String {
         let py = finite_f32(c.page_y);
         let sx = finite_f32(c.screen_x);
         let sy = finite_f32(c.screen_y);
+        let (ox, oy) = match target_origin {
+            Some((tx, ty)) => (finite_f32(px - tx), finite_f32(py - ty)),
+            None => (cx, cy),
+        };
         let _ = write!(
             out,
-            "\"clientX\":{cx},\"clientY\":{cy},\"x\":{cx},\"y\":{cy},\"pageX\":{px},\"pageY\":{py},\"screenX\":{sx},\"screenY\":{sy},"
+            "\"clientX\":{cx},\"clientY\":{cy},\"x\":{cx},\"y\":{cy},\"pageX\":{px},\"pageY\":{py},\"screenX\":{sx},\"screenY\":{sy},\"offsetX\":{ox},\"offsetY\":{oy},"
         );
     };
     let mods = |out: &mut String, m: &Modifiers| {
@@ -2384,9 +3089,11 @@ fn event_details(data: &DomEventData) -> String {
                 PointerId::Pen => (2, "pen"),
                 PointerId::Finger(n) => (n.saturating_add(3), "touch"),
             };
+            let mx = finite_f32(p.movement_x);
+            let my = finite_f32(p.movement_y);
             let _ = write!(
                 out,
-                "\"button\":{},\"buttons\":{},\"pointerId\":{id},\"pointerType\":\"{kind}\",\"isPrimary\":{},\"pressure\":{}",
+                "\"movementX\":{mx},\"movementY\":{my},\"button\":{},\"buttons\":{},\"pointerId\":{id},\"pointerType\":\"{kind}\",\"isPrimary\":{},\"pressure\":{}",
                 p.button as u8,
                 p.buttons.bits(),
                 p.is_primary,
@@ -2396,9 +3103,6 @@ fn event_details(data: &DomEventData) -> String {
         DomEventData::Wheel(w) => {
             coords(&mut out, &w.coords);
             mods(&mut out, &w.mods);
-            // The OS turns the wheel away from you as positive; the DOM calls
-            // that scrolling up, a negative delta, and Chrome counts a notch
-            // as 100 pixels.
             let (dx, dy) = match w.delta {
                 WheelDelta::Lines(x, y) => (finite_f64(-x * 100.0), finite_f64(-y * 100.0)),
                 WheelDelta::Pixels(x, y) => (finite_f64(-x), finite_f64(-y)),
@@ -2415,11 +3119,19 @@ fn event_details(data: &DomEventData) -> String {
             };
             let key = serde_json::Value::String(k.key.to_string());
             let code = serde_json::Value::String(k.code.to_string());
+            let kc = legacy_key_code(k.code, &k.key);
             let _ = write!(
                 out,
-                "\"key\":{key},\"code\":{code},\"location\":{location},\"repeat\":{},\"isComposing\":{}",
+                "\"key\":{key},\"code\":{code},\"keyCode\":{kc},\"which\":{kc},\"location\":{location},\"repeat\":{},\"isComposing\":{}",
                 k.is_auto_repeating, k.is_composing
             );
+        }
+        DomEventData::Submit(s) => {
+            if let Some(sub_id) = s.submitter
+                && let Some(&sub_flid) = reverse_flid.get(&sub_id)
+            {
+                let _ = write!(out, "\"submitterFlid\":{sub_flid}");
+            }
         }
         _ => {}
     }
@@ -2428,6 +3140,123 @@ fn event_details(data: &DomEventData) -> String {
     }
     out.push('}');
     out
+}
+
+/// Standard legacy `KeyboardEvent.keyCode` / `which` mapping for browser games
+/// and libraries that still check numeric key codes alongside `key` / `code`.
+fn legacy_key_code(code: keyboard_types::Code, key: &keyboard_types::Key) -> u32 {
+    use keyboard_types::{Code, Key};
+    match code {
+        Code::Backspace => 8,
+        Code::Tab => 9,
+        Code::Enter | Code::NumpadEnter => 13,
+        Code::ShiftLeft | Code::ShiftRight => 16,
+        Code::ControlLeft | Code::ControlRight => 17,
+        Code::AltLeft | Code::AltRight => 18,
+        Code::Pause => 19,
+        Code::CapsLock => 20,
+        Code::Escape => 27,
+        Code::Space => 32,
+        Code::PageUp => 33,
+        Code::PageDown => 34,
+        Code::End => 35,
+        Code::Home => 36,
+        Code::ArrowLeft => 37,
+        Code::ArrowUp => 38,
+        Code::ArrowRight => 39,
+        Code::ArrowDown => 40,
+        Code::Insert => 45,
+        Code::Delete => 46,
+        Code::Digit0 => 48,
+        Code::Digit1 => 49,
+        Code::Digit2 => 50,
+        Code::Digit3 => 51,
+        Code::Digit4 => 52,
+        Code::Digit5 => 53,
+        Code::Digit6 => 54,
+        Code::Digit7 => 55,
+        Code::Digit8 => 56,
+        Code::Digit9 => 57,
+        Code::KeyA => 65,
+        Code::KeyB => 66,
+        Code::KeyC => 67,
+        Code::KeyD => 68,
+        Code::KeyE => 69,
+        Code::KeyF => 70,
+        Code::KeyG => 71,
+        Code::KeyH => 72,
+        Code::KeyI => 73,
+        Code::KeyJ => 74,
+        Code::KeyK => 75,
+        Code::KeyL => 76,
+        Code::KeyM => 77,
+        Code::KeyN => 78,
+        Code::KeyO => 79,
+        Code::KeyP => 80,
+        Code::KeyQ => 81,
+        Code::KeyR => 82,
+        Code::KeyS => 83,
+        Code::KeyT => 84,
+        Code::KeyU => 85,
+        Code::KeyV => 86,
+        Code::KeyW => 87,
+        Code::KeyX => 88,
+        Code::KeyY => 89,
+        Code::KeyZ => 90,
+        Code::MetaLeft => 91,
+        Code::MetaRight => 92,
+        Code::ContextMenu => 93,
+        Code::Numpad0 => 96,
+        Code::Numpad1 => 97,
+        Code::Numpad2 => 98,
+        Code::Numpad3 => 99,
+        Code::Numpad4 => 100,
+        Code::Numpad5 => 101,
+        Code::Numpad6 => 102,
+        Code::Numpad7 => 103,
+        Code::Numpad8 => 104,
+        Code::Numpad9 => 105,
+        Code::NumpadMultiply => 106,
+        Code::NumpadAdd => 107,
+        Code::NumpadSubtract => 109,
+        Code::NumpadDecimal => 110,
+        Code::NumpadDivide => 111,
+        Code::F1 => 112,
+        Code::F2 => 113,
+        Code::F3 => 114,
+        Code::F4 => 115,
+        Code::F5 => 116,
+        Code::F6 => 117,
+        Code::F7 => 118,
+        Code::F8 => 119,
+        Code::F9 => 120,
+        Code::F10 => 121,
+        Code::F11 => 122,
+        Code::F12 => 123,
+        Code::Semicolon => 186,
+        Code::Equal => 187,
+        Code::Comma => 188,
+        Code::Minus => 189,
+        Code::Period => 190,
+        Code::Slash => 191,
+        Code::Backquote => 192,
+        Code::BracketLeft => 219,
+        Code::Backslash => 220,
+        Code::BracketRight => 221,
+        Code::Quote => 222,
+        _ => match key {
+            Key::Character(s) => s
+                .chars()
+                .next()
+                .filter(|c| c.is_ascii())
+                .map_or(0, |c| c.to_ascii_uppercase() as u32),
+            Key::Enter => 13,
+            Key::Escape => 27,
+            Key::Tab => 9,
+            Key::Backspace => 8,
+            _ => 0,
+        },
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2563,5 +3392,320 @@ mod tests {
         assert!(!bridge.has_js_state());
         assert_eq!(bridge.event_types_for(50), Some(vec!["click".to_string()].as_slice()));
         assert_eq!(bridge.event_types_for(999), None);
+    }
+
+    #[test]
+    fn unfocused_keyboard_and_pointer_lock_dispatch_end_to_end() {
+        use keyboard_types::{Code, Key, Location, Modifiers};
+        use zipp_dom::Document;
+        use zipp_dom::traits_src::events::{
+            KeyEvent, KeyState, MouseEventButton, MouseEventButtons, PointerCoords,
+            PointerDetails, PointerEvent, PointerId, UiEvent,
+        };
+
+        let html = r#"<!doctype html><html><head><style>
+            body { margin: 0; }
+            #game { display: block; width: 400px; height: 300px; }
+        </style></head><body>
+            <canvas id="game" width="400" height="300"></canvas>
+            <div id="out"></div>
+            <script>
+                var log = [];
+                function push(s) {
+                    log.push(s);
+                    document.getElementById("out").textContent = log.join("|");
+                }
+                window.addEventListener("keydown", function (e) {
+                    push("kd:" + e.key + ":" + e.code);
+                });
+                window.addEventListener("keyup", function (e) {
+                    push("ku:" + e.key);
+                });
+                window.addEventListener("blur", function () {
+                    push("blur");
+                });
+                document.addEventListener("pointerlockchange", function () {
+                    push("plc:" + (document.pointerLockElement ? document.pointerLockElement.id : "null"));
+                });
+                document.addEventListener("mousemove", function (e) {
+                    if (e.movementX || e.movementY) {
+                        push("mm:" + e.movementX + "," + e.movementY);
+                    }
+                });
+                var c = document.getElementById("game");
+                c.addEventListener("pointerdown", function (e) {
+                    e.preventDefault();
+                    c.requestPointerLock();
+                });
+            </script>
+        </body></html>"#;
+
+        let (rendered, event_map, js_state) =
+            crate::render_page("https://game.example/", html, (800, 600), None);
+        let event_map = event_map.unwrap_or_default();
+        let mut doc = crate::build_document(
+            &rendered,
+            zipp_dom::DocumentConfig {
+                html_parser_provider: Some(Arc::new(crate::HtmlProvider) as _),
+                viewport: Some(zipp_dom::traits_src::shell::Viewport::new(
+                    800,
+                    600,
+                    1.0,
+                    zipp_dom::traits_src::shell::ColorScheme::Dark,
+                )),
+                ..Default::default()
+            },
+        );
+        doc.resolve(0.0);
+
+        let flid_map = build_flid_map(doc.as_ref());
+        let bridge = JsEventBridge::new(flid_map, &event_map, js_state, "https://game.example/");
+        doc.set_event_handler(Box::new(bridge));
+        doc.as_mut().clear_focus();
+
+        // 1. KeyDown/KeyUp while NOTHING is focused (`target` falls back to `<html>` with flid 0)
+        // must still reach `window.addEventListener("keydown"/"keyup")`!
+        doc.handle_ui_event(UiEvent::KeyDown(KeyEvent {
+            key: Key::Character("w".into()),
+            code: Code::KeyW,
+            modifiers: Modifiers::empty(),
+            location: Location::Standard,
+            is_auto_repeating: false,
+            is_composing: false,
+            state: KeyState::Pressed,
+            text: Some("w".into()),
+        }));
+        doc.handle_ui_event(UiEvent::KeyUp(KeyEvent {
+            key: Key::Character("w".into()),
+            code: Code::KeyW,
+            modifiers: Modifiers::empty(),
+            location: Location::Standard,
+            is_auto_repeating: false,
+            is_composing: false,
+            state: KeyState::Released,
+            text: None,
+        }));
+
+        // 2. Focus browser chrome first (if mounted), then click `#game` whose
+        // `pointerdown` calls `e.preventDefault()` and `requestPointerLock()`.
+        // Chrome focus must be cleared and `#game` must enter pointer lock.
+        let addr_id = doc.as_ref().query_selector("#__zipp_url_input").ok().flatten();
+        if let Some(addr) = addr_id {
+            doc.as_mut().set_focus_to(addr);
+            assert_eq!(doc.as_ref().get_focussed_node_id(), Some(addr));
+        }
+        let canvas_id = doc.as_ref().query_selector("#game").unwrap().unwrap();
+        let canvas_pos = doc.as_ref().get_node(canvas_id).unwrap().absolute_position(0.0, 0.0);
+        let cx = canvas_pos.x + 100.0;
+        let cy = canvas_pos.y + 100.0;
+        let mk_ptr = |x: f32, y: f32, mx: f32, my: f32| PointerEvent {
+            id: PointerId::Mouse,
+            is_primary: true,
+            coords: PointerCoords {
+                page_x: x,
+                page_y: y,
+                screen_x: x,
+                screen_y: y,
+                client_x: x,
+                client_y: y,
+            },
+            button: MouseEventButton::Main,
+            buttons: MouseEventButtons::Primary,
+            mods: Modifiers::empty(),
+            details: PointerDetails::default(),
+            movement_x: mx,
+            movement_y: my,
+        };
+        doc.handle_ui_event(UiEvent::PointerMove(mk_ptr(cx, cy, 0.0, 0.0)));
+        doc.handle_ui_event(UiEvent::PointerDown(mk_ptr(cx, cy, 0.0, 0.0)));
+        doc.handle_ui_event(UiEvent::PointerUp(mk_ptr(cx, cy, 0.0, 0.0)));
+        if let Some(addr) = addr_id {
+            assert_ne!(
+                doc.as_ref().get_focussed_node_id(),
+                Some(addr),
+                "clicking #game must blur browser address bar even when pointerdown calls preventDefault()"
+            );
+        }
+        let canvas_id = doc.as_ref().query_selector("#game").unwrap().unwrap();
+        assert_eq!(
+            doc.as_ref().pointer_lock_node_id(),
+            Some(canvas_id),
+            "requestPointerLock inside pointerdown must lock #game on BaseDocument"
+        );
+
+        // 3. Raw relative mouse motion delivers real `movementX`/`movementY` to JS,
+        // and keyboard movement keys continue reaching JS while pointer-locked.
+        doc.handle_ui_event(UiEvent::PointerMove(mk_ptr(cx, cy, 18.5, -7.25)));
+        doc.handle_ui_event(UiEvent::KeyDown(KeyEvent {
+            key: Key::Character("d".into()),
+            code: Code::KeyD,
+            modifiers: Modifiers::empty(),
+            location: Location::Standard,
+            is_auto_repeating: false,
+            is_composing: false,
+            state: KeyState::Pressed,
+            text: Some("d".into()),
+        }));
+
+        // 4. Escape (`PointerLockLost`) + Alt-Tab (`WindowBlur`) unlock and clear keys.
+        doc.handle_ui_event(UiEvent::PointerLockLost);
+        assert_eq!(doc.as_ref().pointer_lock_node_id(), None);
+        doc.handle_ui_event(UiEvent::WindowBlur);
+
+        let out_id = doc.as_ref().query_selector("#out").unwrap().unwrap();
+        let text = doc.as_ref().get_node(out_id).unwrap().text_content();
+        assert_eq!(
+            text,
+            "kd:w:KeyW|ku:w|plc:game|mm:18.5,-7.25|kd:d:KeyD|plc:null|blur",
+            "expected all unfocused keys, pointer lock changes, movementX/Y, and blur to reach JS"
+        );
+    }
+
+    #[test]
+    fn viewport_scroll_triggers_intersection_observer_and_react_commit() {
+        use zipp_dom::{
+            Document,
+            traits_src::{
+                events::{MouseEventButtons, PointerCoords, UiEvent, WheelDelta, WheelEvent},
+                shell::{ColorScheme, Viewport},
+            },
+        };
+
+        let html = r#"<!doctype html><html><head><style>
+            html, body { margin: 0; padding: 0; }
+            #hero { height: 1800px; }
+            #below { height: 400px; opacity: 0; }
+            #below.is-visible { opacity: 1; }
+        </style></head><body>
+            <div id="root"></div>
+            <script>
+                var root = document.getElementById("root");
+                var hero = document.createElement("div");
+                hero.id = "hero";
+                hero.textContent = "Top";
+                var below = document.createElement("section");
+                below.id = "below";
+                below.className = "reveal";
+                below.textContent = "Below fold";
+                var status = document.createElement("div");
+                status.id = "status";
+                root.appendChild(hero);
+                root.appendChild(below);
+                root.appendChild(status);
+                var scrollHits = [];
+                window.addEventListener("scroll", function () {
+                    scrollHits.push(Math.round(window.scrollY));
+                    status.textContent = "sy:" + scrollHits.join(",");
+                });
+                // Simulate React 18's MessageChannel commit triggered from IntersectionObserver
+                // after the page has already been laid out (just like progressive load).
+                window.__startObserver = function () {
+                    var mc = new MessageChannel();
+                    var pendingReveal = false;
+                    mc.port1.onmessage = function () {
+                        if (pendingReveal) {
+                            pendingReveal = false;
+                            below.classList.add("is-visible");
+                        }
+                    };
+                    var io = new IntersectionObserver(function (entries) {
+                        for (var i = 0; i < entries.length; i++) {
+                            if (entries[i].isIntersecting) {
+                                pendingReveal = true;
+                                mc.port2.postMessage(null);
+                            }
+                        }
+                    }, { threshold: 0.1 });
+                    io.observe(below);
+                };
+            </script>
+        </body></html>"#;
+
+        let url = "https://example.test/scroll-reveal";
+        let (rendered, event_map, js_state) = crate::render_page(url, html, (1280, 800), None);
+        let event_map = event_map.unwrap_or_default();
+        let mut doc = crate::build_document(
+            &rendered,
+            zipp_dom::DocumentConfig {
+                html_parser_provider: Some(Arc::new(crate::HtmlProvider) as _),
+                viewport: Some(Viewport::new(1280, 800, 1.0, ColorScheme::Dark)),
+                ..Default::default()
+            },
+        );
+        doc.resolve(0.0);
+
+        let flid_map = build_flid_map(doc.as_ref());
+        let mut bridge = JsEventBridge::new(flid_map, &event_map, js_state, url);
+        // Register the IntersectionObserver AFTER initial layout (matching
+        // progressive load on React SPAs like lance.name and softn.com).
+        {
+            let _layout = LayoutScope::enter(
+                doc.as_ref(),
+                &bridge.flid_to_dom,
+                &bridge.page_url,
+                bridge.fetch_scope,
+                bridge.is_subdocument,
+            );
+            if let Some(st) = bridge.js_state.as_mut() {
+                let _ = st.call_global("__startObserver", &[]);
+                st.run_microtasks();
+            }
+        }
+        doc.set_event_handler(Box::new(bridge));
+        doc.run_tasks();
+        doc.resolve(0.0);
+
+        // Before scrolling: #below sits at y=1800 in an 800px viewport -> NOT visible yet.
+        let below_id = doc.as_ref().query_selector("#below").unwrap().unwrap();
+        let cls_before = doc
+            .as_ref()
+            .get_node(below_id)
+            .and_then(|n| n.attr(LocalName::from("class")))
+            .unwrap_or("")
+            .to_string();
+        assert!(
+            !cls_before.contains("is-visible"),
+            "#below should start hidden before scrolling, got class={cls_before:?}"
+        );
+
+        // Mouse wheel scroll down 1300px brings #below (y=1800..2200 -> 500..900) into view.
+        doc.handle_ui_event(UiEvent::Wheel(WheelEvent {
+            delta: WheelDelta::Pixels(0.0, -1300.0),
+            coords: PointerCoords {
+                page_x: 400.0,
+                page_y: 400.0,
+                screen_x: 400.0,
+                screen_y: 400.0,
+                client_x: 400.0,
+                client_y: 400.0,
+            },
+            buttons: MouseEventButtons::None,
+            mods: Default::default(),
+        }));
+        doc.run_tasks();
+        doc.resolve(0.0);
+
+        assert!(
+            (doc.as_ref().viewport_scroll().y - 1300.0).abs() < 1.0,
+            "viewport should scroll to 1300px, got {}",
+            doc.as_ref().viewport_scroll().y
+        );
+        let below_id = doc.as_ref().query_selector("#below").unwrap().unwrap();
+        let cls_after = doc
+            .as_ref()
+            .get_node(below_id)
+            .and_then(|n| n.attr(LocalName::from("class")))
+            .unwrap_or("")
+            .to_string();
+        assert!(
+            cls_after.contains("is-visible"),
+            "scrolling down must trigger IntersectionObserver + React MessageChannel commit to add is-visible, got class={cls_after:?}"
+        );
+        let status_id = doc.as_ref().query_selector("#status").unwrap().unwrap();
+        let status_text = doc.as_ref().get_node(status_id).unwrap().text_content();
+        assert_eq!(
+            status_text, "sy:1300",
+            "window scroll event must fire with updated window.scrollY=1300"
+        );
     }
 }

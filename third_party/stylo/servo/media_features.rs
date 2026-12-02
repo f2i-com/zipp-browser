@@ -175,13 +175,13 @@ pub static MEDIA_FEATURES: LazyLock<Vec<QueryFeatureDescription>> = LazyLock::ne
         ),
         // The deprecated device-* features: the viewport is all the screen
         // this browser reports.
-        feature!(Atom::from("device-width"), AllowsRanges::Yes, Evaluator::Length(eval_width), FeatureFlags::empty(),),
-        feature!(Atom::from("device-height"), AllowsRanges::Yes, Evaluator::Length(eval_height), FeatureFlags::empty(),),
+        feature!(Atom::from("device-width"), AllowsRanges::Yes, Evaluator::Length(eval_width), FeatureFlags::VIEWPORT_DEPENDENT,),
+        feature!(Atom::from("device-height"), AllowsRanges::Yes, Evaluator::Length(eval_height), FeatureFlags::VIEWPORT_DEPENDENT,),
         feature!(
             Atom::from("device-aspect-ratio"),
             AllowsRanges::Yes,
             Evaluator::NumberRatio(eval_aspect_ratio),
-            FeatureFlags::empty(),
+            FeatureFlags::VIEWPORT_DEPENDENT,
         ),
         feature!(Atom::from("scan"), AllowsRanges::No, keyword_evaluator!(eval_scan, Scan), FeatureFlags::empty(),),
         feature!(Atom::from("resolution"), AllowsRanges::Yes, Evaluator::Resolution(eval_resolution), FeatureFlags::empty(),),

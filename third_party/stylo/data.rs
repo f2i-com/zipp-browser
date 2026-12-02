@@ -112,6 +112,9 @@ impl fmt::Debug for EagerPseudoArray {
 
 // Can't use [None; EAGER_PSEUDO_COUNT] here because it complains
 // about Copy not being implemented for our Arc type.
+#[cfg(feature = "servo")]
+const EMPTY_PSEUDO_ARRAY: &'static EagerPseudoArrayInner = &[None, None, None, None, None];
+#[cfg(feature = "gecko")]
 const EMPTY_PSEUDO_ARRAY: &'static EagerPseudoArrayInner = &[None, None, None, None];
 
 impl EagerPseudoStyles {
@@ -395,6 +398,10 @@ impl ElementData {
         );
 
         if !element.has_snapshot() || element.handled_snapshot() {
+            return InvalidationResult::empty();
+        }
+        if !self.has_styles() {
+            unsafe { element.set_handled_snapshot() }
             return InvalidationResult::empty();
         }
 

@@ -104,12 +104,21 @@ impl BaseDocument {
             self.resolve_deferred_tasks();
         }
 
-        // Merge stylo into taffy (always needed to sync paint properties like background-image)
-        self.flush_styles_to_layout(root_node_id);
+        // Merge stylo into taffy (skip completely on no-op incremental resolves).
+        #[cfg(feature = "incremental")]
+        let needs_flush = needs_layout || !accumulated_damage.is_empty();
+        #[cfg(not(feature = "incremental"))]
+        let needs_flush = true;
+
+        if needs_flush {
+            self.flush_styles_to_layout(root_node_id);
+        }
 
         if needs_layout {
-            // Resolve layout
+            // Resolve layout (also updates hoisted stacking-context positions)
             self.resolve_layout();
+        } else if needs_flush && !self.hoisted_stacking_roots.is_empty() {
+            self.place_hoisted_boxes();
         }
 
         pass += 1;
@@ -278,8 +287,57 @@ impl BaseDocument {
                 // leaked a few MB a second (7GB after a few minutes on
                 // lance.name). Freeing first also lets the new wrappers reuse
                 // the same slots.
+                //
+                // Any non-wrapper child previously adopted into this containing
+                // block's `layout_children` from a deeper DOM descendant (e.g.
+                // `position: fixed` / `position: absolute` elements reparented
+                // here by `reparent_out_of_flow_children`) was removed from its
+                // DOM parent's cached `layout_children` on an earlier pass.
+                // Before we replace `node_id`'s `layout_children`, mark the DOM
+                // ancestor chain from each adopted child back up to `node_id`
+                // with `CONSTRUCT_BOX` so its DOM parent re-collects it and
+                // `reparent_out_of_flow_children` re-attaches it cleanly to its
+                // current containing block instead of dropping it on the floor.
                 let old_children = doc.nodes[node_id].layout_children.borrow_mut().take();
                 if let Some(old_children) = old_children {
+                    let mut ancestors_to_recollect = Vec::new();
+                    for &cid in &old_children {
+                        let Some(child) = doc.nodes.get(cid) else {
+                            continue;
+                        };
+                        if !child.flags.is_in_document() {
+                            continue;
+                        }
+                        let is_pseudo = child
+                            .parent
+                            .and_then(|p| doc.nodes.get(p))
+                            .is_some_and(|owner| {
+                                owner.before == Some(cid) || owner.after == Some(cid)
+                            });
+                        if child.is_anonymous() && !is_pseudo {
+                            continue;
+                        }
+                        if child.parent == Some(node_id) {
+                            continue;
+                        }
+                        let mut chain = Vec::new();
+                        let mut cur = child.parent;
+                        let mut reached = false;
+                        while let Some(p) = cur {
+                            if p == node_id {
+                                reached = true;
+                                break;
+                            }
+                            chain.push(p);
+                            cur = doc.nodes.get(p).and_then(|n| n.parent);
+                        }
+                        if reached {
+                            ancestors_to_recollect.extend(chain);
+                        }
+                    }
+                    for anc in ancestors_to_recollect {
+                        doc.nodes[anc].insert_damage(CONSTRUCT_BOX);
+                    }
                     free_anonymous_wrappers(doc, old_children);
                 }
 
@@ -413,8 +471,11 @@ impl BaseDocument {
         };
 
         let root_element_id = taffy::NodeId::from(self.root_element().id);
+        let vp_w = size.width.to_f32_px();
+        let vp_h = size.height.to_f32_px();
 
         taffy::compute_root_layout(self, root_element_id, available_space);
+        self.layout_viewport_fixed_children(usize::from(root_element_id), vp_w, vp_h);
         taffy::round_layout(self, root_element_id);
 
         // Content sizes are only correct now, so this is the one place a scroll
@@ -447,7 +508,6 @@ impl BaseDocument {
             else {
                 continue;
             };
-            context.children.retain(|h| self.nodes.contains(h.node_id));
             for hoisted in context.children.iter_mut() {
                 let mut position = taffy::Point::ZERO;
                 let mut ancestor = self.nodes.get(hoisted.node_id).and_then(|n| n.layout_parent.get());
@@ -485,6 +545,46 @@ impl BaseDocument {
         // And the document scroller, now that the root's content size is fresh.
         self.scroll_viewport_by(0.0, 0.0);
     }
+
+    /// Re-lay out `position: fixed` elements attached to the root element
+    /// against the initial containing block (the viewport), not `<html>`'s full
+    /// document height. Without this, `bottom: 0`, `height: 100%`, and `inset: 0`
+    /// on fixed headers/sidebars/modals resolved against the scrolled page
+    /// height instead of the viewport.
+    fn layout_viewport_fixed_children(&mut self, root_element_id: usize, vp_w: f32, vp_h: f32) {
+        let fixed_children: Vec<usize> = self.nodes[root_element_id]
+            .layout_children
+            .borrow()
+            .as_ref()
+            .map(|children| {
+                children
+                    .iter()
+                    .copied()
+                    .filter(|&cid| {
+                        self.nodes.get(cid).is_some_and(|n| {
+                            n.style.display != taffy::Display::None
+                                && n.primary_styles()
+                                    .is_some_and(|s| s.clone_position() == Position::Fixed)
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if fixed_children.is_empty() {
+            return;
+        }
+        // Respect `<html>`'s border (used by the browser chrome toolbar band)
+        // so `position: fixed; top: 0` aligns with the web content viewport top
+        // rather than hiding behind the toolbar.
+        let rb = self.nodes[root_element_id].unrounded_layout.border;
+        let vp_area = taffy::Size {
+            width: (vp_w - rb.left - rb.right).max(0.0),
+            height: (vp_h - rb.top - rb.bottom).max(0.0),
+        };
+        for cid in fixed_children {
+            self.position_absolute_child_in_area(cid, vp_area, rb.left, rb.top);
+        }
+    }
 }
 
 /// Move absolutely positioned boxes onto their real containing block.
@@ -506,46 +606,61 @@ impl BaseDocument {
 /// the right box with no further special-casing, and paint and hit-testing
 /// follow because both walk the layout tree.
 ///
+struct EscapingBox {
+    id: usize,
+    before_inflow: bool,
+}
+
 /// Returns the boxes that could not be placed at `node_id` and must be adopted
-/// by an ancestor.
+/// by an ancestor, tagged with `before_inflow` (`true` when the out-of-flow box
+/// appeared before any in-flow sibling in its subtree, so its `top: auto` static
+/// position stays at the top of the subtree rather than jumping to the bottom).
 fn reparent_out_of_flow_children(
     doc: &mut BaseDocument,
     node_id: usize,
     root_element_id: usize,
-) -> (Vec<usize>, Vec<usize>) {
+) -> (Vec<EscapingBox>, Vec<EscapingBox>) {
     let node = &doc.nodes[node_id];
     let is_root = node.parent.is_none() || node.id == root_element_id;
-    let is_inline_root = node.flags.is_inline_root();
 
-    let (has_transform, is_positioned) = node
+    let (creates_fixed_cb, is_positioned) = node
         .primary_styles()
         .map(|s| {
+            let box_s = s.get_box();
+            let effects = s.get_effects();
+            let has_cb_effect = crate::stylo_to_kurbo::has_2d_transform(box_s)
+                || !effects.filter.0.is_empty()
+                || !effects.backdrop_filter.0.is_empty()
+                || box_s.contain.intersects(
+                    style::values::specified::box_::Contain::LAYOUT
+                        | style::values::specified::box_::Contain::PAINT,
+                );
             (
-                crate::stylo_to_kurbo::has_2d_transform(s.get_box()),
+                has_cb_effect,
                 !matches!(s.clone_position(), Position::Static),
             )
         })
         .unwrap_or((false, false));
 
-    // Per CSS Positioned Layout:
-    // - `position: absolute` attaches to the nearest positioned or transformed
-    //   ancestor (or root / inline root).
+    // Per CSS Positioned Layout + CSS Containment Level 2:
+    // - `position: absolute` attaches to the nearest positioned, transformed,
+    //   filtered, or `contain: layout|paint` ancestor (or root).
     // - `position: fixed` attaches to the viewport/root UNLESS an ancestor has
-    //   a transform (or inline root).
-    let is_abs_containing_block = is_root || is_inline_root || has_transform || is_positioned;
-    let is_fixed_containing_block = is_root || is_inline_root || has_transform;
+    //   a transform, filter, backdrop-filter, or `contain: layout|paint`.
+    let is_abs_containing_block = is_root || creates_fixed_cb || is_positioned;
+    let is_fixed_containing_block = is_root || creates_fixed_cb;
 
     let children = doc.nodes[node_id].layout_children.borrow_mut().take();
-    let Some(mut children) = children else {
+    let Some(children) = children else {
         return (Vec::new(), Vec::new());
     };
 
-    let mut escaping_abs = Vec::new();
-    let mut escaping_fixed = Vec::new();
-    let mut write_idx = 0usize;
+    let mut out_children = Vec::with_capacity(children.len());
+    let mut escaping_abs: Vec<EscapingBox> = Vec::new();
+    let mut escaping_fixed: Vec<EscapingBox> = Vec::new();
+    let mut seen_inflow = false;
 
-    for read_idx in 0..children.len() {
-        let child_id = children[read_idx];
+    for child_id in children {
         // Depth first: anything the child could not contain surfaces here.
         let (from_child_abs, from_child_fixed) =
             reparent_out_of_flow_children(doc, child_id, root_element_id);
@@ -555,36 +670,80 @@ fn reparent_out_of_flow_children(
             .map(|s| s.clone_position())
             .unwrap_or(Position::Static);
 
-        match child_pos {
-            Position::Absolute => escaping_abs.push(child_id),
-            Position::Fixed => escaping_fixed.push(child_id),
-            _ => {
-                children[write_idx] = child_id;
-                write_idx += 1;
+        // Adopt escaping out-of-flow descendants that appeared before any
+        // in-flow content of `child_id` right BEFORE `child_id` so Taffy
+        // computes their `top: auto` static position at `child_id`'s top edge.
+        let mut after_abs = Vec::new();
+        if is_abs_containing_block {
+            for esc in from_child_abs {
+                doc.nodes[esc.id].layout_parent.set(Some(node_id));
+                if esc.before_inflow {
+                    out_children.push(esc.id);
+                } else {
+                    after_abs.push(esc.id);
+                }
+            }
+        } else {
+            for esc in from_child_abs {
+                escaping_abs.push(EscapingBox {
+                    id: esc.id,
+                    before_inflow: !seen_inflow && esc.before_inflow,
+                });
             }
         }
-        if !from_child_abs.is_empty() {
-            escaping_abs.extend(from_child_abs);
-        }
-        if !from_child_fixed.is_empty() {
-            escaping_fixed.extend(from_child_fixed);
-        }
-    }
-    children.truncate(write_idx);
 
-    if is_abs_containing_block && !escaping_abs.is_empty() {
-        for &adopted in escaping_abs.iter() {
-            doc.nodes[adopted].layout_parent.set(Some(node_id));
+        let mut after_fixed = Vec::new();
+        if is_fixed_containing_block {
+            for esc in from_child_fixed {
+                doc.nodes[esc.id].layout_parent.set(Some(node_id));
+                if esc.before_inflow {
+                    out_children.push(esc.id);
+                } else {
+                    after_fixed.push(esc.id);
+                }
+            }
+        } else {
+            for esc in from_child_fixed {
+                escaping_fixed.push(EscapingBox {
+                    id: esc.id,
+                    before_inflow: !seen_inflow && esc.before_inflow,
+                });
+            }
         }
-        children.append(&mut escaping_abs);
-    }
-    if is_fixed_containing_block && !escaping_fixed.is_empty() {
-        for &adopted in escaping_fixed.iter() {
-            doc.nodes[adopted].layout_parent.set(Some(node_id));
+
+        match child_pos {
+            Position::Absolute => {
+                if is_abs_containing_block {
+                    doc.nodes[child_id].layout_parent.set(Some(node_id));
+                    out_children.push(child_id);
+                } else {
+                    escaping_abs.push(EscapingBox {
+                        id: child_id,
+                        before_inflow: !seen_inflow,
+                    });
+                }
+            }
+            Position::Fixed => {
+                if is_fixed_containing_block {
+                    doc.nodes[child_id].layout_parent.set(Some(node_id));
+                    out_children.push(child_id);
+                } else {
+                    escaping_fixed.push(EscapingBox {
+                        id: child_id,
+                        before_inflow: !seen_inflow,
+                    });
+                }
+            }
+            _ => {
+                out_children.push(child_id);
+                seen_inflow = true;
+            }
         }
-        children.append(&mut escaping_fixed);
+
+        out_children.extend(after_abs);
+        out_children.extend(after_fixed);
     }
 
-    *doc.nodes[node_id].layout_children.borrow_mut() = Some(children);
+    *doc.nodes[node_id].layout_children.borrow_mut() = Some(out_children);
     (escaping_abs, escaping_fixed)
 }

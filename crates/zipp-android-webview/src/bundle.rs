@@ -569,7 +569,7 @@ impl SoftnBundle {
         let Some(host) = parsed.host_str() else {
             return Err("URL missing host".into());
         };
-        let lower_host = host.to_ascii_lowercase();
+        let lower_host = host.trim_end_matches('.').to_ascii_lowercase();
         if lower_host == "localhost"
             || lower_host.ends_with(".localhost")
             || lower_host.ends_with(".local")

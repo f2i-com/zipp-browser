@@ -172,6 +172,8 @@ pub fn display(input: stylo::Display) -> taffy::Display {
         stylo::DisplayInside::None => taffy::Display::None,
         #[cfg(feature = "flexbox")]
         stylo::DisplayInside::Flex => taffy::Display::Flex,
+        #[cfg(feature = "flexbox")]
+        stylo::DisplayInside::WebkitBox => taffy::Display::Flex,
         #[cfg(feature = "grid")]
         stylo::DisplayInside::Grid => taffy::Display::Grid,
         #[cfg(feature = "block")]
@@ -296,7 +298,10 @@ pub fn content_alignment(input: stylo::ContentDistribution) -> Option<taffy::Ali
 pub fn item_alignment(input: stylo::AlignFlags) -> Option<taffy::AlignItems> {
     match input.value() {
         stylo::AlignFlags::AUTO => None,
-        stylo::AlignFlags::NORMAL => Some(taffy::AlignItems::STRETCH),
+        // CSS Box Alignment §6: `normal` is `None` so Grid uses `start` for
+        // replaced / aspect-ratio items and `stretch` for non-replaced items,
+        // while Flexbox defaults `None` to `stretch`.
+        stylo::AlignFlags::NORMAL => None,
         stylo::AlignFlags::STRETCH => Some(taffy::AlignItems::STRETCH),
         stylo::AlignFlags::FLEX_START => Some(taffy::AlignItems::FLEX_START),
         stylo::AlignFlags::FLEX_END => Some(taffy::AlignItems::FLEX_END),
@@ -367,29 +372,63 @@ pub fn flex_wrap(input: stylo::FlexWrap) -> taffy::FlexWrap {
 
 #[inline]
 #[cfg(feature = "floats")]
-pub fn float(input: stylo::Float) -> taffy::Float {
+pub fn float_with_direction(input: stylo::Float, is_ltr: bool) -> taffy::Float {
     match input {
         stylo::Float::Left => taffy::Float::Left,
         stylo::Float::Right => taffy::Float::Right,
         stylo::Float::None => taffy::Float::None,
+        stylo::Float::InlineStart => if is_ltr { taffy::Float::Left } else { taffy::Float::Right },
+        stylo::Float::InlineEnd => if is_ltr { taffy::Float::Right } else { taffy::Float::Left },
+    }
+}
 
-        stylo::Float::InlineStart => taffy::Float::Left,
-        stylo::Float::InlineEnd => taffy::Float::Right,
+#[inline]
+#[cfg(feature = "floats")]
+pub fn float(input: stylo::Float) -> taffy::Float {
+    float_with_direction(input, true)
+}
+
+#[inline]
+#[cfg(feature = "floats")]
+pub fn clear_with_direction(input: stylo::Clear, is_ltr: bool) -> taffy::Clear {
+    match input {
+        stylo::Clear::Left => taffy::Clear::Left,
+        stylo::Clear::Right => taffy::Clear::Right,
+        stylo::Clear::Both => taffy::Clear::Both,
+        stylo::Clear::None => taffy::Clear::None,
+        stylo::Clear::InlineStart => if is_ltr { taffy::Clear::Left } else { taffy::Clear::Right },
+        stylo::Clear::InlineEnd => if is_ltr { taffy::Clear::Right } else { taffy::Clear::Left },
     }
 }
 
 #[inline]
 #[cfg(feature = "floats")]
 pub fn clear(input: stylo::Clear) -> taffy::Clear {
-    match input {
-        stylo::Clear::Left => taffy::Clear::Left,
-        stylo::Clear::Right => taffy::Clear::Right,
-        stylo::Clear::Both => taffy::Clear::Both,
-        stylo::Clear::None => taffy::Clear::None,
+    clear_with_direction(input, true)
+}
 
-        stylo::Clear::InlineStart => taffy::Clear::Left,
-        stylo::Clear::InlineEnd => taffy::Clear::Right,
+#[inline]
+pub fn establishes_bfc(style: &stylo::ComputedValues) -> bool {
+    let display = style.clone_display();
+    if matches!(display.inside(), stylo::DisplayInside::FlowRoot) {
+        return true;
     }
+    if matches!(
+        style.clone_position(),
+        stylo::Position::Absolute | stylo::Position::Fixed
+    ) {
+        return true;
+    }
+    let ox = style.clone_overflow_x();
+    let oy = style.clone_overflow_y();
+    if !matches!(ox, stylo::Overflow::Visible | stylo::Overflow::Clip)
+        || !matches!(oy, stylo::Overflow::Visible | stylo::Overflow::Clip)
+    {
+        return true;
+    }
+    let contain = style.clone_contain();
+    contain.contains(style::values::specified::Contain::LAYOUT)
+        || contain.contains(style::values::specified::Contain::PAINT)
 }
 
 // CSS Grid styles
@@ -740,6 +779,7 @@ pub fn to_taffy_style(style: &stylo::ComputedValues) -> taffy::Style<Atom> {
             _ => None,
         },
         item_is_replaced: false,
+        establishes_bfc: self::establishes_bfc(style),
         position: self::position(style.clone_position()),
         overflow: taffy::Point {
             x: self::overflow(style.clone_overflow_x()),
@@ -749,9 +789,9 @@ pub fn to_taffy_style(style: &stylo::ComputedValues) -> taffy::Style<Atom> {
         scrollbar_width: 0.0,
 
         #[cfg(feature = "floats")]
-        float: self::float(style.clone_float()),
+        float: self::float_with_direction(style.clone_float(), style.writing_mode.is_bidi_ltr()),
         #[cfg(feature = "floats")]
-        clear: self::clear(style.clone_clear()),
+        clear: self::clear_with_direction(style.clone_clear(), style.writing_mode.is_bidi_ltr()),
 
         size: taffy::Size {
             width: self::dimension(&pos.width),
@@ -767,13 +807,16 @@ pub fn to_taffy_style(style: &stylo::ComputedValues) -> taffy::Style<Atom> {
         },
         aspect_ratio: self::aspect_ratio(pos.aspect_ratio),
 
-        // Taffy has no `Static`, so `position()` maps it to `Relative` -- and
-        // Taffy applies a relative box's inset as a displacement. That made a
-        // static element honour `top`/`left`, which CSS says it must ignore
-        // outright. Stray offsets on static elements are common (a rule sets
-        // `top` for a `.foo:hover` state, or a utility class leaves one behind),
-        // and each one silently shifted the box. Drop the inset for static.
-        inset: if matches!(style.clone_position(), stylo::Position::Static) {
+        // Taffy has no `Static` or `Sticky`, so `position()` maps both to
+        // `Relative` -- and Taffy applies a relative box's inset as an
+        // unconditional layout displacement. CSS says `static` ignores insets
+        // outright, and `sticky` lays out in normal flow and only shifts
+        // dynamically against its scrollport during paint/hit-testing. Drop the
+        // Taffy inset for both.
+        inset: if matches!(
+            style.clone_position(),
+            stylo::Position::Static | stylo::Position::Sticky
+        ) {
             taffy::Rect::auto()
         } else {
             taffy::Rect {

@@ -35,6 +35,9 @@ fn compute_object_fit_contain(
     let Some(object_size) = object_size else {
         return container_size;
     };
+    if object_size.width <= 0.0 || object_size.height <= 0.0 {
+        return container_size;
+    }
 
     let x_ratio = container_size.width / object_size.width;
     let y_ratio = container_size.height / object_size.height;
@@ -56,6 +59,9 @@ fn compute_object_fit_cover(
     let Some(object_size) = object_size else {
         return container_size;
     };
+    if object_size.width <= 0.0 || object_size.height <= 0.0 {
+        return container_size;
+    }
 
     let x_ratio = container_size.width / object_size.width;
     let y_ratio = container_size.height / object_size.height;

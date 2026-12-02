@@ -61,6 +61,7 @@ pub struct ElementData {
     pub special_data: SpecialElementData,
 
     pub background_images: Vec<Option<BackgroundImageData>>,
+    pub mask_images: Vec<Option<BackgroundImageData>>,
 
     /// Parley text layout (elements with inline inner display mode only)
     pub inline_layout_data: Option<Box<TextLayout>>,
@@ -167,6 +168,7 @@ impl ElementData {
             template_contents: None,
             media: None,
             background_images: Vec::new(),
+            mask_images: Vec::new(),
         };
         data.flush_is_focussable();
         data
@@ -314,21 +316,24 @@ impl ElementData {
     }
 
     pub fn flush_is_focussable(&mut self) {
-        let disabled: bool = self.attr_parsed(local_name!("disabled")).unwrap_or(false);
+        // HTML `disabled` is a boolean attribute (presence disables regardless of value).
+        let disabled: bool = self.attr(local_name!("disabled")).is_some();
+        let is_hidden_input = self.name.local == local_name!("input")
+            && self
+                .attr(local_name!("type"))
+                .is_some_and(|t| t.eq_ignore_ascii_case("hidden"));
         let tabindex: Option<i32> = self.attr_parsed(local_name!("tabindex"));
         let contains_sub_document: bool = self.sub_doc_data().is_some();
 
         self.is_focussable = contains_sub_document
             || (!disabled
+                && !is_hidden_input
                 && match tabindex {
-                    Some(index) => index >= 0,
+                    // Per HTML §6.6.3, ANY valid integer `tabindex` (including `-1`)
+                    // makes an element click-focusable and script-focusable; negative
+                    // values only omit it from Tab-key sequential navigation.
+                    Some(_) => true,
                     None => {
-                        // Some focusable HTML elements have a default tabindex value of 0 set under the hood by the user agent.
-                        // These elements are:
-                        //   - <a> or <area> with href attribute
-                        //   - <button>, <frame>, <iframe>, <input>, <object>, <select>, <textarea>, and SVG <a> element
-                        //   - <summary> element that provides summary for a <details> element.
-
                         if [local_name!("a"), local_name!("area")].contains(&self.name.local) {
                             self.attr(local_name!("href")).is_some()
                         } else {
@@ -458,11 +463,17 @@ impl ElementData {
             return false;
         }
         let type_attr = self.attr(local_name!("type"));
-        let is_submit = type_attr == Some("submit");
-        let is_auto_submit = type_attr.is_none()
-            && self.attr(LocalName::from("command")).is_none()
-            && self.attr(LocalName::from("commandfor")).is_none();
-        is_submit || is_auto_submit
+        match type_attr {
+            // HTML §4.10.6: `<button>` with missing, empty, `"submit"`, or invalid type
+            // defaults to Submit (unless invoker `command`/`commandfor` is specified on missing type).
+            None => {
+                self.attr(LocalName::from("command")).is_none()
+                    && self.attr(LocalName::from("commandfor")).is_none()
+            }
+            Some(t) => {
+                !t.eq_ignore_ascii_case("button") && !t.eq_ignore_ascii_case("reset")
+            }
+        }
     }
 }
 
@@ -549,6 +560,13 @@ impl BackgroundImageData {
     }
 }
 
+pub(crate) struct TextInputStyleCache {
+    pub(crate) scale_bits: u32,
+    pub(crate) alignment: parley::Alignment,
+    pub(crate) style: parley::TextStyle<'static, 'static, TextBrush>,
+    pub(crate) placeholder: Option<String>,
+}
+
 pub struct TextInputData {
     /// A parley TextEditor instance
     pub editor: Box<parley::PlainEditor<TextBrush>>,
@@ -557,6 +575,11 @@ pub struct TextInputData {
     /// The field's `placeholder`, laid out as its text is, for when it is
     /// empty.
     pub placeholder: Option<Box<parley::PlainEditor<TextBrush>>>,
+    /// Boxed style/placeholder signature so incremental layouts skip re-shaping
+    /// unchanged editors without bloating `SpecialElementData` on every DOM node.
+    pub(crate) cached_style: Option<Box<TextInputStyleCache>>,
+    /// Last soft-wrap width (physical px) applied to a multiline `<textarea>`.
+    pub(crate) cached_wrap_width: Option<f32>,
 }
 
 // FIXME: Implement Clone for PlainEditor
@@ -573,6 +596,8 @@ impl TextInputData {
             editor,
             is_multiline,
             placeholder: None,
+            cached_style: None,
+            cached_wrap_width: None,
         }
     }
 

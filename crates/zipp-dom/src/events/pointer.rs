@@ -7,7 +7,7 @@ use std::{
 
 use crate::traits_src::{
     events::{
-        InputEvent, PointerEvent, PointerId, WheelDelta, WheelEvent,
+        InputEvent, PointerEvent, PointerId, SubmitEvent, WheelDelta, WheelEvent,
         DomEvent, DomEventData, MouseEventButton, MouseEventButtons,
     },
     navigation::NavigationOptions,
@@ -147,6 +147,12 @@ pub(crate) fn handle_pointermove<F: FnMut(DomEvent)>(
     event: &PointerEvent,
     mut dispatch_event: F,
 ) -> bool {
+    // While pointer lock is active, mouse motion drives relative camera/game movement
+    // rather than text selection or touch panning.
+    if doc.pointer_lock_node_id().is_some() {
+        return false;
+    }
+
     let x = event.page_x();
     let y = event.page_y();
     let buttons = event.buttons;
@@ -291,6 +297,10 @@ pub(crate) fn handle_pointerdown(
     doc.drag_mode = DragMode::None;
     doc.scroll_animation = ScrollAnimationState::None;
 
+    if doc.pointer_lock_node_id().is_some() {
+        return;
+    }
+
     let Some(hit) = doc.hit(x, y) else {
         // Clear text selection when clicking outside any element
         doc.clear_text_selection();
@@ -422,10 +432,14 @@ pub(crate) fn handle_pointerup<F: FnMut(DomEvent)>(
     const CLICK_SLOP: f32 = 6.0;
     let near_press = (event.page_x() - doc.mousedown_position.x).abs() <= CLICK_SLOP
         && (event.page_y() - doc.mousedown_position.y).abs() <= CLICK_SLOP;
-    let do_click = match drag_mode {
-        DragMode::None => true,
-        DragMode::Selecting => near_press,
-        DragMode::Panning(_) => false,
+    let do_click = if doc.pointer_lock_node_id().is_some() {
+        true
+    } else {
+        match drag_mode {
+            DragMode::None => true,
+            DragMode::Selecting => near_press,
+            DragMode::Panning(_) => false,
+        }
     };
 
     let time_ms = SystemTime::now()
@@ -492,40 +506,56 @@ fn handle_click_inner(
     allow_label: bool,
 ) {
     let double_click_event = event.clone();
-    // The page cancelled the pointer down: the click leaves focus alone.
-    let keep_focus = doc.pointerdown_prevented;
+    // The page cancelled the pointer down (or pointer lock is active): the click leaves focus alone.
+    let keep_focus = doc.pointerdown_prevented || doc.pointer_lock_node_id().is_some();
 
     let mut maybe_node_id = Some(target);
     // Whether the click gave focus to something on the way up.
     let mut focused = false;
     let matched = 'matched: {
         while let Some(node_id) = maybe_node_id {
+            let Some(node) = doc.nodes.get(node_id) else {
+                break 'matched false;
+            };
+            if node.element_data().is_none() {
+                maybe_node_id = node.parent;
+                continue;
+            }
+
+            if crate::form::is_effectively_disabled(doc, node_id) {
+                break 'matched true;
+            }
+
             let Some(node) = doc.nodes.get_mut(node_id) else {
                 break 'matched false;
             };
-            let maybe_element = node.data.downcast_element_mut();
-
-            let Some(el) = maybe_element else {
+            let Some(el) = node.data.downcast_element_mut() else {
                 maybe_node_id = doc.nodes[node_id].parent;
                 continue;
             };
-
-            let disabled = el.attr(local_name!("disabled")).is_some();
-            if disabled {
-                break 'matched true;
-            }
 
             if let SpecialElementData::TextInput(_) = el.special_data {
                 break 'matched true;
             }
 
+            let input_type_lower = if el.name.local == local_name!("input") {
+                el.attr(local_name!("type")).map(str::to_ascii_lowercase)
+            } else {
+                None
+            };
+            let input_type = input_type_lower.as_deref();
+
             match el.name.local {
-                local_name!("input") if el.attr(local_name!("type")) == Some("checkbox") => {
+                local_name!("input") if input_type == Some("checkbox") => {
                     let is_checked = BaseDocument::toggle_checkbox(el);
                     let value = if is_checked { "true".to_owned() } else { "false".to_owned() };
                     dispatch_event(DomEvent::new(
                         node_id,
-                        DomEventData::Input(InputEvent { value }),
+                        DomEventData::Input(InputEvent { value: value.clone() }),
+                    ));
+                    dispatch_event(DomEvent::new(
+                        node_id,
+                        DomEventData::Change(InputEvent { value }),
                     ));
                     generate_focus_events(
                         doc,
@@ -536,7 +566,8 @@ fn handle_click_inner(
                     );
                     break 'matched true;
                 }
-                local_name!("input") if el.attr(local_name!("type")) == Some("radio") => {
+                local_name!("input") if input_type == Some("radio") => {
+                    let was_checked = el.checkbox_input_checked().unwrap_or(false);
                     if let Some(radio_set) = el.attr(local_name!("name")).map(str::to_string) {
                         BaseDocument::toggle_radio(doc, radio_set, node_id);
                     } else if let Some(checked) = doc
@@ -547,12 +578,17 @@ fn handle_click_inner(
                         *checked = true;
                     }
 
-                    // TODO: make input event conditional on value actually changing
-                    let value = "true".to_owned();
-                    dispatch_event(DomEvent::new(
-                        node_id,
-                        DomEventData::Input(InputEvent { value }),
-                    ));
+                    if !was_checked {
+                        let value = "true".to_owned();
+                        dispatch_event(DomEvent::new(
+                            node_id,
+                            DomEventData::Input(InputEvent { value: value.clone() }),
+                        ));
+                        dispatch_event(DomEvent::new(
+                            node_id,
+                            DomEventData::Change(InputEvent { value }),
+                        ));
+                    }
 
                     generate_focus_events(
                         doc,
@@ -617,15 +653,22 @@ fn handle_click_inner(
                 local_name!("button") | local_name!("input")
                     if el.is_submit_button()
                         || (el.name.local == local_name!("input")
-                            && el.attr(local_name!("type")) == Some("submit")) =>
+                            && matches!(input_type, Some("submit" | "image"))) =>
                 {
-                    if let Some(form_owner) = doc.controls_to_form.get(&node_id) {
-                        doc.submit_form(*form_owner, node_id);
+                    if let Some(&form_owner) = doc.controls_to_form.get(&node_id) {
+                        // Dispatch a cancelable `submit` event to JS first; only if uncanceled
+                        // will `handle_dom_event` invoke `doc.submit_form`.
+                        dispatch_event(DomEvent::new(
+                            form_owner,
+                            DomEventData::Submit(SubmitEvent {
+                                submitter: Some(node_id),
+                            }),
+                        ));
                     }
                     break 'matched true;
                 }
                 #[cfg(feature = "file_input")]
-                local_name!("input") if el.attr(local_name!("type")) == Some("file") => {
+                local_name!("input") if input_type == Some("file") => {
                     use crate::qual_name;
                     let multiple = el.attr(local_name!("multiple")).is_some();
                     // `webkitdirectory`: a folder, and every file in it.
@@ -673,8 +716,8 @@ fn handle_click_inner(
                         .get(1)
                         .and_then(|&label| doc.nodes[label].children.first().copied());
                     if let Some(text) = label_text.and_then(|id| doc.nodes[id].text_data_mut()) {
-                        text.content = text_content;
-                        doc.text_content_dirty = true;
+                        text.content = text_content.clone();
+                        doc.note_text_content(&text_content);
                     }
                     // The page hears what was chosen: an input event carrying
                     // the files as JSON `[[path, relativePath], ...]`, which

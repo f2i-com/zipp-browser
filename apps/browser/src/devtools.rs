@@ -397,7 +397,7 @@ pub(crate) fn inspect_node(doc: &BaseDocument, mut node_id: usize) {
     let attrs: Vec<(String, String)> = el
         .attrs
         .iter()
-        .filter(|a| a.name.local.as_ref() != "data-flid" && a.name.local.as_ref() != "data-zsr")
+        .filter(|a| !matches!(a.name.local.as_ref(), "data-flid" | "data-zsr" | "data-zss" | "data-zipp-zss" | "data-zipp-nested-a" | "data-zipp-nested-button"))
         .map(|a| (a.name.local.to_string(), a.value.clone()))
         .collect();
 
@@ -556,7 +556,7 @@ fn serialize_node_rec(doc: &BaseDocument, node_id: usize, depth: usize, out: &mu
             out.push_str(tag);
             for attr in el.attrs.iter() {
                 let name = attr.name.local.as_ref();
-                if name == "data-flid" || name == "data-zsr" {
+                if matches!(name, "data-flid" | "data-zsr" | "data-zss" | "data-zipp-zss" | "data-zipp-nested-a" | "data-zipp-nested-button") {
                     continue;
                 }
                 out.push(' ');

@@ -46,6 +46,11 @@ pub struct DocumentHtmlParser<'m, 'doc> {
     /// The document's quirks mode.
     pub quirks_mode: Cell<QuirksMode>,
     pub is_xml: bool,
+
+    /// Elements serialized as `<span data-zipp-nested-a="1">` or
+    /// `<span data-zipp-nested-button="1">` to bypass HTML5's adoption agency
+    /// algorithm, restored to their real `<a>` / `<button>` tag after parsing.
+    nested_renames: RefCell<Vec<(usize, markup5ever::LocalName)>>,
 }
 
 impl<'m, 'doc> DocumentHtmlParser<'m, 'doc> {
@@ -53,6 +58,17 @@ impl<'m, 'doc> DocumentHtmlParser<'m, 'doc> {
     /// Get a mutable borrow of the DocumentMutator
     fn mutr(&self) -> RefMut<'_, &'m mut DocumentMutator<'doc>> {
         self.document_mutator.borrow_mut()
+    }
+
+    fn apply_nested_renames(&self) {
+        let renames = std::mem::take(&mut *self.nested_renames.borrow_mut());
+        if renames.is_empty() {
+            return;
+        }
+        let mut mutr = self.mutr();
+        for (id, local) in renames {
+            mutr.rename_element_local(id, local);
+        }
     }
 }
 
@@ -63,6 +79,7 @@ impl<'m, 'doc> DocumentHtmlParser<'m, 'doc> {
             errors: RefCell::new(Vec::new()),
             quirks_mode: Cell::new(QuirksMode::NoQuirks),
             is_xml: false,
+            nested_renames: RefCell::new(Vec::new()),
         }
     }
 
@@ -85,10 +102,10 @@ impl<'m, 'doc> DocumentHtmlParser<'m, 'doc> {
     /// html5ever's own comment says the embedder "can safely continue spinning
     /// the tokenizer", which is exactly what this does. The indicated encoding
     /// is ignored: the input is already a `&str`, decoded upstream.
-    fn drive_html_parser<Sink>(parser: html5ever::driver::Parser<Sink>, html: &str)
-    where
-        Sink: html5ever::interface::TreeSink,
-    {
+    fn drive_html_parser<'a, 'd>(
+        parser: html5ever::driver::Parser<DocumentHtmlParser<'a, 'd>>,
+        html: &str,
+    ) {
         use markup5ever::TokenizerResult;
 
         parser
@@ -106,9 +123,11 @@ impl<'m, 'doc> DocumentHtmlParser<'m, 'doc> {
             }
         }
         parser.tokenizer.end();
+        parser.tokenizer.sink.sink.apply_nested_renames();
     }
 
     pub fn parse_into_mutator<'a, 'd>(mutr: &'a mut DocumentMutator<'d>, html: &str) {
+        let html = html.strip_prefix('\u{FEFF}').unwrap_or(html);
         let mut sink = DocumentHtmlParser::new(mutr);
 
         let is_xhtml_doc = html.starts_with("<?xml")
@@ -184,6 +203,7 @@ impl<'m, 'doc> TreeSink for DocumentHtmlParser<'m, 'doc> {
         Self: 'a;
 
     fn finish(self) -> Self::Output {
+        self.apply_nested_renames();
         #[cfg(feature = "tracing")]
         for error in self.errors.borrow().iter() {
             tracing::error!("{error}");
@@ -211,8 +231,25 @@ impl<'m, 'doc> TreeSink for DocumentHtmlParser<'m, 'doc> {
         attrs: Vec<html5ever::Attribute>,
         _flags: ElementFlags,
     ) -> Self::Handle {
+        let mut rename_to = None;
+        if name.local == markup5ever::local_name!("span") {
+            for attr in &attrs {
+                let k = attr.name.local.as_ref();
+                if k == "data-zipp-nested-a" && attr.value.as_ref() == "1" {
+                    rename_to = Some(markup5ever::local_name!("a"));
+                    break;
+                } else if k == "data-zipp-nested-button" && attr.value.as_ref() == "1" {
+                    rename_to = Some(markup5ever::local_name!("button"));
+                    break;
+                }
+            }
+        }
         let attrs = attrs.into_iter().map(html5ever_to_dom_attr).collect();
-        self.mutr().create_element(name, attrs)
+        let id = self.mutr().create_element(name, attrs);
+        if let Some(local) = rename_to {
+            self.nested_renames.borrow_mut().push((id, local));
+        }
+        id
     }
 
     fn create_comment(&self, _text: StrTendril) -> Self::Handle {

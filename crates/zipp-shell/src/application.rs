@@ -271,6 +271,21 @@ where
         }
     }
 
+    fn device_event(
+        &mut self,
+        _event_loop: &dyn ActiveEventLoop,
+        _device_id: Option<winit::event::DeviceId>,
+        event: winit::event::DeviceEvent,
+    ) {
+        if let winit::event::DeviceEvent::PointerMotion { delta: (dx, dy) } = event {
+            for view in self.windows.values_mut() {
+                if view.is_pointer_locked() && view.is_focused {
+                    view.handle_raw_pointer_motion(dx, dy);
+                }
+            }
+        }
+    }
+
     fn proxy_wake_up(&mut self, event_loop: &dyn ActiveEventLoop) {
         let mut handled_any = false;
         while let Ok(event) = self.event_queue.try_recv() {
@@ -295,8 +310,10 @@ where
         let mut next: Option<std::time::Instant> = None;
 
         // Flush any coalesced pointer moves / wheel scrolls before running tasks or painting.
+        // Also check `take_had_input_since_tasks()` because `redraw()` may have already
+        // flushed a queued wheel/pointer event before `about_to_wait()` ran.
         for view in self.windows.values_mut() {
-            if view.flush_pending_input() {
+            if view.flush_pending_input() || view.take_had_input_since_tasks() {
                 self.needs_tasks = true;
             }
         }

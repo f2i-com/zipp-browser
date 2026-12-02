@@ -118,8 +118,9 @@ impl Device {
         _element: Option<()>,
     ) -> NonNegativeLength {
         (match font.line_height {
-            // TODO: compute `normal` from the font metrics
-            LineHeight::Normal => CSSPixelLength::new(0.),
+            // Approximate `normal` as 1.2x font-size (CSS Values 4 `lh`/`rlh` fallback
+            // when font metrics are not attached to the Stylo Device).
+            LineHeight::Normal => font.font_size.computed_size() * 1.2,
             LineHeight::Number(number) => font.font_size.computed_size() * number.0,
             LineHeight::Length(length) => length.0,
         })

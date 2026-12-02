@@ -262,6 +262,7 @@ pub fn compute_block_layout(
     // Pull these out earlier to avoid borrowing issues
     let overflow = style.overflow();
     let is_scroll_container = overflow.x.is_scroll_container() || overflow.y.is_scroll_container();
+    let establishes_bfc = is_scroll_container || style.establishes_bfc();
     let aspect_ratio = style.aspect_ratio();
     let padding = style.padding().resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
     let border = style.border().resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
@@ -319,7 +320,7 @@ pub fn compute_block_layout(
     // Unwrap the block formatting context if one was passed, or else create a new one
     debug_log!("BLOCK");
     match block_ctx {
-        Some(inherited_bfc) if !is_scroll_container => compute_inner(
+        Some(inherited_bfc) if !establishes_bfc => compute_inner(
             tree,
             node_id,
             LayoutInput { known_dimensions: styled_based_known_dimensions, ..inputs },
@@ -404,6 +405,7 @@ fn compute_inner(
     // while probing intrinsic sizes, so measure passes stay content-based. Only a
     // newly-filled axis is adopted (and clamped); an incoming known size is left
     // as the parent resolved it (re-clamping would undo padding/border overrides).
+    let height_from_aspect_ratio = known_dimensions.height.is_none() && aspect_ratio.is_some();
     let known_dimensions = {
         let derived = known_dimensions.maybe_apply_aspect_ratio(aspect_ratio).maybe_clamp(min_size, max_size);
         Size { width: known_dimensions.width.or(derived.width), height: known_dimensions.height.or(derived.height) }
@@ -412,16 +414,17 @@ fn compute_inner(
 
     let overflow = style.overflow();
     let is_scroll_container = overflow.x.is_scroll_container() || overflow.y.is_scroll_container();
+    let establishes_bfc = is_scroll_container || style.establishes_bfc();
 
     // Determine margin collapsing behaviour
     let own_margins_collapse_with_children = Line {
         start: vertical_margins_are_collapsible.start
-            && !is_scroll_container
+            && !establishes_bfc
             && style.position() == Position::Relative
             && padding.top == 0.0
             && border.top == 0.0,
         end: vertical_margins_are_collapsible.end
-            && !is_scroll_container
+            && !establishes_bfc
             && style.position() == Position::Relative
             && padding.bottom == 0.0
             && border.bottom == 0.0
@@ -491,14 +494,22 @@ fn compute_inner(
 
     // Root BFCs contain floats
     #[cfg(feature = "float_layout")]
-    if block_ctx.is_bfc_root() || is_scroll_container {
+    if block_ctx.is_bfc_root() || establishes_bfc {
         intrinsic_outer_height = intrinsic_outer_height.max(block_ctx.floated_content_height_contribution());
     }
 
-    let container_outer_height = known_dimensions
-        .height
-        .unwrap_or(intrinsic_outer_height.maybe_clamp(min_size.height, max_size.height))
-        .maybe_max(Some(padding_border_size.height));
+    let clamped_intrinsic_height = intrinsic_outer_height.maybe_clamp(min_size.height, max_size.height);
+    let container_outer_height = match known_dimensions.height {
+        // CSS Sizing 4: an aspect-ratio-transferred height on an overflow:visible
+        // block with auto height acts as a preferred height, respecting automatic
+        // minimum content height so overflowing children still expand the box.
+        Some(h) if height_from_aspect_ratio && size.height.is_none() && overflow.y == Overflow::Visible => {
+            h.max(clamped_intrinsic_height)
+        }
+        Some(h) => h,
+        None => clamped_intrinsic_height,
+    }
+    .maybe_max(Some(padding_border_size.height));
     let final_outer_size = Size { width: container_outer_width, height: container_outer_height };
 
     // Apply `align-content` to in-flow non-floated items if requested. The per-item layouts were
@@ -648,9 +659,10 @@ fn generate_item_list(
             let is_block = child_style.is_block();
             let is_table = child_style.is_table();
             let is_scroll_container = overflow.x.is_scroll_container() || overflow.y.is_scroll_container();
+            let child_establishes_bfc = is_scroll_container || child_style.establishes_bfc();
 
             let is_in_same_bfc: bool =
-                is_block && !is_table && position != Position::Absolute && is_not_floated && !is_scroll_container;
+                is_block && !is_table && position != Position::Absolute && is_not_floated && !child_establishes_bfc;
 
             BlockItem {
                 node_id: child_node_id,
@@ -829,15 +841,39 @@ fn perform_final_layout_on_in_flow_children(
             if let Some(float_direction) = item.float.float_direction() {
                 has_active_floats = true;
 
-                let item_layout = tree.perform_child_layout(
+                let avail_float_w = (container_inner_width - item_non_auto_x_margin_sum).max(0.0);
+                let mut item_layout = tree.perform_child_layout(
                     item.node_id,
                     Size::NONE,
                     parent_size,
-                    // available_space,
                     Size::MAX_CONTENT,
                     SizingMode::InherentSize,
                     Line::TRUE,
                 );
+                // CSS 2.1 §10.3.5 shrink-to-fit for auto-width floats:
+                // min(max-content, max(min-content, available)). If the unwrapped
+                // max-content width exceeds available space, re-layout constrained
+                // to the container so floated text/paragraphs wrap instead of overflowing.
+                if item.size.width.is_none() && avail_float_w > 0.0 && item_layout.size.width > avail_float_w {
+                    let min_w = tree.measure_child_size(
+                        item.node_id,
+                        Size::NONE,
+                        parent_size,
+                        Size { width: AvailableSpace::MinContent, height: AvailableSpace::MaxContent },
+                        SizingMode::InherentSize,
+                        crate::AbsoluteAxis::Horizontal,
+                        Line::TRUE,
+                    );
+                    let target_w = avail_float_w.max(min_w).maybe_clamp(item.min_size.width, item.max_size.width);
+                    item_layout = tree.perform_child_layout(
+                        item.node_id,
+                        Size { width: Some(target_w), height: None },
+                        parent_size,
+                        Size { width: AvailableSpace::Definite(target_w), height: AvailableSpace::MaxContent },
+                        SizingMode::InherentSize,
+                        Line::TRUE,
+                    );
+                }
                 let margin_box = item_layout.size + item_non_auto_margin.sum_axes();
 
                 let mut location =
@@ -1321,10 +1357,18 @@ fn perform_absolute_layout_on_absolute_children(
         // https://www.w3.org/TR/CSS21/visudet.html#abs-non-replaced-width
         let auto_margin = {
             // Auto margins for absolutely positioned elements in block containers only resolve
-            // if inset is set. Otherwise they resolve to 0.
+            // if BOTH opposing insets on that axis are set. Otherwise they resolve to 0.
             let absolute_auto_margin_space = Point {
-                x: right.map(|right| area_size.width - right - left.unwrap_or(0.0)).unwrap_or(final_size.width),
-                y: bottom.map(|bottom| area_size.height - bottom - top.unwrap_or(0.0)).unwrap_or(final_size.height),
+                x: if let (Some(l), Some(r)) = (left, right) {
+                    area_size.width - r - l
+                } else {
+                    final_size.width
+                },
+                y: if let (Some(t), Some(b)) = (top, bottom) {
+                    area_size.height - b - t
+                } else {
+                    final_size.height
+                },
             };
             let free_space = Size {
                 width: absolute_auto_margin_space.x - final_size.width - non_auto_margin.horizontal_axis_sum(),
@@ -1332,37 +1376,28 @@ fn perform_absolute_layout_on_absolute_children(
             };
 
             let auto_margin_size = Size {
-                // If all three of 'left', 'width', and 'right' are 'auto': First set any 'auto' values for 'margin-left' and 'margin-right' to 0.
-                // Then, if the 'direction' property of the element establishing the static-position containing block is 'ltr' set 'left' to the
-                // static position and apply rule number three below; otherwise, set 'right' to the static position and apply rule number one below.
-                //
-                // If none of the three is 'auto': If both 'margin-left' and 'margin-right' are 'auto', solve the equation under the extra constraint
-                // that the two margins get equal values, unless this would make them negative, in which case when direction of the containing block is
-                // 'ltr' ('rtl'), set 'margin-left' ('margin-right') to zero and solve for 'margin-right' ('margin-left'). If one of 'margin-left' or
-                // 'margin-right' is 'auto', solve the equation for that value. If the values are over-constrained, ignore the value for 'left' (in case
-                // the 'direction' property of the containing block is 'rtl') or 'right' (in case 'direction' is 'ltr') and solve for that value.
+                // CSS 2.1 §10.3.7: when both `left` and `right` are non-auto and `width` is
+                // resolved, split positive `free_space` equally across both auto margins
+                // (or assign all `free_space` to a single auto margin). If both margins are
+                // auto and `free_space <= 0`, set auto margins to 0 (start stays aligned).
                 width: {
                     let auto_margin_count = margin.left.is_none() as u8 + margin.right.is_none() as u8;
-                    if auto_margin_count == 2
-                        && (style_size.width.is_none() || style_size.width.unwrap() >= free_space.width)
-                    {
+                    if !(left.is_some() && right.is_some()) || auto_margin_count == 0 {
                         0.0
-                    } else if auto_margin_count > 0 {
-                        free_space.width / auto_margin_count as f32
+                    } else if auto_margin_count == 2 && free_space.width <= 0.0 {
+                        0.0
                     } else {
-                        0.0
+                        free_space.width / auto_margin_count as f32
                     }
                 },
                 height: {
                     let auto_margin_count = margin.top.is_none() as u8 + margin.bottom.is_none() as u8;
-                    if auto_margin_count == 2
-                        && (style_size.height.is_none() || style_size.height.unwrap() >= free_space.height)
-                    {
+                    if !(top.is_some() && bottom.is_some()) || auto_margin_count == 0 {
                         0.0
-                    } else if auto_margin_count > 0 {
-                        free_space.height / auto_margin_count as f32
+                    } else if auto_margin_count == 2 && free_space.height <= 0.0 {
+                        0.0
                     } else {
-                        0.0
+                        free_space.height / auto_margin_count as f32
                     }
                 },
             };

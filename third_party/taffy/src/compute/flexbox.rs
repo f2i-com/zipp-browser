@@ -1677,7 +1677,7 @@ fn distribute_remaining_free_space(flex_lines: &mut [FlexLine], constants: &Algo
         let total_main_axis_gap = sum_axis_gaps(constants.gap.main(constants.dir), line.items.len());
         let used_space: f32 = total_main_axis_gap
             + line.items.iter().map(|child| child.outer_target_size.main(constants.dir)).sum::<f32>();
-        let free_space = constants.inner_container_size.main(constants.dir) - used_space;
+        let mut free_space = constants.inner_container_size.main(constants.dir) - used_space;
         let mut num_auto_margins = 0;
 
         for child in line.items.iter_mut() {
@@ -1691,23 +1691,39 @@ fn distribute_remaining_free_space(flex_lines: &mut [FlexLine], constants: &Algo
 
         if free_space > 0.0 && num_auto_margins > 0 {
             let margin = free_space / num_auto_margins as f32;
+            let reverse = constants.dir.is_reverse();
 
             for child in line.items.iter_mut() {
                 if child.margin_is_auto.main_start(constants.dir) {
                     if constants.is_row {
-                        child.margin.left = margin;
+                        if reverse {
+                            child.margin.right = margin;
+                        } else {
+                            child.margin.left = margin;
+                        }
+                    } else if reverse {
+                        child.margin.bottom = margin;
                     } else {
                         child.margin.top = margin;
                     }
                 }
                 if child.margin_is_auto.main_end(constants.dir) {
                     if constants.is_row {
-                        child.margin.right = margin;
+                        if reverse {
+                            child.margin.left = margin;
+                        } else {
+                            child.margin.right = margin;
+                        }
+                    } else if reverse {
+                        child.margin.top = margin;
                     } else {
                         child.margin.bottom = margin;
                     }
                 }
             }
+            // CSS Flexbox §8.1: positive free space absorbed by auto margins is
+            // no longer available for `justify-content`.
+            free_space = 0.0;
         }
 
         let num_items = line.items.len();
@@ -1751,18 +1767,26 @@ fn resolve_cross_axis_auto_margins(flex_lines: &mut [FlexLine], constants: &Algo
             let free_space = line_cross_size - child.outer_target_size.cross(constants.dir);
 
             if child.margin_is_auto.cross_start(constants.dir) && child.margin_is_auto.cross_end(constants.dir) {
-                if constants.is_row {
-                    child.margin.top = free_space / 2.0;
-                    child.margin.bottom = free_space / 2.0;
+                let (start_margin, end_margin) = if free_space < 0.0 {
+                    // CSS Flexbox §8.1: when cross-axis free space is negative,
+                    // start auto margin clamps to 0 and end receives the deficit.
+                    (0.0, free_space)
                 } else {
-                    child.margin.left = free_space / 2.0;
-                    child.margin.right = free_space / 2.0;
+                    (free_space / 2.0, free_space / 2.0)
+                };
+                if constants.is_row {
+                    child.margin.top = start_margin;
+                    child.margin.bottom = end_margin;
+                } else {
+                    child.margin.left = start_margin;
+                    child.margin.right = end_margin;
                 }
             } else if child.margin_is_auto.cross_start(constants.dir) {
+                let m = free_space.max(0.0);
                 if constants.is_row {
-                    child.margin.top = free_space;
+                    child.margin.top = m;
                 } else {
-                    child.margin.left = free_space;
+                    child.margin.left = m;
                 }
             } else if child.margin_is_auto.cross_end(constants.dir) {
                 if constants.is_row {
@@ -2271,18 +2295,40 @@ fn perform_absolute_layout_on_absolute_children(
 
         let non_auto_margin = margin.map(|m| m.unwrap_or(0.0));
 
+        // CSS Positioned Layout §5: abspos auto margins only expand when BOTH
+        // opposing insets on that axis are non-auto, against the padding-box
+        // area remaining after subtracting both insets and non-auto margins.
         let free_space = Size {
-            width: constants.container_size.width - final_size.width - non_auto_margin.horizontal_axis_sum(),
-            height: constants.container_size.height - final_size.height - non_auto_margin.vertical_axis_sum(),
-        }
-        .f32_max(Size::ZERO);
+            width: if let (Some(l), Some(r)) = (left, right) {
+                (constants.container_size.width
+                    - constants.border.horizontal_axis_sum()
+                    - l
+                    - r
+                    - final_size.width
+                    - non_auto_margin.horizontal_axis_sum())
+                .max(0.0)
+            } else {
+                0.0
+            },
+            height: if let (Some(t), Some(b)) = (top, bottom) {
+                (constants.container_size.height
+                    - constants.border.vertical_axis_sum()
+                    - t
+                    - b
+                    - final_size.height
+                    - non_auto_margin.vertical_axis_sum())
+                .max(0.0)
+            } else {
+                0.0
+            },
+        };
 
         // Expand auto margins to fill available space
         let resolved_margin = {
             let auto_margin_size = Size {
                 width: {
                     let auto_margin_count = margin.left.is_none() as u8 + margin.right.is_none() as u8;
-                    if auto_margin_count > 0 {
+                    if left.is_some() && right.is_some() && auto_margin_count > 0 {
                         free_space.width / auto_margin_count as f32
                     } else {
                         0.0
@@ -2290,7 +2336,7 @@ fn perform_absolute_layout_on_absolute_children(
                 },
                 height: {
                     let auto_margin_count = margin.top.is_none() as u8 + margin.bottom.is_none() as u8;
-                    if auto_margin_count > 0 {
+                    if top.is_some() && bottom.is_some() && auto_margin_count > 0 {
                         free_space.height / auto_margin_count as f32
                     } else {
                         0.0

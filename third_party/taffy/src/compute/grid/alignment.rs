@@ -350,10 +350,22 @@ pub(super) fn align_item_within_area(
     let offset_within_area = if position == Position::Absolute {
         match (inset.start, inset.end) {
             (Some(start), Some(end)) => {
-                if direction.is_rtl() {
-                    grid_area_size - end - resolved_size - non_auto_margin.end
+                // CSS Grid §9 + CSS Positioned Layout §5: solve auto margins within
+                // the inset-reduced area when both opposing insets are non-auto.
+                let abs_free = grid_area_size - start - end - resolved_size - non_auto_margin.sum();
+                let abs_auto_margin = if auto_margin_count == 2 && abs_free <= 0.0 {
+                    0.0
+                } else if auto_margin_count > 0 {
+                    abs_free / auto_margin_count as f32
                 } else {
-                    start + non_auto_margin.start
+                    0.0
+                };
+                let abs_start_margin = margin.start.unwrap_or(abs_auto_margin) + baseline_shim;
+                let abs_end_margin = margin.end.unwrap_or(abs_auto_margin);
+                if direction.is_rtl() {
+                    grid_area_size - end - resolved_size - abs_end_margin
+                } else {
+                    start + abs_start_margin
                 }
             }
             (Some(start), None) => start + non_auto_margin.start,

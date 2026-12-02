@@ -11,4 +11,5 @@ pub use element::{
     ListItemLayoutPosition, Marker, MediaElement, RasterImageData, SpecialElementData, SpecialElementType,
     Status, TextBrush, TextInputData, TextLayout,
 };
+pub(crate) use element::TextInputStyleCache;
 pub use node::*;

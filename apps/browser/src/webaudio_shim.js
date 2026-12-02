@@ -138,9 +138,16 @@
       return false;
     });
   };
-  AudioNode.prototype.addEventListener = function (type, fn) { (this._listeners = this._listeners || []).push([type, fn]); };
+  AudioNode.prototype.addEventListener = function (type, fn) {
+    if (!fn) return;
+    if (typeof __listenerId === "function") __listenerId(fn);
+    (this._listeners = this._listeners || []).push([type, fn]);
+  };
   AudioNode.prototype.removeEventListener = function (type, fn) {
-    this._listeners = (this._listeners || []).filter(function (l) { return l[0] !== type || l[1] !== fn; });
+    if (!fn) return;
+    this._listeners = (this._listeners || []).filter(function (l) {
+      return l[0] !== type || (typeof __sameListener === "function" ? !__sameListener(l[1], fn) : l[1] !== fn);
+    });
   };
   AudioNode.prototype._fire = function (type) {
     var event = { type: type, target: this };
@@ -914,12 +921,23 @@
       if (this._id !== undefined) vhost("load", this._id);
     };
     vproto.canPlayType = function (type) {
+      if (typeof __mediaCanPlayType === "function") return __mediaCanPlayType(type);
       var t = String(type || "").toLowerCase();
       if (/^video\/(mp4|x-m4v|quicktime)\b/.test(t)) return "probably";
       if (/^video\/(webm|ogg)\b/.test(t)) return "maybe";
       if (/^audio\/(mpeg|mp3|mp4|aac|wav|ogg|flac)\b/.test(t)) return "probably";
       return "";
     };
+    Object.defineProperty(vproto, "error", {
+      configurable: true,
+      get: function () {
+        var s = vrefresh(this);
+        if (!s.error) return null;
+        return typeof MediaError !== "undefined"
+          ? new MediaError(4, "MEDIA_ERR_SRC_NOT_SUPPORTED")
+          : { code: 4, message: "MEDIA_ERR_SRC_NOT_SUPPORTED" };
+      },
+    });
     Object.defineProperty(vproto, "paused", { configurable: true, get: function () { return vrefresh(this).paused; } });
     Object.defineProperty(vproto, "ended", { configurable: true, get: function () { return vrefresh(this).ended; } });
     Object.defineProperty(vproto, "duration", { configurable: true, get: function () { return vrefresh(this).duration; } });

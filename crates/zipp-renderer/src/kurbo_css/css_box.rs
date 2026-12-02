@@ -141,6 +141,7 @@ impl CssBox {
     }
 
     /// Construct a bezpath drawing the outline
+    #[allow(dead_code)]
     pub fn outline(&self) -> BezPath {
         let mut path = BezPath::new();
 
@@ -152,6 +153,36 @@ impl CssBox {
         path.move_to(self.corner(Corner::TopLeft, CssBoxKind::BorderBox));
 
         path
+    }
+
+    /// Construct a closed bezpath along the centerline of the CSS outline at
+    /// `border_box.inflate(expand, expand)` with corner radii adjusted for the
+    /// radial expansion/contraction (`expand = outline_offset + outline_width * 0.5`).
+    pub fn outline_centerline_path(&self, expand: f64) -> Option<BezPath> {
+        let rect = self.border_box.inflate(expand, expand);
+        if rect.width() <= 0.0 || rect.height() <= 0.0 {
+            return None;
+        }
+        let adjust = |r: Vec2| -> Vec2 {
+            if r.x <= 0.0 || r.y <= 0.0 {
+                Vec2::ZERO
+            } else {
+                Vec2 {
+                    x: (r.x + expand).max(0.0),
+                    y: (r.y + expand).max(0.0),
+                }
+            }
+        };
+        let radii = NonUniformRoundedRectRadii {
+            top_left: adjust(self.border_radii.top_left),
+            top_right: adjust(self.border_radii.top_right),
+            bottom_right: adjust(self.border_radii.bottom_right),
+            bottom_left: adjust(self.border_radii.bottom_left),
+        };
+        let outline_box = Self::new(rect, Insets::ZERO, Insets::ZERO, 0.0, radii);
+        let mut path = outline_box.border_box_path();
+        path.close_path();
+        Some(path)
     }
 
     /// Construct a bezpath drawing the frame border

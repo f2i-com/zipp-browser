@@ -89,6 +89,7 @@ var softn = {};
       for (var i = 0; i < bodyText.length; i++) out[i] = bodyText.charCodeAt(i) & 0xff;
       return Promise.resolve(out);
     }
+    var streamObj = null;
     return {
       ok: ok,
       status: status,
@@ -96,6 +97,25 @@ var softn = {};
       url: url,
       redirected: false,
       type: "basic",
+      bodyUsed: false,
+      get body() {
+        if (streamObj) return streamObj;
+        if (typeof ReadableStream === "function") {
+          var selfResp = this;
+          streamObj = new ReadableStream({
+            start: function (ctrl) {
+              readBytes().then(function (u8) {
+                if (u8 && u8.byteLength > 0) ctrl.enqueue(u8);
+                ctrl.close();
+              }, function (e) { ctrl.error(e); });
+            }
+          });
+          var origReader = streamObj.getReader.bind(streamObj);
+          streamObj.getReader = function () { selfResp.bodyUsed = true; return origReader(); };
+          return streamObj;
+        }
+        return null;
+      },
       headers: headers,
       text: function () { return Promise.resolve(bodyText); },
       json: function () {

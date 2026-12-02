@@ -56,7 +56,59 @@ pub struct CachedEntry {
     pub stored_at: u64,
     pub expires_at: u64,
     pub must_revalidate: bool,
+    pub private: bool,
+    pub cookie_gen: u64,
+    /// Safe response headers (`set-cookie`/`set-cookie2` stripped) preserved for
+    /// cache hits and `304 Not Modified` header merging.
+    pub headers: Vec<(String, String)>,
     pub body: Arc<Vec<u8>>,
+}
+
+#[cfg(feature = "cookies")]
+#[inline]
+fn current_cookie_gen() -> u64 {
+    crate::cookies::generation()
+}
+
+#[cfg(not(feature = "cookies"))]
+#[inline]
+fn current_cookie_gen() -> u64 {
+    0
+}
+
+fn collect_safe_headers(headers: &HeaderMap) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (name, val) in headers {
+        let k = name.as_str().to_ascii_lowercase();
+        if k == "set-cookie" || k == "set-cookie2" {
+            continue;
+        }
+        if let Ok(v) = val.to_str() {
+            out.push((k, sanitize_header(v)));
+        }
+    }
+    out
+}
+
+fn merge_304_headers(prev: &[(String, String)], incoming: &HeaderMap) -> Vec<(String, String)> {
+    let mut updated_names = HashSet::new();
+    let mut out = Vec::new();
+    for (name, val) in incoming {
+        let k = name.as_str().to_ascii_lowercase();
+        if k == "set-cookie" || k == "set-cookie2" {
+            continue;
+        }
+        if let Ok(v) = val.to_str() {
+            updated_names.insert(k.clone());
+            out.push((k, sanitize_header(v)));
+        }
+    }
+    for (k, v) in prev {
+        if !updated_names.contains(k) {
+            out.push((k.clone(), v.clone()));
+        }
+    }
+    out
 }
 
 /// Result of looking up a URL in the cache.
@@ -313,6 +365,7 @@ fn looks_like_static_asset(url: &str, content_type: &str) -> bool {
 struct CacheDirectives {
     no_store: bool,
     no_cache: bool,
+    public: bool,
     private: bool,
     must_revalidate: bool,
     immutable: bool,
@@ -323,6 +376,7 @@ fn parse_cache_control(headers: &HeaderMap) -> CacheDirectives {
     let mut d = CacheDirectives {
         no_store: false,
         no_cache: false,
+        public: false,
         private: false,
         must_revalidate: false,
         immutable: false,
@@ -336,6 +390,8 @@ fn parse_cache_control(headers: &HeaderMap) -> CacheDirectives {
                 d.no_store = true;
             } else if t.eq_ignore_ascii_case("no-cache") {
                 d.no_cache = true;
+            } else if t.eq_ignore_ascii_case("public") {
+                d.public = true;
             } else if t.eq_ignore_ascii_case("private") {
                 d.private = true;
             } else if t.eq_ignore_ascii_case("must-revalidate") {
@@ -462,7 +518,7 @@ fn parse_http_date(raw: &str) -> Option<u64> {
         let year: i64 = parts[4].parse().ok()?;
         (year, month, day, parts[3])
     };
-    if year < 1970 || day == 0 || day > days_in_month(year, month) {
+    if !(1970..=9999).contains(&year) || day == 0 || day > days_in_month(year, month) {
         return None;
     }
     let (h, m, sec) = parse_hms(hms)?;
@@ -485,38 +541,76 @@ fn header_str(headers: &HeaderMap, name: reqwest::header::HeaderName) -> Option<
         .map(sanitize_header)
 }
 
-/// Because this cache keys on `(bucket, ua_variant, url)` and sends fixed
-/// `Sec-Fetch-*` headers per bucket, `Vary` headers referencing only
-/// `Accept-Encoding`, `Origin`, `User-Agent`, `Sec-Fetch-*`, or
-/// `Upgrade-Insecure-Requests` are safe to cache. Responses varying on
-/// `Cookie`, `Authorization`, `Accept`, `Accept-Language`, `*`, or custom
-/// headers are still rejected so authenticated/negotiated content never leaks.
-fn vary_forbids_cache(headers: &HeaderMap) -> bool {
+/// Returns `(forbids_cache, varies_on_sec_fetch)`.
+/// Responses varying on `Origin`, `Cookie`, `Authorization`, `Accept`,
+/// `Accept-Language`, `*`, or custom headers are always rejected.
+/// `Sec-Fetch-*` is rejected on `"doc"` (CSRF/Fetch-Metadata protection) and
+/// forces memory-only `private` caching on `"sub"` (so Google Fonts CSS still
+/// caches in memory while never persisting to disk or leaking across auth changes).
+fn inspect_vary(headers: &HeaderMap, bucket: &str) -> (bool, bool) {
+    let mut varies_sec_fetch = false;
     for val in headers.get_all(reqwest::header::VARY) {
-        let Ok(s) = val.to_str() else { return true };
+        let Ok(s) = val.to_str() else { return (true, false) };
         for part in s.split(',') {
             let p = part.trim();
             if p.is_empty() {
                 continue;
             }
-            let safe = p.eq_ignore_ascii_case("accept-encoding")
-                || p.eq_ignore_ascii_case("origin")
-                || p.eq_ignore_ascii_case("user-agent")
-                || p.eq_ignore_ascii_case("sec-fetch-dest")
+            if p.eq_ignore_ascii_case("sec-fetch-dest")
                 || p.eq_ignore_ascii_case("sec-fetch-mode")
                 || p.eq_ignore_ascii_case("sec-fetch-site")
+            {
+                if bucket.starts_with("doc") {
+                    return (true, true);
+                }
+                varies_sec_fetch = true;
+                continue;
+            }
+            let safe = p.eq_ignore_ascii_case("accept-encoding")
+                || p.eq_ignore_ascii_case("user-agent")
                 || p.eq_ignore_ascii_case("upgrade-insecure-requests");
             if !safe {
-                return true;
+                return (true, varies_sec_fetch);
             }
         }
     }
-    false
+    (false, varies_sec_fetch)
+}
+
+/// Returns `true` if a speculative preload response is safe to deliver/reuse
+/// (i.e. carries no `Set-Cookie`, no `Cache-Control: no-store`, and no
+/// uncacheable `Vary` header).
+pub fn is_preload_safe_response(headers: &HeaderMap) -> bool {
+    if headers.contains_key(reqwest::header::SET_COOKIE) {
+        return false;
+    }
+    let cc = parse_cache_control(headers);
+    if cc.no_store {
+        return false;
+    }
+    let (forbids, _) = inspect_vary(headers, "sub");
+    !forbids
+}
+
+/// Returns `true` if an HTML document response is safe to keep in the fast
+/// in-memory back/forward `PAGE_CACHE` (no `Set-Cookie`, no `no-store`/`no-cache`/`max-age=0`,
+/// and no uncacheable `Vary` header).
+pub fn is_doc_page_cacheable(headers: &HeaderMap) -> bool {
+    if headers.contains_key(reqwest::header::SET_COOKIE) {
+        return false;
+    }
+    let cc = parse_cache_control(headers);
+    if cc.no_store || cc.no_cache || cc.max_age == Some(0) {
+        return false;
+    }
+    let (forbids, _) = inspect_vary(headers, "doc");
+    !forbids
 }
 
 struct CachePolicy {
     expires_at: u64,
     must_revalidate: bool,
+    private: bool,
     disk_persist: bool,
 }
 
@@ -538,21 +632,27 @@ fn evaluate_policy(
     if headers.contains_key(reqwest::header::SET_COOKIE) {
         return None;
     }
-    if vary_forbids_cache(headers) {
+    let (forbids_vary, varies_sec_fetch) = inspect_vary(headers, bucket);
+    if forbids_vary {
         return None;
     }
     let cc = parse_cache_control(headers);
     if cc.no_store {
         return None;
     }
-    // Never write `Cache-Control: private` responses to the persistent disk cache.
-    let disk_persist = !cc.private;
+    let private = cc.private || varies_sec_fetch;
+    let auth_sensitive = bucket.starts_with("doc") || !looks_like_static_asset(url, content_type);
+    // Never persist `private` or auth-sensitive (`doc`/non-static API) responses
+    // to disk unless explicitly marked `Cache-Control: public`, so cookie-jar
+    // mutations (login/logout) can never be bypassed via disk reload.
+    let disk_persist = !private && (!auth_sensitive || cc.public);
 
     if cc.no_cache || cc.max_age == Some(0) {
         // Store only if we can conditionally revalidate later.
         return has_validators.then_some(CachePolicy {
             expires_at: 0,
             must_revalidate: true,
+            private,
             disk_persist,
         });
     }
@@ -563,12 +663,14 @@ fn evaluate_policy(
             return has_validators.then_some(CachePolicy {
                 expires_at: 0,
                 must_revalidate: true,
+                private,
                 disk_persist,
             });
         }
         return Some(CachePolicy {
             expires_at: now.saturating_add(remaining),
             must_revalidate: cc.must_revalidate,
+            private,
             disk_persist,
         });
     }
@@ -577,6 +679,7 @@ fn evaluate_policy(
         return Some(CachePolicy {
             expires_at: now.saturating_add(IMMUTABLE_DEFAULT_SECS),
             must_revalidate: false,
+            private,
             disk_persist,
         });
     }
@@ -589,22 +692,25 @@ fn evaluate_policy(
             return Some(CachePolicy {
                 expires_at: exp_ts,
                 must_revalidate: cc.must_revalidate,
+                private,
                 disk_persist,
             });
         }
         return has_validators.then_some(CachePolicy {
             expires_at: 0,
             must_revalidate: true,
+            private,
             disk_persist,
         });
     }
 
     // Heuristic freshness: static subresources get a short fresh window; dynamic
     // documents/API JSON without explicit `max-age` only keep validators for 304.
-    if bucket != "doc" && looks_like_static_asset(url, content_type) {
+    if !bucket.starts_with("doc") && looks_like_static_asset(url, content_type) {
         return Some(CachePolicy {
             expires_at: now.saturating_add(STATIC_HEURISTIC_SECS),
             must_revalidate: false,
+            private,
             disk_persist,
         });
     }
@@ -612,6 +718,7 @@ fn evaluate_policy(
         return Some(CachePolicy {
             expires_at: 0,
             must_revalidate: true,
+            private,
             disk_persist,
         });
     }
@@ -686,6 +793,10 @@ fn decode_disk_entry(mut raw: Vec<u8>) -> Option<CachedEntry> {
     if url.is_empty() {
         return None;
     }
+    let mut hdrs = Vec::new();
+    if !content_type.is_empty() {
+        hdrs.push(("content-type".to_string(), content_type.clone()));
+    }
     Some(CachedEntry {
         url,
         bucket,
@@ -696,8 +807,28 @@ fn decode_disk_entry(mut raw: Vec<u8>) -> Option<CachedEntry> {
         stored_at,
         expires_at,
         must_revalidate,
+        private: false,
+        cookie_gen: current_cookie_gen(),
+        headers: hdrs,
         body: Arc::new(raw),
     })
+}
+
+fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::File::create(path)
+    }
 }
 
 fn write_entry_to_disk(dir: &Path, key: &str, entry: &CachedEntry) -> bool {
@@ -705,7 +836,7 @@ fn write_entry_to_disk(dir: &Path, key: &str, entry: &CachedEntry) -> bool {
     let seq = WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = dir.join(format!("{key}.{}.{seq}.tmp", std::process::id()));
     let header = encode_disk_header(entry);
-    let wrote_ok = std::fs::File::create(&tmp).and_then(|file| {
+    let wrote_ok = create_private_file(&tmp).and_then(|file| {
         let mut w = std::io::BufWriter::new(file);
         w.write_all(header.as_bytes())?;
         w.write_all(&entry.body)?;
@@ -713,7 +844,7 @@ fn write_entry_to_disk(dir: &Path, key: &str, entry: &CachedEntry) -> bool {
     });
     if wrote_ok.is_ok() {
         if std::fs::rename(&tmp, &path).is_err() {
-            let _ = std::fs::remove_file(&path);
+            std::thread::sleep(std::time::Duration::from_millis(10));
             if std::fs::rename(&tmp, &path).is_err() {
                 let _ = std::fs::remove_file(&tmp);
                 return false;
@@ -761,6 +892,8 @@ impl HttpCache {
                                     if writes.is_multiple_of(TRIM_EVERY_WRITES) {
                                         trim_disk_dir(&dir_owned, max_disk_bytes, Some(&keys_bg));
                                     }
+                                } else if let Ok(mut k) = keys_bg.write() {
+                                    k.remove(&key);
                                 }
                             }
                             DiskOp::Remove(key) => {
@@ -892,13 +1025,71 @@ impl HttpCache {
                 }
             },
         };
+        self.evaluate_lookup_entry(entry)
+    }
+
+    /// Non-blocking cache lookup for async callers: resolves memory hits and
+    /// definite misses immediately without touching disk; returns
+    /// `Err((effective_bucket, key))` only when a disk file exists and should
+    /// be loaded via `spawn_blocking` -> [`Self::lookup_disk_resolved`].
+    pub fn lookup_mem_or_disk_hint(&self, bucket: &str, url: &str) -> Result<Lookup, (String, String)> {
+        if self.is_disabled() || !(url.starts_with("http://") || url.starts_with("https://")) {
+            return Ok(Lookup::Miss);
+        }
+        let eff = self.effective_bucket(bucket);
+        let key = cache_key(&eff, url);
+        let entry = {
+            let mut mem = self.mem.lock().unwrap_or_else(|e| e.into_inner());
+            mem.get(&key).filter(|e| e.url == url && e.bucket == eff.as_ref())
+        };
+        if let Some(e) = entry {
+            return Ok(self.evaluate_lookup_entry(e));
+        }
+        let has_disk = self.dir.is_some()
+            && self
+                .disk_keys
+                .read()
+                .map(|k| k.contains(&key))
+                .unwrap_or(false);
+        if has_disk {
+            Err((eff.into_owned(), key))
+        } else {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            Ok(Lookup::Miss)
+        }
+    }
+
+    /// Blocking disk load half paired with [`Self::lookup_mem_or_disk_hint`].
+    pub fn lookup_disk_resolved(&self, key: &str, eff_bucket: &str, url: &str) -> Lookup {
+        match self.read_disk(key, eff_bucket, url) {
+            Some(e) => {
+                self.mem
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key.to_string(), e.clone());
+                self.evaluate_lookup_entry(e)
+            }
+            None => {
+                self.misses.fetch_add(1, Ordering::Relaxed);
+                Lookup::Miss
+            }
+        }
+    }
+
+    fn evaluate_lookup_entry(&self, entry: CachedEntry) -> Lookup {
+        // Invalidate HTML documents, `private` responses, and non-static API payloads
+        // whenever the browser's cookie jar mutates (login/logout/session update) so
+        // authenticated state changes are immediately visible.
+        let auth_sensitive = entry.bucket.starts_with("doc")
+            || entry.private
+            || !looks_like_static_asset(&entry.url, &entry.content_type);
+        if auth_sensitive && entry.cookie_gen != current_cookie_gen() {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            return Lookup::Miss;
+        }
 
         let now = unix_now();
-        if !entry.must_revalidate && entry.expires_at > now {
-            self.hits.fetch_add(1, Ordering::Relaxed);
-            Lookup::Fresh(entry)
-        } else if entry.expires_at > now {
-            // `must-revalidate` still serves fresh while not expired.
+        if entry.expires_at > now {
             self.hits.fetch_add(1, Ordering::Relaxed);
             Lookup::Fresh(entry)
         } else if entry.etag.is_some() || entry.last_modified.is_some() {
@@ -956,6 +1147,9 @@ impl HttpCache {
             stored_at: now,
             expires_at: policy.expires_at,
             must_revalidate: policy.must_revalidate,
+            private: policy.private,
+            cookie_gen: current_cookie_gen(),
+            headers: collect_safe_headers(headers),
             body,
         };
         self.mem.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), entry.clone());
@@ -983,10 +1177,27 @@ impl HttpCache {
         let has_validators = etag.is_some() || last_modified.is_some();
         let eff = self.effective_bucket(bucket);
         let key = cache_key(&eff, url);
+        let merged_headers = merge_304_headers(&previous.headers, headers);
+        let cgen = current_cookie_gen();
         self.revalidated.fetch_add(1, Ordering::Relaxed);
 
+        // Build merged HeaderMap so 304 responses that omit Cache-Control/Vary
+        // still inherit the stored entry's caching/privacy restrictions (RFC 9111).
+        let mut merged_map = HeaderMap::new();
+        for (k, v) in &merged_headers {
+            if let (Ok(name), Ok(val)) = (
+                reqwest::header::HeaderName::from_bytes(k.as_bytes()),
+                reqwest::header::HeaderValue::from_str(v),
+            ) {
+                merged_map.append(name, val);
+            }
+        }
+        for val in headers.get_all(reqwest::header::SET_COOKIE) {
+            merged_map.append(reqwest::header::SET_COOKIE, val.clone());
+        }
+
         let Some(policy) =
-            evaluate_policy(bucket, url, 200, &content_type, headers, has_validators, now)
+            evaluate_policy(bucket, url, 200, &content_type, &merged_map, has_validators, now)
         else {
             // 304 carried `no-store`, `Set-Cookie`, or uncacheable `Vary`: evict stored copy.
             self.remove_key(&key);
@@ -1000,10 +1211,15 @@ impl HttpCache {
                 stored_at: now,
                 expires_at: 0,
                 must_revalidate: true,
+                private: previous.private,
+                cookie_gen: cgen,
+                headers: merged_headers,
                 body: previous.body,
             };
         };
 
+        let effective_private = previous.private || policy.private;
+        let effective_disk_persist = policy.disk_persist && !effective_private;
         let updated = CachedEntry {
             url: previous.url,
             bucket: previous.bucket,
@@ -1014,9 +1230,12 @@ impl HttpCache {
             stored_at: now,
             expires_at: policy.expires_at,
             must_revalidate: policy.must_revalidate,
+            private: effective_private,
+            cookie_gen: cgen,
+            headers: merged_headers,
             body: previous.body,
         };
-        if policy.disk_persist {
+        if effective_disk_persist {
             self.write_disk(&key, &updated);
         } else {
             self.remove_disk_key(&key);
@@ -1037,17 +1256,18 @@ impl HttpCache {
     }
 
     fn remove_disk_key(&self, key: &str) {
+        // Hold `writer_tx` across both `disk_keys` removal and channel send so
+        // `DiskOp::Remove` is always ordered consistently with concurrent `write_disk`.
+        let guard = self.writer_tx.lock().unwrap_or_else(|e| e.into_inner());
         let had_disk = self
             .disk_keys
             .write()
             .map(|mut k| k.remove(key))
             .unwrap_or(false);
-        if !had_disk && self.dir.is_none() {
+        if !had_disk {
             return;
         }
-        if let Ok(guard) = self.writer_tx.lock()
-            && let Some(ref tx) = *guard
-        {
+        if let Some(ref tx) = *guard {
             let _ = tx.send(DiskOp::Remove(key.to_string()));
         } else if let Some(path) = self.disk_path(key) {
             let _ = std::fs::remove_file(path);
@@ -1061,7 +1281,15 @@ impl HttpCache {
 
     /// Purge all cached entries from memory and disk. Returns `(entries_removed, bytes_freed)`.
     pub fn clear(&self) -> (usize, u64) {
-        self.flush_disk_writer();
+        // Hold `writer_tx` across flush + clear so no concurrent `write_disk`
+        // can enqueue a write between draining the writer and deleting files.
+        let guard = self.writer_tx.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref tx) = *guard {
+            let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+            if tx.send(DiskOp::Flush(ack_tx)).is_ok() {
+                let _ = ack_rx.recv();
+            }
+        }
         let (mem_count, mem_bytes) = self.mem.lock().unwrap_or_else(|e| e.into_inner()).clear();
         if let Ok(mut k) = self.disk_keys.write() {
             k.clear();
@@ -1083,6 +1311,7 @@ impl HttpCache {
                 }
             }
         }
+        drop(guard);
         self.hits.store(0, Ordering::Relaxed);
         self.revalidated.store(0, Ordering::Relaxed);
         self.misses.store(0, Ordering::Relaxed);
@@ -1143,9 +1372,11 @@ impl HttpCache {
         if self.dir.is_none() {
             return;
         }
-        if let Ok(guard) = self.writer_tx.lock()
-            && let Some(ref tx) = *guard
-        {
+        let guard = self.writer_tx.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(mut k) = self.disk_keys.write() {
+            k.insert(key.to_string());
+        }
+        if let Some(ref tx) = *guard {
             let _ = tx.send(DiskOp::Write {
                 key: key.to_string(),
                 entry: entry.clone(),
@@ -1153,6 +1384,7 @@ impl HttpCache {
             });
             return;
         }
+        drop(guard);
         // Fallback if background thread couldn't spawn.
         if let Some(ref dir) = self.dir
             && write_entry_to_disk(dir, key, entry)
@@ -1388,6 +1620,38 @@ mod tests {
         h_gf.insert(VARY, HeaderValue::from_static("Sec-Fetch-Dest, Sec-Fetch-Mode, Sec-Fetch-Site"));
         cache.store("sub", css_url, 200, &h_gf, b"@font-face{}".to_vec());
         assert!(matches!(cache.lookup("sub", css_url), Lookup::Fresh(_)));
+
+        // Document responses with `Vary: Sec-Fetch-Site` must NOT be cached.
+        let mut h_doc_sfs = HeaderMap::new();
+        h_doc_sfs.insert(CACHE_CONTROL, HeaderValue::from_static("max-age=600"));
+        h_doc_sfs.insert(VARY, HeaderValue::from_static("Sec-Fetch-Site"));
+        cache.store("doc", "https://bank.example/account", 200, &h_doc_sfs, b"<html>acct</html>".to_vec());
+        assert!(matches!(cache.lookup("doc", "https://bank.example/account"), Lookup::Miss));
+
+        // 304 revalidation must preserve `private` and never write private responses to disk.
+        let priv_url = "https://bank.example/api/profile.js";
+        let mut h_priv = HeaderMap::new();
+        h_priv.insert(CACHE_CONTROL, HeaderValue::from_static("private, no-cache"));
+        h_priv.insert(ETAG, HeaderValue::from_static("\"p1\""));
+        cache.store("sub", priv_url, 200, &h_priv, b"var user=1;".to_vec());
+        let prev_priv = match cache.lookup("sub", priv_url) {
+            Lookup::Revalidate(e) => e,
+            other => panic!("expected Revalidate for private no-cache, got {other:?}"),
+        };
+        let mut h304_plain = HeaderMap::new();
+        h304_plain.insert(CACHE_CONTROL, HeaderValue::from_static("max-age=300"));
+        let refreshed = cache.revalidate_304("sub", priv_url, prev_priv, &h304_plain);
+        assert!(refreshed.private, "304 must preserve previous.private");
+        cache.flush_disk_writer();
+        let cache_disk_only = HttpCache::with_dir(Some(dir.clone()));
+        assert!(
+            matches!(cache_disk_only.lookup("sub", priv_url), Lookup::Miss),
+            "private response must not be persisted to disk after 304"
+        );
+
+        // Extreme HTTP-date years must return None instead of overflowing.
+        assert!(parse_http_date("Sun, 06 Nov 99999999999999999 08:49:37 GMT").is_none());
+        assert!(parse_http_date("Sun, 06 Nov 10000 08:49:37 GMT").is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

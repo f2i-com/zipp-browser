@@ -186,10 +186,11 @@ impl MobileCookieJar {
                 let v = v.trim();
                 match k_low.as_str() {
                     "domain" => {
-                        let d = v.trim_start_matches('.').to_ascii_lowercase();
+                        let d = v.trim_start_matches('.').trim_end_matches('.').to_ascii_lowercase();
                         if d.is_empty()
                             || !d.contains('.')
                             || d.parse::<std::net::IpAddr>().is_ok()
+                            || is_mobile_public_suffix(&d)
                             || !domain_matches(&host, &d)
                         {
                             return false;
@@ -241,10 +242,11 @@ impl MobileCookieJar {
         if secure && !is_https {
             return false;
         }
-        if name.starts_with("__Secure-") && (!secure || !is_https) {
+        let name_low = name.to_ascii_lowercase();
+        if name_low.starts_with("__secure-") && (!secure || !is_https) {
             return false;
         }
-        if name.starts_with("__Host-") && (!secure || !is_https || !host_only || path != "/") {
+        if name_low.starts_with("__host-") && (!secure || !is_https || !host_only || path != "/") {
             return false;
         }
 
@@ -263,6 +265,18 @@ impl MobileCookieJar {
                     && c.http_only
                     && c.path == path
                     && matches_domain(&host, &c.domain, c.host_only)
+            })
+        {
+            return persistent_changed;
+        }
+        // RFC 6265bis: non-secure origins cannot overwrite or shadow an existing Secure cookie.
+        if !is_https
+            && list.iter().any(|c| {
+                c.name == name
+                    && c.secure
+                    && (matches_domain(&host, &c.domain, c.host_only)
+                        || matches_domain(&c.domain, &domain, host_only))
+                    && (path_matches(&path, &c.path) || path_matches(&c.path, &path))
             })
         {
             return persistent_changed;
@@ -577,6 +591,7 @@ impl MobileHttpCache {
                     !t.is_empty() && !t.eq_ignore_ascii_case("accept-encoding")
                 })
         }) {
+            self.remove_key(&key);
             return;
         }
 
@@ -950,7 +965,7 @@ fn parse_http_date(raw: &str) -> Option<u64> {
     } else {
         return None;
     };
-    if !(1..=31).contains(&day) || year < 1970 {
+    if !(1..=31).contains(&day) || !(1970..=9999).contains(&year) {
         return None;
     }
     let y = year - i64::from(month <= 2);
@@ -963,7 +978,29 @@ fn parse_http_date(raw: &str) -> Option<u64> {
     if days < 0 {
         return Some(0);
     }
-    Some((days as u64) * 86_400 + u64::from(hh) * 3600 + u64::from(mm) * 60 + u64::from(ss))
+    Some(
+        (days as u64)
+            .checked_mul(86_400)?
+            .checked_add(u64::from(hh) * 3600 + u64::from(mm) * 60 + u64::from(ss))?,
+    )
+}
+
+fn is_mobile_public_suffix(domain: &str) -> bool {
+    const PSL: &[&str] = &[
+        "ac.uk", "co.uk", "gov.uk", "ltd.uk", "me.uk", "net.uk", "nhs.uk", "org.uk",
+        "asn.au", "com.au", "edu.au", "gov.au", "id.au", "net.au", "org.au",
+        "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp", "ed.jp",
+        "co.nz", "net.nz", "org.nz", "govt.nz", "ac.nz",
+        "co.in", "net.in", "org.in", "gov.in", "ac.in",
+        "com.br", "net.br", "org.br", "gov.br", "edu.br",
+        "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
+        "com.hk", "com.sg", "com.tw", "com.mx", "com.tr", "co.kr", "co.za", "co.il", "co.id",
+        "github.io", "gitlab.io", "pages.dev", "workers.dev", "vercel.app", "netlify.app",
+        "herokuapp.com", "appspot.com", "cloudfront.net", "s3.amazonaws.com",
+        "azurewebsites.net", "firebaseapp.com", "web.app", "fly.dev", "onrender.com",
+        "railway.app", "repl.co", "surge.sh", "glitch.me",
+    ];
+    PSL.iter().any(|s| domain.eq_ignore_ascii_case(s))
 }
 
 fn unix_now() -> u64 {

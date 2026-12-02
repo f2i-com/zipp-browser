@@ -34,7 +34,7 @@ winit = { workspace = true }
 keyboard-types = { workspace = true }
 
 # Networking (merged from blitz-net)
-tokio = { workspace = true, features = ["sync", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
 reqwest = { workspace = true, features = ["charset", "rustls-tls", "http2", "gzip", "brotli", "deflate"] }
 data-url = { workspace = true }
 

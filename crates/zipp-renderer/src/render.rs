@@ -44,7 +44,7 @@ use style::{
 
 use kurbo::{self, Affine, BezPath, Insets, Point, Rect, Stroke, Vec2};
 use peniko::{self, Fill, ImageData, ImageSampler};
-use style::values::generics::color::{ColorOrAuto, GenericColor};
+use style::values::generics::color::ColorOrAuto;
 use taffy::Layout;
 
 /// Short-lived painter that walks a resolved [`BaseDocument`] and emits draw
@@ -64,6 +64,12 @@ pub struct DocumentPainter<'dom> {
     /// Cached root background color (resolved from <html> or <body> once at
     /// construction time to avoid DOM traversal on every frame).
     pub(crate) cached_bg_color: Option<Color>,
+    /// When `<html>` has no background (transparent color and all `background-image: none`)
+    /// and its first `<body>` child does, CSS Backgrounds Level 3 §2.11.2 propagates
+    /// `<body>`'s background to the viewport canvas; this stores that `<body>` node ID so
+    /// `paint_scene` paints its background images across the canvas and `<body>` itself
+    /// skips double-painting its own background.
+    pub(crate) propagated_body_bg_id: Option<usize>,
     /// Optional partial-repaint filter: `(target_nodes, ancestor_nodes)`.
     /// Elements strictly prior to the first target node skip drawing while
     /// ancestors still push clips and scroll offsets.
@@ -89,34 +95,57 @@ impl<'dom> DocumentPainter<'dom> {
 
         let layer_manager = LayerManager::default();
 
-        // Pre-compute root background color once to avoid DOM traversal
-        // on every frame. Checks <html> first, falls back to <body>.
-        let cached_bg_color = {
+        // Pre-compute root background color (and CSS Backgrounds Level 3 §2.11.2
+        // canvas background propagation from `<body>` when `<html>` has neither a
+        // non-transparent `background-color` nor any `background-image`).
+        let (cached_bg_color, propagated_body_bg_id) = {
+            use style::values::generics::image::GenericImage;
             let root_element = dom.as_ref().root_element();
-            let html_color = root_element
-                .primary_styles()
-                .map(|s| s.clone_background_color())
-                .unwrap_or(GenericColor::TRANSPARENT_BLACK);
-            if html_color == GenericColor::TRANSPARENT_BLACK {
-                root_element
-                    .children
+            let root_styles = root_element.primary_styles();
+            let html_bg_color = root_styles
+                .as_ref()
+                .map(|s| {
+                    let cur = s.clone_color();
+                    s.clone_background_color()
+                        .resolve_to_absolute(&cur)
+                        .as_srgb_color()
+                })
+                .unwrap_or(Color::TRANSPARENT);
+            let html_has_bg_image = root_styles.as_ref().is_some_and(|s| {
+                s.get_background()
+                    .background_image
+                    .0
                     .iter()
-                    .find_map(|id| {
-                        dom.as_ref()
-                            .get_node(*id)
-                            .filter(|node| node.data.is_element_with_tag_name(&local_name!("body")))
-                    })
-                    .and_then(|body| body.primary_styles())
-                    .map(|style| {
-                        let current_color = style.clone_color();
-                        style
-                            .clone_background_color()
-                            .resolve_to_absolute(&current_color)
-                            .as_srgb_color()
-                    })
+                    .any(|img| !matches!(img, GenericImage::None))
+            });
+            if html_bg_color.components[3] == 0.0 && !html_has_bg_image {
+                let body_node = root_element.children.iter().find_map(|id| {
+                    dom.as_ref()
+                        .get_node(*id)
+                        .filter(|node| node.data.is_element_with_tag_name(&local_name!("body")))
+                });
+                if let Some(body) = body_node
+                    && let Some(style) = body.primary_styles()
+                {
+                    let current_color = style.clone_color();
+                    let body_col = style
+                        .clone_background_color()
+                        .resolve_to_absolute(&current_color)
+                        .as_srgb_color();
+                    let body_has_image = style
+                        .get_background()
+                        .background_image
+                        .0
+                        .iter()
+                        .any(|img| !matches!(img, GenericImage::None));
+                    let propagated = (body_col.components[3] > 0.0 || body_has_image)
+                        .then_some(body.id);
+                    (Some(body_col), propagated)
+                } else {
+                    (None, None)
+                }
             } else {
-                let current_color = root_element.primary_styles().unwrap().clone_color();
-                Some(html_color.resolve_to_absolute(&current_color).as_srgb_color())
+                (Some(html_bg_color), None)
             }
         };
 
@@ -153,6 +182,7 @@ impl<'dom> DocumentPainter<'dom> {
             layer_manager,
             selection_ranges,
             cached_bg_color,
+            propagated_body_bg_id,
             skip_targets: None,
             skip_reached: Cell::new(false),
         }
@@ -211,10 +241,14 @@ impl<'dom> DocumentPainter<'dom> {
     pub fn paint_scene(&self, scene: &mut (impl PaintScene + BlurLayer)) {
         // Render starting from the root element (not the root node).
         let root_element = self.dom.as_ref().root_element();
-        let bg_width = (self.width as f32).max(root_element.final_layout.size.width);
-        let bg_height = (self.height as f32).max(root_element.final_layout.size.height);
+        let bg_width = (self.width as f32).max(root_element.final_layout.size.width * self.scale as f32);
+        let bg_height = (self.height as f32).max(root_element.final_layout.size.height * self.scale as f32);
 
-        // Paint the background using the cached color (computed once in new()).
+        let viewport_scroll = self.dom.as_ref().viewport_scroll();
+
+        // Paint the background using the cached color (computed once in new()),
+        // plus any `<body>` `background-image` propagated to the viewport canvas
+        // per CSS Backgrounds Level 3 §2.11.2.
         if self.skip_targets.is_none() {
             if let Some(bg_color) = self.cached_bg_color {
                 let rect = Rect::from_origin_size(
@@ -222,6 +256,57 @@ impl<'dom> DocumentPainter<'dom> {
                     (bg_width as f64, bg_height as f64),
                 );
                 scene.fill(Fill::NonZero, Affine::IDENTITY, bg_color, None, &rect);
+            }
+            if let Some(body_id) = self.propagated_body_bg_id
+                && let Some(body_node) = self.dom.as_ref().get_node(body_id)
+                && let Some(body_elem) = body_node.element_data()
+                && let Some(body_style) = body_node.primary_styles()
+                && body_style
+                    .get_background()
+                    .background_image
+                    .0
+                    .iter()
+                    .any(|img| !matches!(img, style::values::generics::image::GenericImage::None))
+            {
+                let html_border_top = root_element.final_layout.border.top as f64;
+                let canvas_pos = Point {
+                    x: self.initial_x - viewport_scroll.x,
+                    y: self.initial_y - viewport_scroll.y + html_border_top,
+                };
+                let canvas_w = bg_width as f64;
+                let canvas_h = (bg_height as f64 - html_border_top * self.scale).max(0.0);
+                if canvas_w > 0.0 && canvas_h > 0.0 {
+                    let canvas_box = CssBox::new(
+                        Rect::new(0.0, 0.0, canvas_w, canvas_h),
+                        Insets::ZERO,
+                        Insets::ZERO,
+                        0.0,
+                        NonUniformRoundedRectRadii {
+                            top_left: Vec2::ZERO,
+                            top_right: Vec2::ZERO,
+                            bottom_right: Vec2::ZERO,
+                            bottom_left: Vec2::ZERO,
+                        },
+                    );
+                    let canvas_tf = Affine::translate(canvas_pos.to_vec2() * self.scale);
+                    let body_cx = ElementCx {
+                        child_transform: Affine::IDENTITY,
+                        context: self,
+                        frame: canvas_box,
+                        scale: self.scale,
+                        style: (*body_style).clone(),
+                        pos: canvas_pos,
+                        node: body_node,
+                        element: body_elem,
+                        transform: canvas_tf,
+                        #[cfg(feature = "svg")]
+                        svg: body_elem.svg_arc(),
+                        text_input: None,
+                        list_item: None,
+                        devtools: self.dom.devtools(),
+                    };
+                    body_cx.draw_propagated_canvas_bg_images(scene);
+                }
             }
         }
 
@@ -231,7 +316,6 @@ impl<'dom> DocumentPainter<'dom> {
             return;
         }
 
-        let viewport_scroll = self.dom.as_ref().viewport_scroll();
         let root_id = root_element.id;
 
         self.render_element(
@@ -308,10 +392,10 @@ impl<'dom> DocumentPainter<'dom> {
             return;
         }
 
-        // Hide elements with a visibility style other than visible
-        if styles.get_inherited_box().visibility != StyloVisibility::Visible {
-            return;
-        }
+        // Hide elements with a visibility style other than visible, EXCEPT do
+        // not early-return: a `visibility: visible` descendant inside a
+        // `visibility: hidden` parent must still paint (CSS 2.1 §11.2).
+        let self_visible = styles.get_inherited_box().visibility == StyloVisibility::Visible;
 
         // Opacity: hide fully transparent elements; partial opacity uses layer compositing
         let opacity = styles.get_effects().opacity;
@@ -335,32 +419,79 @@ impl<'dom> DocumentPainter<'dom> {
         }
         let has_opacity = opacity < 1.0;
 
-        // TODO: account for overflow_x vs overflow_y
         let overflow_x = styles.get_box().overflow_x;
         let overflow_y = styles.get_box().overflow_y;
         let el_data = node.element_data();
         let is_image = el_data
             .and_then(|e| e.raster_image_data())
             .is_some();
+        let is_video = el_data.is_some_and(|e| e.name.local == local_name!("video"));
+        let is_canvas = el_data.is_some_and(|e| e.canvas_data().is_some());
+        #[cfg(feature = "svg")]
+        let is_svg = el_data.is_some_and(|e| e.svg_arc().is_some());
+        #[cfg(not(feature = "svg"))]
+        let is_svg = false;
         let is_sub_doc = el_data
             .and_then(|el| el.sub_doc_data())
             .is_some();
         let is_text_input = el_data
             .and_then(|el| el.text_input_data())
             .is_some();
+        let is_replaced_clip = is_image || is_video || is_canvas;
         // `overflow` on the root element is the viewport's (CSS Overflow 3,
         // "propagation"), which the surface's own edges already clip: clipping
         // `<html>`'s box too hid what is in its border -- the browser's
         // toolbar, in the band its top border reserves -- on every page that
         // sets `html { overflow: hidden }`, as full-screen apps do.
-        let is_root = node_id == self.dom.as_ref().root_element().id;
-        let should_clip = is_image
+        let root_element = self.dom.as_ref().root_element();
+        let root_id = root_element.id;
+        let is_root = node_id == root_id;
+        // Per CSS Overflow Module Level 3 §3.3, when `<html>` has `overflow: visible`
+        // on both axes, `<body>`'s overflow (e.g. `body { overflow-x: hidden }`)
+        // propagates to the viewport rather than clipping `<body>`'s box.
+        let is_body_propagated = el_data.is_some_and(|e| e.name.local == local_name!("body"))
+            && root_element.primary_styles().is_some_and(|rs| {
+                let rb = rs.get_box();
+                rb.overflow_x == Overflow::Visible && rb.overflow_y == Overflow::Visible
+            });
+        let svg_needs_clip = is_svg
+            && (!matches!(overflow_x, Overflow::Visible)
+                || !matches!(overflow_y, Overflow::Visible)
+                || !matches!(
+                    styles.clone_object_fit(),
+                    style::properties::generated::longhands::object_fit::computed_value::T::Contain
+                        | style::properties::generated::longhands::object_fit::computed_value::T::Fill
+                ));
+        let clip_x = is_replaced_clip
+            || svg_needs_clip
             || is_sub_doc
             || is_text_input
-            || (!is_root && (!matches!(overflow_x, Overflow::Visible) || !matches!(overflow_y, Overflow::Visible)));
+            || (!is_root && !is_body_propagated && !matches!(overflow_x, Overflow::Visible));
+        let clip_y = is_replaced_clip
+            || svg_needs_clip
+            || is_sub_doc
+            || is_text_input
+            || (!is_root && !is_body_propagated && !matches!(overflow_y, Overflow::Visible));
+        let should_clip = clip_x || clip_y;
+        let clip_to_content_box =
+            is_replaced_clip || svg_needs_clip || is_text_input || is_sub_doc;
 
-        // Apply padding/border offset to inline root
-        let (layout, box_position) = self.node_position(node_id, location);
+        // Apply padding/border offset and dynamic fixed/sticky positioning.
+        let (layout, mut box_position) = self.node_position(node_id, location);
+        if node.is_viewport_fixed(root_id) {
+            box_position = Point {
+                x: self.initial_x + layout.location.x as f64,
+                y: self.initial_y + layout.location.y as f64,
+            };
+        } else if styles.clone_position()
+            == style::properties::generated::longhands::position::computed_value::T::Sticky
+        {
+            let vp_scroll = self.dom.as_ref().viewport_scroll();
+            let vp_dims = (self.width as f64 / self.scale, self.height as f64 / self.scale);
+            let (sdx, sdy) = node.sticky_offset(vp_scroll, vp_dims);
+            box_position.x += sdx;
+            box_position.y += sdy;
+        }
         let taffy::Layout {
             size,
             border,
@@ -374,61 +505,109 @@ impl<'dom> DocumentPainter<'dom> {
             y: scaled_pb.top,
         };
         let content_box_size = kurbo::Size {
-            width: (size.width as f64 - scaled_pb.left - scaled_pb.right) * self.scale,
-            height: (size.height as f64 - scaled_pb.top - scaled_pb.bottom) * self.scale,
+            width: ((size.width as f64 - scaled_pb.left - scaled_pb.right).max(0.0)) * self.scale,
+            height: ((size.height as f64 - scaled_pb.top - scaled_pb.bottom).max(0.0)) * self.scale,
+        };
+        let padding_box_size = kurbo::Size {
+            width: ((size.width as f64 - border.left as f64 - border.right as f64).max(0.0))
+                * self.scale,
+            height: ((size.height as f64 - border.top as f64 - border.bottom as f64).max(0.0))
+                * self.scale,
         };
 
-        // Don't render things that are out of view (only valid when neither an
-        // ancestor nor this element applies a CSS transform, since a transform
-        // like `translate(-50%, -50%)` or `translateY(...)` can move an element
-        // whose layout position is off-screen right back into the viewport).
-        if ancestor_transform == Affine::IDENTITY && !zipp_dom::has_2d_transform(styles.get_box()) {
-            let scaled_x = (box_position.x - self.initial_x) * self.scale;
-            let scaled_y = (box_position.y - self.initial_y) * self.scale;
+        // Don't render things that are out of view (only valid when this element
+        // does not apply its own CSS transform or filter, since a local transform
+        // like `translate(-50%, -50%)` or a `drop-shadow`/`blur` filter can shift
+        // or expand paint outside the layout box).
+        if !zipp_dom::has_2d_transform(styles.get_box()) && styles.get_effects().filter.0.is_empty()
+        {
+            // Compute exact outset paint margin from non-inset box-shadows and outlines
+            // so elements with shadows/outlines still cull accurately instead of
+            // disabling culling across entire subtrees.
+            let mut outset_margin = 0.0f64;
+            for shadow in styles.get_effects().box_shadow.0.iter() {
+                if !shadow.inset {
+                    let spread = shadow.spread.px().max(0.0) as f64;
+                    let blur = shadow.base.blur.px().max(0.0) as f64;
+                    let off = shadow
+                        .base
+                        .horizontal
+                        .px()
+                        .abs()
+                        .max(shadow.base.vertical.px().abs()) as f64;
+                    outset_margin =
+                        outset_margin.max((spread + blur * 2.5 + off) * self.scale + 2.0);
+                }
+            }
+            let ow = styles.get_outline().outline_width.0.to_f32_px() as f64;
+            if ow > 0.0 {
+                let oo = styles.get_outline().outline_offset.to_f32_px().max(0.0) as f64;
+                outset_margin = outset_margin.max((ow + oo) * self.scale + 2.0);
+            }
+
             let scaled_content_width = content_size.width.max(size.width) as f64 * self.scale;
             let scaled_content_height = content_size.height.max(size.height) as f64 * self.scale;
-            // Account for outset box-shadows and outlines so elements right outside the
-            // viewport/clip edge don't have their shadows clipped out prematurely.
-            let has_outset_paint = !styles.get_effects().box_shadow.0.is_empty()
-                || styles.get_outline().outline_width.0.to_f32_px() > 0.0;
-            if !has_outset_paint {
-                if scaled_y > self.height as f64
-                    || scaled_y + scaled_content_height < 0.0
-                    || scaled_x > self.width as f64
-                    || scaled_x + scaled_content_width < 0.0
+            let dev_x0 = box_position.x * self.scale - outset_margin;
+            let dev_y0 = box_position.y * self.scale - outset_margin;
+            let dev_x1 = box_position.x * self.scale + scaled_content_width + outset_margin;
+            let dev_y1 = box_position.y * self.scale + scaled_content_height + outset_margin;
+
+            let (screen_x0, screen_y0, screen_x1, screen_y1) =
+                if ancestor_transform == Affine::IDENTITY {
+                    (dev_x0, dev_y0, dev_x1, dev_y1)
+                } else {
+                    let p0 = ancestor_transform * Point::new(dev_x0, dev_y0);
+                    let p1 = ancestor_transform * Point::new(dev_x1, dev_y0);
+                    let p2 = ancestor_transform * Point::new(dev_x0, dev_y1);
+                    let p3 = ancestor_transform * Point::new(dev_x1, dev_y1);
+                    (
+                        p0.x.min(p1.x).min(p2.x).min(p3.x),
+                        p0.y.min(p1.y).min(p2.y).min(p3.y),
+                        p0.x.max(p1.x).max(p2.x).max(p3.x),
+                        p0.y.max(p1.y).max(p2.y).max(p3.y),
+                    )
+                };
+
+            if node.stacking_context.is_none() && !ancestor_passthrough {
+                let vp_x0 = self.initial_x * self.scale;
+                let vp_y0 = self.initial_y * self.scale;
+                if screen_y0 > vp_y0 + self.height as f64
+                    || screen_y1 < vp_y0
+                    || screen_x0 > vp_x0 + self.width as f64
+                    || screen_x1 < vp_x0
                 {
                     return;
                 }
-                // `scene.clip_bounds()` is in device coordinates (including `initial_x`/`initial_y`),
-                // so compare against `box_position * scale` (not `scaled_x`/`scaled_y`) so `<iframe>`
-                // and safe-area-inset sub-documents are never mis-culled.
-                if node.stacking_context.is_none()
-                    && !ancestor_passthrough
-                    && let Some((cx0, cy0, cx1, cy1)) = scene.clip_bounds()
-                {
-                    let dev_x = box_position.x * self.scale;
-                    let dev_y = box_position.y * self.scale;
-                    if dev_y > cy1
-                        || dev_y + scaled_content_height < cy0
-                        || dev_x > cx1
-                        || dev_x + scaled_content_width < cx0
-                    {
+                if let Some((cx0, cy0, cx1, cy1)) = scene.clip_bounds() {
+                    if screen_y0 > cy1 || screen_y1 < cy0 || screen_x0 > cx1 || screen_x1 < cx0 {
                         return;
                     }
                 }
             }
         }
 
-        // Optimise zero-area (/very small area) clips by not rendering at all
-        let clip_area = content_box_size.width * content_box_size.height;
-        if should_clip && clip_area < 0.01 {
-            return;
-        }
+        // CSS overflow clips to the padding box (content box for replaced
+        // elements / inputs / sub-documents). Never skip painting borders or
+        // backgrounds when the clip box is zero-area (e.g. `<hr>` with
+        // `height: 0; border-width: 1px; overflow: hidden`), and allow 16:9
+        // `height: 0; padding-top: 56.25%; overflow: hidden` wrappers whose
+        // padding box has non-zero area!
+        let clip_box_size = if clip_to_content_box {
+            content_box_size
+        } else {
+            padding_box_size
+        };
+        let clip_w_zero = clip_x && clip_box_size.width < 0.01;
+        let clip_h_zero = clip_y && clip_box_size.height < 0.01;
+        let skip_clipped_contents = should_clip && (clip_w_zero || clip_h_zero);
 
         if ancestor_passthrough {
+            if skip_clipped_contents {
+                return;
+            }
             let mut cx = self.element_cx(node, layout, box_position, ancestor_transform);
             if should_clip {
-                let clip = if is_text_input || is_sub_doc {
+                let clip = if clip_to_content_box {
                     cx.frame.content_box_path()
                 } else {
                     cx.frame.padding_box_path()
@@ -457,162 +636,203 @@ impl<'dom> DocumentPainter<'dom> {
             return;
         }
 
-        // `filter: blur()`. Painted into an offscreen surface and blurred on
-        // pop, so a decorative glow reads as a soft wash instead of the hard
-        // opaque disc it used to be.
-        let blur_radius: Option<f32> = styles
-            .get_effects()
-            .filter
-            .0
-            .iter()
-            .find_map(|f| match f {
-                style::values::computed::Filter::Blur(len) => {
-                    let px = len.0.px();
-                    (px >= 0.5).then_some(px * self.scale as f32)
-                }
-                _ => None,
-            });
-        // `backdrop-filter: blur()` — blur what is already behind this element
-        // before painting it. Done BEFORE `push_blur_layer` so the backdrop is
-        // read from the real surface rather than an empty offscreen one.
-        let backdrop_blur: Option<f32> = styles
-            .get_effects()
-            .backdrop_filter
-            .0
-            .iter()
-            .find_map(|f| match f {
-                style::values::computed::Filter::Blur(len) => {
-                    let px = len.0.px();
-                    (px >= 0.5).then_some(px * self.scale as f32)
-                }
-                _ => None,
-            });
-        if let Some(r) = backdrop_blur {
-            let x0 = (box_position.x * self.scale) as f32;
-            let y0 = (box_position.y * self.scale) as f32;
-            scene.apply_backdrop_blur(
-                r,
-                (
-                    x0,
-                    y0,
-                    x0 + (size.width as f64 * self.scale) as f32,
-                    y0 + (size.height as f64 * self.scale) as f32,
-                ),
-            );
-        }
-
-        if let Some(r) = blur_radius {
-            scene.push_blur_layer(r);
-        }
-
         let mut cx = self.element_cx(node, layout, box_position, ancestor_transform);
 
-        cx.draw_outline(scene);
-        cx.draw_outset_box_shadow(scene);
+        let current_color = styles.clone_color();
+        let effects = styles.get_effects();
 
-        // Opacity layer if box has opacity.
-        //
-        // The layer must NOT clip. It used to be given `border_box_path()` as
-        // its clip shape, which the backend installs as a real clip region for
-        // everything drawn inside -- including `draw_children`. Any descendant
-        // that legitimately paints outside the parent's border box (a shadow, a
-        // negative margin, an absolutely positioned child, a transform) was cut
-        // off the moment the parent had `opacity` on it. `opacity` groups its
-        // subtree for compositing; it does not clip it. Overflow clipping is
-        // applied separately by the `should_clip` layer just below, which is
-        // where it belongs.
+        // CSS Compositing/Masking/Filter spec stacking order (outermost -> innermost):
+        //   1. `mix-blend-mode` / `opacity` / `isolation: isolate`
+        //   2. `mask-image`
+        //   3. `clip-path`
+        //   4. `backdrop-filter` (reads underlying canvas behind offscreen layers,
+        //      clipped by `clip-path` & `mask-image`, faded by `opacity`)
+        //   5. `filter` (wraps shadows, backgrounds, borders, children, outlines)
+        let blend_mix = resolve_mix_blend_mode(effects.mix_blend_mode);
+        let is_isolated = matches!(
+            styles.get_box().isolation,
+            style::computed_values::isolation::T::Isolate
+        );
+        let needs_group = has_opacity || blend_mix != peniko::Mix::Normal || is_isolated;
+
+        let mask_data = if self_visible {
+            let vp_x0 = (self.initial_x * self.scale).floor() as i32;
+            let vp_y0 = (self.initial_y * self.scale).floor() as i32;
+            rasterize_css_mask(
+                &styles,
+                cx.element,
+                &cx.frame,
+                cx.transform,
+                self.scale,
+                &current_color,
+                (
+                    vp_x0,
+                    vp_y0,
+                    vp_x0.saturating_add(self.width as i32),
+                    vp_y0.saturating_add(self.height as i32),
+                ),
+                scene.clip_bounds(),
+            )
+        } else {
+            None
+        };
+        let css_clip_path = resolve_css_clip_path(&styles.get_svg().clip_path, &cx.frame, self.scale);
+        let backdrop_ops = if self_visible && !effects.backdrop_filter.0.is_empty() {
+            collect_filter_ops(&effects.backdrop_filter.0, &current_color, self.scale)
+        } else {
+            Vec::new()
+        };
+        let filter_ops = if !effects.filter.0.is_empty() {
+            collect_filter_ops(&effects.filter.0, &current_color, self.scale)
+        } else {
+            Vec::new()
+        };
+        let has_filter = !filter_ops.is_empty();
+        let is_collapsed_table = matches!(
+            &cx.element.special_data,
+            SpecialElementData::TableRoot(t)
+                if t.border_collapse == BorderCollapse::Collapse && t.num_cols > 0 && t.num_rows > 0
+        );
+
         let unclipped = cx.frame.border_box.inflate(1.0e5, 1.0e5);
-        self.layer_manager.maybe_with_layer(
+        self.layer_manager.maybe_with_blend_layer(
             scene,
-            has_opacity,
+            needs_group,
+            blend_mix,
             opacity,
             cx.transform,
             &unclipped,
             |scene| {
-                cx.draw_background(scene);
-                cx.draw_inset_box_shadow(scene);
-                cx.draw_table_row_backgrounds(scene);
-                cx.draw_table_borders(scene);
-                cx.draw_border(scene);
-                cx.stroke_devtools(scene);
+                if mask_data.is_some() {
+                    scene.push_mask_layer();
+                }
+                if let Some(ref cp) = css_clip_path {
+                    scene.push_clip_layer(cx.transform, cp);
+                }
 
-                // Clip layer only if box requires clipping; avoid allocating BezPath
-                // when unclipped or when clipping to a sharp-corner rectangle.
-                let clip_transform = cx.transform;
-                let clip_rect = if should_clip && cx.frame.border_radii.average() == 0.0 {
-                    Some(if is_text_input || is_sub_doc {
+                // `backdrop-filter`: blur/color-filter what is painted behind
+                // this element, clipped to its exact rounded/transformed border box.
+                if !backdrop_ops.is_empty() {
+                    let border_path = cx.frame.border_box_path();
+                    scene.apply_backdrop_filter(&backdrop_ops, cx.transform, &border_path);
+                }
+
+                if has_filter {
+                    scene.push_filter_layer(filter_ops);
+                }
+
+                if self_visible {
+                    cx.draw_outset_box_shadow(scene);
+                    cx.draw_background(scene);
+                    cx.draw_inset_box_shadow(scene);
+                    cx.draw_table_row_backgrounds(scene);
+                    cx.draw_table_borders(scene);
+                    if !is_collapsed_table {
+                        cx.draw_border(scene);
+                    }
+                    cx.stroke_devtools(scene);
+                }
+
+                if !skip_clipped_contents {
+                    // Clip layer only if box requires clipping; avoid allocating BezPath
+                    // when unclipped or when clipping to a sharp-corner rectangle.
+                    let clip_transform = cx.transform;
+                    let base_rect = if clip_to_content_box {
                         cx.frame.content_box
                     } else {
                         cx.frame.padding_box
-                    })
-                } else {
-                    None
-                };
-                let clip_path = if should_clip && clip_rect.is_none() {
-                    Some(if is_text_input || is_sub_doc {
-                        cx.frame.content_box_path()
+                    };
+                    let single_axis_clip = should_clip && (clip_x != clip_y);
+                    let clip_rect = if single_axis_clip {
+                        let pad = 1.0e5;
+                        Some(Rect::new(
+                            if clip_x { base_rect.x0 } else { base_rect.x0 - pad },
+                            if clip_y { base_rect.y0 } else { base_rect.y0 - pad },
+                            if clip_x { base_rect.x1 } else { base_rect.x1 + pad },
+                            if clip_y { base_rect.y1 } else { base_rect.y1 + pad },
+                        ))
+                    } else if should_clip && cx.frame.border_radii.average() == 0.0 {
+                        Some(base_rect)
                     } else {
-                        cx.frame.padding_box_path()
-                    })
-                } else {
-                    None
-                };
-                let mut paint_contents = |scene: &mut _| {
-                    // Now that background has been drawn, offset pos and cx in order to draw our contents scrolled
-                    let content_position = Point {
-                        x: content_position.x - node.scroll_offset.x,
-                        y: content_position.y - node.scroll_offset.y,
+                        None
                     };
-                    cx.pos = Point {
-                        x: cx.pos.x - node.scroll_offset.x,
-                        y: cx.pos.y - node.scroll_offset.y,
+                    let clip_path = if should_clip && clip_rect.is_none() {
+                        Some(if clip_to_content_box {
+                            cx.frame.content_box_path()
+                        } else {
+                            cx.frame.padding_box_path()
+                        })
+                    } else {
+                        None
                     };
-                    // Not the transform as well: the element's own content
-                    // (its text, a text field's) is drawn at a position
-                    // already scrolled, and scrolled twice, a <pre>'s lines
-                    // moved at double the speed of the text area under it.
-                    cx.draw_image(scene);
-                    cx.draw_media_controls(scene);
-                    #[cfg(feature = "svg")]
-                    cx.draw_svg(scene);
-                    cx.draw_canvas(scene);
-                    cx.draw_sub_document(scene);
-                    cx.draw_input(scene);
-                    cx.draw_text_input_text(scene, content_position);
-                    cx.draw_inline_layout(scene, content_position);
-                    cx.draw_select_arrow(scene);
-                    cx.draw_marker(scene, content_position);
-                    if !is_sub_doc && cx.element.name.local != local_name!("iframe") {
-                        cx.draw_children(scene);
+                    let mut paint_contents = |scene: &mut _| {
+                        // Now that background has been drawn, offset pos and cx in order to draw our contents scrolled
+                        let content_position = Point {
+                            x: content_position.x - node.scroll_offset.x,
+                            y: content_position.y - node.scroll_offset.y,
+                        };
+                        cx.pos = Point {
+                            x: cx.pos.x - node.scroll_offset.x,
+                            y: cx.pos.y - node.scroll_offset.y,
+                        };
+                        if self_visible {
+                            cx.draw_image(scene);
+                            cx.draw_media_controls(scene);
+                            #[cfg(feature = "svg")]
+                            cx.draw_svg(scene);
+                            cx.draw_canvas(scene);
+                            cx.draw_sub_document(scene);
+                            cx.draw_input(scene);
+                            cx.draw_text_input_text(scene, content_position);
+                            cx.draw_select_arrow(scene);
+                            cx.draw_marker(scene, content_position);
+                        }
+                        // Inline layouts check per-span `visibility` so a
+                        // `visibility: visible` `<span>` inside a hidden block still paints.
+                        cx.draw_inline_layout(scene, content_position);
+                        if !is_sub_doc && cx.element.name.local != local_name!("iframe") {
+                            cx.draw_children(scene);
+                        }
+                    };
+                    if let Some(ref rect) = clip_rect {
+                        self.layer_manager.maybe_with_layer(
+                            scene,
+                            true,
+                            1.0,
+                            clip_transform,
+                            rect,
+                            paint_contents,
+                        );
+                    } else if let Some(ref clip) = clip_path {
+                        self.layer_manager.maybe_with_layer(
+                            scene,
+                            true,
+                            1.0,
+                            clip_transform,
+                            clip,
+                            paint_contents,
+                        );
+                    } else {
+                        paint_contents(scene);
                     }
-                };
-                if let Some(ref rect) = clip_rect {
-                    self.layer_manager.maybe_with_layer(
-                        scene,
-                        true,
-                        1.0,
-                        clip_transform,
-                        rect,
-                        paint_contents,
-                    );
-                } else if let Some(ref clip) = clip_path {
-                    self.layer_manager.maybe_with_layer(
-                        scene,
-                        true,
-                        1.0,
-                        clip_transform,
-                        clip,
-                        paint_contents,
-                    );
-                } else {
-                    paint_contents(scene);
+                }
+
+                // Outlines paint over the border and background (CSS 2.1 Appendix E step 10).
+                if self_visible {
+                    cx.draw_outline(scene);
+                }
+
+                if has_filter {
+                    scene.pop_filter_layer();
+                }
+                if css_clip_path.is_some() {
+                    scene.pop_layer();
+                }
+                if let Some((mask_pm, mx, my, luminance)) = mask_data {
+                    scene.pop_mask_layer(&mask_pm, mx, my, luminance);
                 }
             },
         );
-
-        if blur_radius.is_some() {
-            scene.pop_blur_layer();
-        }
     }
 
     #[inline]
@@ -673,12 +893,13 @@ impl<'dom> DocumentPainter<'dom> {
         let node_local = Affine::translate(box_position.to_vec2() * scale);
         let mut transform = ancestor_transform * node_local;
 
-        // Reference box for resolve percentage transforms
+        // Reference box for resolving percentage transforms (in CSS pixels;
+        // `resolve_2d_transform` multiplies resolved translations/origin by `scale`).
         let reference_box = euclid::Rect::new(
             euclid::Point2D::new(CSSPixelLength::new(0.0), CSSPixelLength::new(0.0)),
             euclid::Size2D::new(
-                CSSPixelLength::new(frame.border_box.width() as f32),
-                CSSPixelLength::new(frame.border_box.height() as f32),
+                CSSPixelLength::new(layout.size.width),
+                CSSPixelLength::new(layout.size.height),
             ),
         );
 
@@ -744,8 +965,13 @@ fn to_image_quality(image_rendering: ImageRendering) -> peniko::ImageQuality {
     }
 }
 
-/// Ensure that the `resized_image` field has a correctly sized image
-fn to_peniko_image(image: &RasterImageData, quality: peniko::ImageQuality) -> peniko::ImageBrush {
+/// Build a peniko `ImageBrush` with explicit horizontal/vertical extend modes.
+pub(super) fn to_peniko_image_with_extend(
+    image: &RasterImageData,
+    quality: peniko::ImageQuality,
+    x_extend: peniko::Extend,
+    y_extend: peniko::Extend,
+) -> peniko::ImageBrush {
     peniko::ImageBrush {
         image: ImageData {
             data: image.data.clone(),
@@ -755,12 +981,17 @@ fn to_peniko_image(image: &RasterImageData, quality: peniko::ImageQuality) -> pe
             alpha_type: peniko::ImageAlphaType::Alpha,
         },
         sampler: ImageSampler {
-            x_extend: peniko::Extend::Pad,
-            y_extend: peniko::Extend::Pad,
+            x_extend,
+            y_extend,
             quality,
             alpha: 1.0,
         },
     }
+}
+
+/// Ensure that the `resized_image` field has a correctly sized image
+fn to_peniko_image(image: &RasterImageData, quality: peniko::ImageQuality) -> peniko::ImageBrush {
+    to_peniko_image_with_extend(image, quality, peniko::Extend::Pad, peniko::Extend::Pad)
 }
 
 /// A context of loaded and hot data to draw the element from
@@ -789,6 +1020,40 @@ fn convert_rect(rect: &parley::BoundingBox) -> kurbo::Rect {
 }
 
 impl ElementCx<'_> {
+    fn selection_bg_color(&self) -> Option<Color> {
+        let sel_style = self.node.stylo_element_data.get().and_then(|d| {
+            d.styles
+                .pseudos
+                .get(&style::selector_parser::PseudoElement::Selection)
+                .cloned()
+        })?;
+        let cur = sel_style.clone_color();
+        let bg = sel_style
+            .clone_background_color()
+            .resolve_to_absolute(&cur)
+            .as_srgb_color();
+        (bg.components[3] > 0.0).then_some(bg)
+    }
+
+    fn placeholder_color(&self) -> Option<Color> {
+        let ph_style = self.node.stylo_element_data.get().and_then(|d| {
+            d.styles
+                .pseudos
+                .get(&style::selector_parser::PseudoElement::Placeholder)
+                .cloned()
+        })?;
+        let opacity = ph_style.get_effects().opacity;
+        let col = ph_style
+            .get_inherited_text()
+            .color
+            .as_srgb_color()
+            .multiply_alpha(opacity);
+        // Preserve explicit `opacity: 0` / `color: transparent` as `Some(transparent)`
+        // rather than `None`, so callers hide the placeholder instead of falling back
+        // to the default 0.55 alpha (used by floating-label inputs like GitHub's).
+        Some(col)
+    }
+
     fn draw_inline_layout(&self, scene: &mut (impl PaintScene + BlurLayer), pos: Point) {
         if self.node.flags.is_inline_root() {
             let text_layout = self.element
@@ -800,8 +1065,9 @@ impl ElementCx<'_> {
 
             // Down its box by its offset (a button's text, centred in it).
             let y = pos.y + f64::from(text_layout.v_offset);
-            let transform =
-                Affine::translate((pos.x * self.scale, y * self.scale)) * self.transform;
+            let transform = self
+                .transform
+                .pre_translate(Vec2::new(pos.x * self.scale, y * self.scale));
 
             // Render text selection highlight (if any) using cached selection ranges
             if let Some(&(sel_start, sel_end)) = self.context.selection_ranges.get(&self.node.id) {
@@ -811,10 +1077,11 @@ impl ElementCx<'_> {
                     transform,
                     sel_start,
                     sel_end,
+                    self.selection_bg_color(),
                 );
             }
 
-            // Backgrounds of inline elements, behind the glyphs. Inline
+            // Backgrounds & borders of inline elements, behind the glyphs. Inline
             // elements are parley style spans rather than Taffy nodes, so the
             // ordinary box-painting path never reaches them.
             crate::text::draw_inline_backgrounds(
@@ -822,14 +1089,89 @@ impl ElementCx<'_> {
                 text_layout.layout.lines(),
                 self.context.dom,
                 transform,
+                self.scale,
             );
 
-            // Render text
-            crate::text::draw_text_runs(
+            // Render text (with `text-overflow: ellipsis` and/or `-webkit-line-clamp`)
+            let ellipsis_max_x = {
+                use style::values::specified::text::TextOverflowSide;
+                let clips_x = !matches!(self.style.get_box().overflow_x, Overflow::Visible);
+                let to = &self.style.get_text().text_overflow;
+                if clips_x
+                    && (matches!(to.second, TextOverflowSide::Ellipsis)
+                        || matches!(to.first, TextOverflowSide::Ellipsis))
+                {
+                    Some(self.frame.content_box.width() as f32)
+                } else {
+                    None
+                }
+            };
+            let line_clamp = {
+                let lc = self.style.get_box().clone__webkit_line_clamp();
+                if !lc.is_none() && !matches!(self.style.get_box().overflow_y, Overflow::Visible) {
+                    Some((lc.0.max(1) as usize, self.frame.content_box.width() as f32))
+                } else {
+                    None
+                }
+            };
+
+            // CSS `background-clip: text`: rasterize the text glyphs into an alpha
+            // mask pixmap, paint the text-clipped background layers into a mask
+            // layer, and composite them clipped to the glyph outlines.
+            if self.has_text_clipped_background() {
+                let b = self.frame.border_box;
+                let corners = [
+                    self.transform * Point::new(b.x0, b.y0),
+                    self.transform * Point::new(b.x1, b.y0),
+                    self.transform * Point::new(b.x0, b.y1),
+                    self.transform * Point::new(b.x1, b.y1),
+                ];
+                let mut x0 = corners.iter().map(|p| p.x).fold(f64::INFINITY, f64::min).floor() as i32;
+                let mut y0 = corners.iter().map(|p| p.y).fold(f64::INFINITY, f64::min).floor() as i32;
+                let mut x1 = corners.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max).ceil() as i32;
+                let mut y1 = corners.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max).ceil() as i32;
+                let vp_x0 = (self.context.initial_x * self.scale).floor() as i32;
+                let vp_y0 = (self.context.initial_y * self.scale).floor() as i32;
+                x0 = x0.max(vp_x0);
+                y0 = y0.max(vp_y0);
+                x1 = x1.min(vp_x0.saturating_add(self.context.width as i32));
+                y1 = y1.min(vp_y0.saturating_add(self.context.height as i32));
+                if let Some((cx0, cy0, cx1, cy1)) = scene.clip_bounds() {
+                    x0 = x0.max(cx0.floor() as i32);
+                    y0 = y0.max(cy0.floor() as i32);
+                    x1 = x1.min(cx1.ceil() as i32);
+                    y1 = y1.min(cy1.ceil() as i32);
+                }
+                let w = (x1 - x0).clamp(0, 4096) as u32;
+                let h = (y1 - y0).clamp(0, 4096) as u32;
+                if w > 0 && h > 0 {
+                    let mut mask_painter = crate::tinyskia::TinySkiaPainter::new(w, h);
+                    scene.swap_glyph_cache(&mut mask_painter);
+                    let mask_tf = Affine::translate((-x0 as f64, -y0 as f64)) * transform;
+                    crate::text::draw_text_runs_mask(
+                        &mut mask_painter,
+                        text_layout.layout.lines(),
+                        self.context.dom,
+                        mask_tf,
+                        self.scale,
+                        ellipsis_max_x,
+                        line_clamp,
+                    );
+                    scene.swap_glyph_cache(&mut mask_painter);
+                    scene.push_mask_layer();
+                    self.draw_text_clipped_background_layers(scene);
+                    scene.pop_mask_layer(&mask_painter.pixmap, x0, y0, false);
+                }
+            }
+
+            crate::text::draw_text_runs_clamped(
                 scene,
                 text_layout.layout.lines(),
                 self.context.dom,
                 transform,
+                self.scale,
+                ellipsis_max_x,
+                line_clamp,
             );
         }
     }
@@ -845,13 +1187,14 @@ impl ElementCx<'_> {
                 y: pos.y + y_offset,
             };
 
-            let transform =
-                Affine::translate((pos.x * self.scale, pos.y * self.scale)) * self.transform;
+            let transform = self
+                .transform
+                .pre_translate(Vec2::new(pos.x * self.scale, pos.y * self.scale));
 
             // A field never given a value holds the single space its editor
             // starts with: empty, as far as what was typed goes.
             let text = input_data.editor.raw_text();
-            let empty = text.is_empty() || (text == " " && self.node.attr(zipp_dom::local_name!("value")).is_none());
+            let empty = text.is_empty();
             // A password: evenly spaced dots, the caret and selection placed
             // by how many characters come before them.
             let secret = self
@@ -866,32 +1209,34 @@ impl ElementCx<'_> {
             let before = |index: usize| text.get(..index).map_or_else(|| text.chars().count(), |s| s.chars().count());
 
             if self.node.is_focussed() {
+                let sel_color = self.selection_bg_color().unwrap_or(SELECTION_COLOR);
+                let caret_w = 1.5 * self.scale;
                 // Render selection/caret
                 if let Some(mask) = &mask {
                     let selection = input_data.editor.raw_selection();
                     let (a, b) = (before(selection.anchor().index()), before(selection.focus().index()));
                     if a != b {
                         let rect = kurbo::Rect::new(mask.x(a.min(b)), mask.top, mask.x(a.max(b)), mask.bottom);
-                        scene.fill(Fill::NonZero, transform, SELECTION_COLOR, None, &rect);
+                        scene.fill(Fill::NonZero, transform, sel_color, None, &rect);
                     }
                     let color = self.style.get_inherited_text().color;
                     let caret_color = match &self.style.get_inherited_ui().caret_color.0 {
                         ColorOrAuto::Auto => color,
                         ColorOrAuto::Color(caret_color) => caret_color.resolve_to_absolute(&color),
                     };
-                    let caret = kurbo::Rect::new(mask.x(b), mask.top, mask.x(b) + 1.5, mask.bottom);
+                    let caret = kurbo::Rect::new(mask.x(b), mask.top, mask.x(b) + caret_w, mask.bottom);
                     scene.fill(Fill::NonZero, transform, caret_color.as_srgb_color(), None, &caret);
                 }
                 for (rect, _line_idx) in input_data.editor.selection_geometry().iter().filter(|_| mask.is_none()) {
                     scene.fill(
                         Fill::NonZero,
                         transform,
-                        SELECTION_COLOR,
+                        sel_color,
                         None,
                         &convert_rect(rect),
                     );
                 }
-                if let Some(cursor) = input_data.editor.cursor_geometry(1.5).filter(|_| mask.is_none()) {
+                if let Some(cursor) = input_data.editor.cursor_geometry(caret_w as f32).filter(|_| mask.is_none()) {
                     let color = self.style.get_inherited_text().color;
                     let caret_color = match &self.style.get_inherited_ui().caret_color.0 {
                         ColorOrAuto::Auto => color,
@@ -912,7 +1257,19 @@ impl ElementCx<'_> {
             if empty
                 && let Some(layout) = input_data.placeholder.as_ref().and_then(|p| p.try_layout())
             {
-                crate::text::draw_text_runs_faded(scene, layout.lines(), self.context.dom, transform, 0.55);
+                let ph_color = self.placeholder_color();
+                if ph_color.is_none_or(|c| c.components[3] > 0.0) {
+                    let ph_alpha = if ph_color.is_some() { 1.0 } else { 0.55 };
+                    crate::text::draw_text_runs_faded(
+                        scene,
+                        layout.lines(),
+                        self.context.dom,
+                        transform,
+                        ph_alpha,
+                        self.scale,
+                        ph_color,
+                    );
+                }
             }
 
             // Render text: a password as its dots.
@@ -924,6 +1281,7 @@ impl ElementCx<'_> {
                     input_data.editor.try_layout().unwrap().lines(),
                     self.context.dom,
                     transform,
+                    self.scale,
                 );
             }
         }
@@ -961,10 +1319,106 @@ impl ElementCx<'_> {
                 y: pos.y + y_offset as f64,
             };
 
-            let transform =
-                Affine::translate((pos.x * self.scale, pos.y * self.scale)) * self.transform;
+            let transform = self
+                .transform
+                .pre_translate(Vec2::new(pos.x * self.scale, pos.y * self.scale));
 
-            crate::text::draw_text_runs(scene, layout.lines(), self.context.dom, transform);
+            crate::text::draw_text_runs(
+                scene,
+                layout.lines(),
+                self.context.dom,
+                transform,
+                self.scale,
+            );
+        }
+    }
+
+    fn render_hoisted_child(
+        &self,
+        scene: &mut (impl PaintScene + BlurLayer),
+        node_id: usize,
+        hoisted_pos: taffy::Point<f32>,
+    ) {
+        let pos = kurbo::Point {
+            x: self.pos.x + hoisted_pos.x as f64,
+            y: self.pos.y + hoisted_pos.y as f64,
+        };
+        // Fast path: directly under this stacking context root (no intermediate
+        // overflow-clipping ancestors to apply).
+        let tree = self.context.dom.as_ref().tree();
+        let Some(child_node) = tree.get(node_id) else {
+            return;
+        };
+        let parent_id = child_node.layout_parent.get();
+        if parent_id == Some(self.node.id) || parent_id.is_none() {
+            self.render_node(scene, node_id, pos, self.child_transform);
+            return;
+        }
+
+        // Collect intermediate ancestors between the hoisted child and this
+        // stacking context root, outermost first, to honor any `overflow` clip
+        // that does not itself create a stacking context (CSS 2.1 §11.1.1).
+        let root_id = self.context.dom.as_ref().root_element().id;
+        let mut chain: Vec<usize> = Vec::new();
+        let mut cur = parent_id;
+        while let Some(id) = cur.filter(|&id| id != self.node.id) {
+            chain.push(id);
+            cur = tree.get(id).and_then(|n| n.layout_parent.get());
+        }
+        chain.reverse();
+
+        let mut clip_layers: Vec<(Affine, BezPath)> = Vec::new();
+        let mut acc_pos = self.pos;
+        for &anc_id in &chain {
+            let Some(anc) = tree.get(anc_id) else {
+                break;
+            };
+            let anc_pos = Point {
+                x: acc_pos.x + anc.final_layout.location.x as f64,
+                y: acc_pos.y + anc.final_layout.location.y as f64,
+            };
+            if anc_id != root_id
+                && let Some(st) = anc.primary_styles()
+            {
+                let b = st.get_box();
+                let cx = !matches!(b.overflow_x, Overflow::Visible);
+                let cy = !matches!(b.overflow_y, Overflow::Visible);
+                if cx || cy {
+                    let anc_frame = create_css_rect(&st, &anc.final_layout, self.scale);
+                    let anc_tf = self.child_transform
+                        * Affine::translate(anc_pos.to_vec2() * self.scale);
+                    let clip_path = if cx && cy {
+                        anc_frame.padding_box_path()
+                    } else {
+                        let pad = 1.0e5;
+                        let r = anc_frame.padding_box;
+                        let rect = Rect::new(
+                            if cx { r.x0 } else { r.x0 - pad },
+                            if cy { r.y0 } else { r.y0 - pad },
+                            if cx { r.x1 } else { r.x1 + pad },
+                            if cy { r.y1 } else { r.y1 + pad },
+                        );
+                        kurbo::Shape::to_path(&rect, 0.1)
+                    };
+                    clip_layers.push((anc_tf, clip_path));
+                }
+            }
+            acc_pos = Point {
+                x: anc_pos.x - anc.scroll_offset.x,
+                y: anc_pos.y - anc.scroll_offset.y,
+            };
+        }
+
+        if clip_layers.is_empty() {
+            self.render_node(scene, node_id, pos, self.child_transform);
+        } else {
+            for (tf, path) in &clip_layers {
+                scene.push_layer(peniko::Mix::Normal, 1.0, *tf, path);
+            }
+            self.render_node(scene, node_id, pos, self.child_transform);
+            for _ in 0..clip_layers.len() {
+                scene.pop_layer();
+            }
         }
     }
 
@@ -972,11 +1426,7 @@ impl ElementCx<'_> {
         // Negative z_index hoisted nodes
         if let Some(hoisted) = &self.node.stacking_context {
             for hoisted_child in hoisted.neg_z_hoisted_children() {
-                let pos = kurbo::Point {
-                    x: self.pos.x + hoisted_child.position.x as f64,
-                    y: self.pos.y + hoisted_child.position.y as f64,
-                };
-                self.render_node(scene, hoisted_child.node_id, pos, self.child_transform);
+                self.render_hoisted_child(scene, hoisted_child.node_id, hoisted_child.position);
             }
         }
 
@@ -990,55 +1440,105 @@ impl ElementCx<'_> {
         // Positive z_index hoisted nodes
         if let Some(hoisted) = &self.node.stacking_context {
             for hoisted_child in hoisted.pos_z_hoisted_children() {
-                let pos = kurbo::Point {
-                    x: self.pos.x + hoisted_child.position.x as f64,
-                    y: self.pos.y + hoisted_child.position.y as f64,
-                };
-                self.render_node(scene, hoisted_child.node_id, pos, self.child_transform);
+                self.render_hoisted_child(scene, hoisted_child.node_id, hoisted_child.position);
             }
         }
     }
 
     #[cfg(feature = "svg")]
     fn draw_svg(&self, scene: &mut (impl PaintScene + BlurLayer)) {
-        use style::properties::generated::longhands::object_fit::computed_value::T as ObjectFit;
-
         let Some(svg) = self.svg else {
             return;
         };
 
-        let width = self.frame.content_box.width() as u32;
-        let height = self.frame.content_box.height() as u32;
+        let width = self.frame.content_box.width() as f32;
+        let height = self.frame.content_box.height() as f32;
         let svg_size = svg.size();
+        if width <= 0.0 || height <= 0.0 || svg_size.width() <= 0.0 || svg_size.height() <= 0.0 {
+            return;
+        }
 
         let x = self.frame.content_box.origin().x;
         let y = self.frame.content_box.origin().y;
 
-        let object_position = self.style.clone_object_position();
+        // Inline `<svg>` honors SVG `preserveAspectRatio` (default `xMidYMid meet`)
+        // instead of stretching non-uniformly via CSS `object-fit: fill`.
+        let (x, y, x_scale, y_scale) = if self.element.name.local == local_name!("svg") {
+            let par = self
+                .element
+                .attr(local_name!("preserveaspectratio"))
+                .unwrap_or("xMidYMid meet");
+            let mut parts = par.split_whitespace();
+            let first = parts.next().unwrap_or("xMidYMid");
+            let (align, meet_or_slice) = if first.eq_ignore_ascii_case("defer") {
+                (
+                    parts.next().unwrap_or("xMidYMid"),
+                    parts.next().unwrap_or("meet"),
+                )
+            } else {
+                (first, parts.next().unwrap_or("meet"))
+            };
+            let sx = width as f64 / svg_size.width() as f64;
+            let sy = height as f64 / svg_size.height() as f64;
+            if align.eq_ignore_ascii_case("none") {
+                (x, y, sx, sy)
+            } else {
+                let s = if meet_or_slice.eq_ignore_ascii_case("slice") {
+                    sx.max(sy)
+                } else {
+                    sx.min(sy)
+                };
+                let pw = svg_size.width() as f64 * s;
+                let ph = svg_size.height() as f64 * s;
+                let lower = align.to_ascii_lowercase();
+                let fx = if lower.starts_with("xmin") {
+                    0.0
+                } else if lower.starts_with("xmax") {
+                    1.0
+                } else {
+                    0.5
+                };
+                let fy = if lower.ends_with("ymin") {
+                    0.0
+                } else if lower.ends_with("ymax") {
+                    1.0
+                } else {
+                    0.5
+                };
+                (
+                    x + (width as f64 - pw) * fx,
+                    y + (height as f64 - ph) * fy,
+                    s,
+                    s,
+                )
+            }
+        } else {
+            let object_fit = self.style.clone_object_fit();
+            let object_position = self.style.clone_object_position();
 
-        // Apply object-fit algorithm
-        let container_size = taffy::Size {
-            width: width as f32,
-            height: height as f32,
+            // Apply object-fit algorithm (scale intrinsic CSS size to device pixels so
+            // `object-fit: none` / `scale-down` respect HiDPI scaling).
+            let container_size = taffy::Size { width, height };
+            let intrinsic_scaled = taffy::Size {
+                width: svg_size.width() * self.scale as f32,
+                height: svg_size.height() * self.scale as f32,
+            };
+            let paint_size = compute_object_fit(container_size, Some(intrinsic_scaled), object_fit);
+
+            // Compute object-position
+            let x_offset = object_position.horizontal.resolve(
+                CSSPixelLength::new(container_size.width - paint_size.width) / self.scale as f32,
+            ) * self.scale as f32;
+            let y_offset = object_position.vertical.resolve(
+                CSSPixelLength::new(container_size.height - paint_size.height) / self.scale as f32,
+            ) * self.scale as f32;
+            (
+                x + x_offset.px() as f64,
+                y + y_offset.px() as f64,
+                paint_size.width as f64 / svg_size.width() as f64,
+                paint_size.height as f64 / svg_size.height() as f64,
+            )
         };
-        let object_size = taffy::Size {
-            width: svg_size.width(),
-            height: svg_size.height(),
-        };
-        let paint_size = compute_object_fit(container_size, Some(object_size), ObjectFit::Contain);
-
-        // Compute object-position
-        let x_offset = object_position.horizontal.resolve(
-            CSSPixelLength::new(container_size.width - paint_size.width) / self.scale as f32,
-        ) * self.scale as f32;
-        let y_offset = object_position.vertical.resolve(
-            CSSPixelLength::new(container_size.height - paint_size.height) / self.scale as f32,
-        ) * self.scale as f32;
-        let x = x + x_offset.px() as f64;
-        let y = y + y_offset.px() as f64;
-
-        let x_scale = paint_size.width as f64 / object_size.width as f64;
-        let y_scale = paint_size.height as f64 / object_size.height as f64;
 
         let transform = self
             .transform
@@ -1059,8 +1559,14 @@ impl ElementCx<'_> {
             media.0.frame()
         });
         if let Some(image) = frame.as_ref().or(self.element.raster_image_data()) {
-            let width = self.frame.content_box.width() as u32;
-            let height = self.frame.content_box.height() as u32;
+            if image.width == 0 || image.height == 0 {
+                return;
+            }
+            let width = self.frame.content_box.width() as f32;
+            let height = self.frame.content_box.height() as f32;
+            if width <= 0.0 || height <= 0.0 {
+                return;
+            }
             let x = self.frame.content_box.origin().x;
             let y = self.frame.content_box.origin().y;
 
@@ -1069,16 +1575,15 @@ impl ElementCx<'_> {
             let image_rendering = self.style.clone_image_rendering();
             let quality = to_image_quality(image_rendering);
 
-            // Apply object-fit algorithm
-            let container_size = taffy::Size {
-                width: width as f32,
-                height: height as f32,
+            // Apply object-fit algorithm (intrinsic pixels are CSS pixels, so
+            // multiply by `self.scale` for `none` / `scale-down` on HiDPI).
+            let container_size = taffy::Size { width, height };
+            let object_size_scaled = taffy::Size {
+                width: image.width as f32 * self.scale as f32,
+                height: image.height as f32 * self.scale as f32,
             };
-            let object_size = taffy::Size {
-                width: image.width as f32,
-                height: image.height as f32,
-            };
-            let paint_size = compute_object_fit(container_size, Some(object_size), object_fit);
+            let paint_size =
+                compute_object_fit(container_size, Some(object_size_scaled), object_fit);
 
             // Compute object-position
             let x_offset = object_position.horizontal.resolve(
@@ -1090,8 +1595,8 @@ impl ElementCx<'_> {
             let x = x + x_offset.px() as f64;
             let y = y + y_offset.px() as f64;
 
-            let x_scale = paint_size.width as f64 / object_size.width as f64;
-            let y_scale = paint_size.height as f64 / object_size.height as f64;
+            let x_scale = paint_size.width as f64 / image.width as f64;
+            let y_scale = paint_size.height as f64 / image.height as f64;
             let transform = self
                 .transform
                 .pre_translate(Vec2 { x, y })
@@ -1276,11 +1781,12 @@ impl ElementCx<'_> {
         let border = style.get_border();
         let current_color = style.clone_color();
 
-        // Fast path: uniform 4-sided dashed or dotted border — stroke the closed
-        // rounded border centerline directly with a real dash pattern so rounded
-        // corners curve smoothly without clip-mask corner wedges.
-        if matches!(border.border_top_style, BorderStyle::Dashed | BorderStyle::Dotted)
-            && border.border_top_style == border.border_right_style
+        // Fast path: uniform 4-sided dashed, dotted, or double border — stroke the
+        // closed rounded centerline directly so rounded corners curve smoothly.
+        if matches!(
+            border.border_top_style,
+            BorderStyle::Dashed | BorderStyle::Dotted | BorderStyle::Double
+        ) && border.border_top_style == border.border_right_style
             && border.border_top_style == border.border_bottom_style
             && border.border_top_style == border.border_left_style
         {
@@ -1296,15 +1802,27 @@ impl ElementCx<'_> {
                 let c_bottom = border.border_bottom_color.resolve_to_absolute(&current_color).as_srgb_color();
                 let c_left = border.border_left_color.resolve_to_absolute(&current_color).as_srgb_color();
                 if c_top.components[3] > 0.0 && c_top == c_right && c_top == c_bottom && c_top == c_left {
-                    let centerline = self.frame.border_centerline_path();
-                    let (dash, gap, cap) = match border.border_top_style {
-                        BorderStyle::Dotted => (w, w * 1.5, kurbo::Cap::Round),
-                        _ => (w * 3.0, w * 2.0, kurbo::Cap::Butt),
-                    };
-                    let mut stroke = Stroke::new(w).with_caps(cap);
-                    stroke.dash_pattern = [dash, gap].as_slice().into();
-                    scene.stroke(&stroke, self.transform, c_top, None, &centerline);
-                    return;
+                    if border.border_top_style == BorderStyle::Double && w >= 3.0 {
+                        let line_w = (w / 3.0).max(1.0);
+                        let stroke = Stroke::new(line_w);
+                        if let Some(outer) = self.frame.outline_centerline_path(-line_w * 0.5) {
+                            scene.stroke(&stroke, self.transform, c_top, None, &outer);
+                        }
+                        if let Some(inner) = self.frame.outline_centerline_path(-(w - line_w * 0.5)) {
+                            scene.stroke(&stroke, self.transform, c_top, None, &inner);
+                        }
+                        return;
+                    } else if border.border_top_style != BorderStyle::Double {
+                        let centerline = self.frame.border_centerline_path();
+                        let (dash, gap, cap) = match border.border_top_style {
+                            BorderStyle::Dotted => (0.0, w * 2.0, kurbo::Cap::Round),
+                            _ => (w * 3.0, w * 2.0, kurbo::Cap::Butt),
+                        };
+                        let mut stroke = Stroke::new(w).with_caps(cap);
+                        stroke.dash_pattern = [dash, gap].as_slice().into();
+                        scene.stroke(&stroke, self.transform, c_top, None, &centerline);
+                        return;
+                    }
                 }
             }
         }
@@ -1344,16 +1862,61 @@ impl ElementCx<'_> {
                 Edge::Left => self.frame.border_width.x0,
             };
 
-            if edge_width > 0.0 && color.components[3] > 0.0 {
-                // `dashed` and `dotted` used to fall through to a solid fill.
-                // The pattern is drawn clipped to the edge's own shape, so
-                // mitred and rounded corners stay correct without the dash
-                // geometry having to know about them.
+            if edge_width > 0.0 && !edge_style.none_or_hidden() && color.components[3] > 0.0 {
                 if matches!(edge_style, BorderStyle::Dashed | BorderStyle::Dotted) {
                     self.draw_dashed_edge(scene, edge, edge_style, color);
                     continue;
                 }
-                borders[count] = (color, Some(self.frame.border_edge_shape(edge)));
+                if edge_style == BorderStyle::Double && edge_width >= 3.0 {
+                    let line_w = (edge_width / 3.0).max(1.0);
+                    let mut clip = self.frame.border_edge_shape(edge);
+                    clip.close_path();
+                    scene.push_layer(peniko::Mix::Normal, 1.0, self.transform, &clip);
+                    let stroke = Stroke::new(line_w);
+                    if let Some(outer) = self.frame.outline_centerline_path(-line_w * 0.5) {
+                        scene.stroke(&stroke, self.transform, color, None, &outer);
+                    }
+                    if let Some(inner) = self.frame.outline_centerline_path(-(edge_width - line_w * 0.5)) {
+                        scene.stroke(&stroke, self.transform, color, None, &inner);
+                    }
+                    scene.pop_layer();
+                    continue;
+                }
+                if matches!(edge_style, BorderStyle::Groove | BorderStyle::Ridge) && edge_width >= 2.0 {
+                    let top_or_left = matches!(edge, Edge::Top | Edge::Left);
+                    let outer_light = if edge_style == BorderStyle::Ridge {
+                        top_or_left
+                    } else {
+                        !top_or_left
+                    };
+                    let outer_c = shade_3d_border_color(color, outer_light);
+                    let inner_c = shade_3d_border_color(color, !outer_light);
+                    let half = edge_width * 0.5;
+                    let mut clip = self.frame.border_edge_shape(edge);
+                    clip.close_path();
+                    scene.push_layer(peniko::Mix::Normal, 1.0, self.transform, &clip);
+                    let stroke = Stroke::new(half + 0.5);
+                    if let Some(outer) = self.frame.outline_centerline_path(-half * 0.5) {
+                        scene.stroke(&stroke, self.transform, outer_c, None, &outer);
+                    }
+                    if let Some(inner) = self.frame.outline_centerline_path(-(edge_width - half * 0.5)) {
+                        scene.stroke(&stroke, self.transform, inner_c, None, &inner);
+                    }
+                    scene.pop_layer();
+                    continue;
+                }
+                let final_color = match edge_style {
+                    BorderStyle::Inset => {
+                        let lighten = matches!(edge, Edge::Bottom | Edge::Right);
+                        shade_3d_border_color(color, lighten)
+                    }
+                    BorderStyle::Outset => {
+                        let lighten = matches!(edge, Edge::Top | Edge::Left);
+                        shade_3d_border_color(color, lighten)
+                    }
+                    _ => color,
+                };
+                borders[count] = (final_color, Some(self.frame.border_edge_shape(edge)));
                 count += 1;
             }
         }
@@ -1421,80 +1984,486 @@ impl ElementCx<'_> {
         let Some(grid_info) = grid_info_borrow.as_ref() else {
             return;
         };
-        let Some(border_style) = table.border_style.as_deref() else {
-            return;
-        };
-
-        let outer_border_style = self.style.get_border();
 
         let cols = &grid_info.columns;
         let rows = &grid_info.rows;
-
-        let inner_width =
-            (cols.sizes.iter().sum::<f32>() + cols.gutters.iter().sum::<f32>()) as f64;
-        let inner_height =
-            (rows.sizes.iter().sum::<f32>() + rows.gutters.iter().sum::<f32>()) as f64;
-
-        // TODO: support different colors for different borders
-        let current_color = self.style.clone_color();
-        let border_color = border_style
-            .border_top_color
-            .resolve_to_absolute(&current_color)
-            .as_srgb_color();
-
-        // No need to draw transparent borders (as they won't be visible anyway)
-        if border_color == Color::TRANSPARENT {
+        let ncols = cols.sizes.len();
+        let nrows = rows.sizes.len();
+        if ncols == 0 || nrows == 0 {
             return;
         }
 
-        let border_width = border_style.border_top_width.0.to_f64_px();
+        // Compute exact leading grid origin `(origin_x, origin_y)` from laid-out cells
+        // so borders align pixel-for-pixel with Taffy's cell boxes (even when
+        // `TableContext.style` adds outer border/padding around the grid).
+        let tree = self.context.dom.as_ref().tree();
+        let (origin_x, origin_y) = table
+            .cells
+            .iter()
+            .find_map(|cell| {
+                let cs = cell.col_start as usize;
+                let rs = cell.row_start as usize;
+                if cs >= ncols || rs >= nrows {
+                    return None;
+                }
+                let loc = tree.get(cell.node_id)?.final_layout.location;
+                let mut pre_x = 0.0f64;
+                for c in 0..cs {
+                    pre_x += cols.sizes[c] as f64
+                        + cols.gutters.get(c + 1).copied().unwrap_or(0.0) as f64;
+                }
+                let mut pre_y = 0.0f64;
+                for r in 0..rs {
+                    pre_y += rows.sizes[r] as f64
+                        + rows.gutters.get(r + 1).copied().unwrap_or(0.0) as f64;
+                }
+                Some(((loc.x as f64 - pre_x).max(0.0), (loc.y as f64 - pre_y).max(0.0)))
+            })
+            .unwrap_or_else(|| {
+                (
+                    cols.gutters.first().copied().unwrap_or(0.0) as f64,
+                    rows.gutters.first().copied().unwrap_or(0.0) as f64,
+                )
+            });
 
-        // Draw horizontal inner borders
-        let mut y = 0.0;
-        for (&height, &gutter) in rows.sizes.iter().zip(rows.gutters.iter()) {
-            let shape =
-                Rect::new(0.0, y, inner_width, y + gutter as f64).scale_from_origin(self.scale);
-            scene.fill(Fill::NonZero, self.transform, border_color, None, &shape);
+        let table_w = self.node.final_layout.size.width as f64;
+        let table_h = self.node.final_layout.size.height as f64;
 
-            y += (height + gutter) as f64;
+        // Compute grid-line center coordinates in table-local CSS pixels.
+        // `vx[c]` for `c in 0..=ncols` is vertical grid line c;
+        // `hy[r]` for `r in 0..=nrows` is horizontal grid line r.
+        // Outer edges are centered inside their outer border slot so a border of
+        // width `w` fills `[0, w]` and `[table_w - w, table_w]` without overlapping cells.
+        let mut vx = Vec::with_capacity(ncols + 1);
+        let mut x = origin_x;
+        vx.push(origin_x * 0.5);
+        for c in 0..ncols {
+            x += cols.sizes[c] as f64;
+            let next_g = cols.gutters.get(c + 1).copied().unwrap_or(0.0) as f64;
+            if c + 1 < ncols {
+                vx.push(x + next_g * 0.5);
+                x += next_g;
+            } else {
+                let trailing = (table_w - x).max(0.0);
+                vx.push(x + trailing * 0.5);
+            }
         }
 
-        // Draw horizontal outer borders
-        // Top border
-        if outer_border_style.border_top_style != BorderStyle::Hidden {
-            let shape =
-                Rect::new(0.0, 0.0, inner_width, border_width).scale_from_origin(self.scale);
-            scene.fill(Fill::NonZero, self.transform, border_color, None, &shape);
-        }
-        // Bottom border
-        if outer_border_style.border_bottom_style != BorderStyle::Hidden {
-            let shape = Rect::new(0.0, inner_height, inner_width, inner_height + border_width)
-                .scale_from_origin(self.scale);
-            scene.fill(Fill::NonZero, self.transform, border_color, None, &shape);
-        }
-
-        // Draw vertical inner borders
-        let mut x = 0.0;
-        for (&width, &gutter) in cols.sizes.iter().zip(cols.gutters.iter()) {
-            let shape =
-                Rect::new(x, 0.0, x + gutter as f64, inner_height).scale_from_origin(self.scale);
-            scene.fill(Fill::NonZero, self.transform, border_color, None, &shape);
-
-            x += (width + gutter) as f64;
+        let mut hy = Vec::with_capacity(nrows + 1);
+        let mut y = origin_y;
+        hy.push(origin_y * 0.5);
+        for r in 0..nrows {
+            y += rows.sizes[r] as f64;
+            let next_g = rows.gutters.get(r + 1).copied().unwrap_or(0.0) as f64;
+            if r + 1 < nrows {
+                hy.push(y + next_g * 0.5);
+                y += next_g;
+            } else {
+                let trailing = (table_h - y).max(0.0);
+                hy.push(y + trailing * 0.5);
+            }
         }
 
-        // Draw vertical outer borders
-        // Left border
-        if outer_border_style.border_left_style != BorderStyle::Hidden {
-            let shape =
-                Rect::new(0.0, 0.0, border_width, inner_height).scale_from_origin(self.scale);
-            scene.fill(Fill::NonZero, self.transform, border_color, None, &shape);
+        // CSS 2.1 §17.6.2.1 border conflict resolution candidate.
+        #[derive(Clone, Copy)]
+        struct SegBorder {
+            width: f64,
+            style: BorderStyle,
+            color: Color,
+            /// Specificity: 4 = cell, 3 = row, 2 = row-group, 1 = table.
+            specificity: u8,
+            /// True when hidden wins unconditionally.
+            hidden: bool,
+            /// True when this segment lies strictly inside a colspan/rowspan cell.
+            spanned: bool,
         }
-        // Right border
-        if outer_border_style.border_right_style != BorderStyle::Hidden {
-            let shape = Rect::new(inner_width, 0.0, inner_width + border_width, inner_height)
-                .scale_from_origin(self.scale);
-            scene.fill(Fill::NonZero, self.transform, border_color, None, &shape);
+        impl Default for SegBorder {
+            fn default() -> Self {
+                Self {
+                    width: 0.0,
+                    style: BorderStyle::None,
+                    color: Color::TRANSPARENT,
+                    specificity: 0,
+                    hidden: false,
+                    spanned: false,
+                }
+            }
+        }
+        fn style_priority(s: BorderStyle) -> u8 {
+            match s {
+                BorderStyle::Hidden => 9,
+                BorderStyle::Double => 8,
+                BorderStyle::Solid => 7,
+                BorderStyle::Dashed => 6,
+                BorderStyle::Dotted => 5,
+                BorderStyle::Ridge => 4,
+                BorderStyle::Outset => 3,
+                BorderStyle::Groove => 2,
+                BorderStyle::Inset => 1,
+                BorderStyle::None => 0,
+            }
+        }
+        fn merge_border(
+            slot: &mut SegBorder,
+            width: f64,
+            style: BorderStyle,
+            color: Color,
+            specificity: u8,
+        ) {
+            if slot.spanned || slot.hidden {
+                return;
+            }
+            if style == BorderStyle::Hidden {
+                slot.hidden = true;
+                slot.width = 0.0;
+                slot.style = BorderStyle::Hidden;
+                return;
+            }
+            if style == BorderStyle::None || width <= 0.0 || color.components[3] <= 0.0 {
+                return;
+            }
+            let cand_wins = if slot.style == BorderStyle::None || slot.width <= 0.0 {
+                true
+            } else if (width - slot.width).abs() > 1e-3 {
+                width > slot.width
+            } else if style_priority(style) != style_priority(slot.style) {
+                style_priority(style) > style_priority(slot.style)
+            } else {
+                specificity > slot.specificity
+            };
+            if cand_wins {
+                slot.width = width;
+                slot.style = style;
+                slot.color = color;
+                slot.specificity = specificity;
+            }
+        }
+
+        // Vertically cull large collapsed tables to the visible clip band (+1 row
+        // padding on each side so shared horizontal edges still resolve conflicts).
+        let (vis_r0, vis_r1) = {
+            let c = self.transform.as_coeffs();
+            if c[1].abs() < 1e-4 && c[2].abs() < 1e-4 && c[3] > 0.0 && nrows > 32 {
+                let (clip_y0, clip_y1) = scene.viewport_clip_y();
+                let pad_y = 64.0;
+                let r0 = hy[1..=nrows]
+                    .partition_point(|&y| c[5] + y * self.scale * c[3] < clip_y0 - pad_y)
+                    .saturating_sub(1)
+                    .min(nrows);
+                let r1 = (hy[..nrows]
+                    .partition_point(|&y| c[5] + y * self.scale * c[3] <= clip_y1 + pad_y)
+                    + 1)
+                    .min(nrows);
+                (r0, r1)
+            } else {
+                (0, nrows)
+            }
+        };
+        if vis_r0 >= vis_r1 {
+            return;
+        }
+        let vis_rows = vis_r1 - vis_r0;
+
+        // Guard against pathological table grid sizes.
+        if (vis_rows + 1).saturating_mul(ncols) > 250_000
+            || vis_rows.saturating_mul(ncols + 1) > 250_000
+        {
+            return;
+        }
+        let mut h_edges = vec![SegBorder::default(); (vis_rows + 1) * ncols];
+        let mut v_edges = vec![SegBorder::default(); vis_rows * (ncols + 1)];
+
+        // 1. Mark segments strictly inside colspan/rowspan cells so borders
+        //    never cut across merged cells.
+        for cell in &table.cells {
+            let cs = (cell.col_start as usize).min(ncols);
+            let ce = (cell.col_end as usize).min(ncols);
+            let rs = (cell.row_start as usize).min(nrows);
+            let re = (cell.row_end as usize).min(nrows);
+            if cs >= ce || rs >= re || re < vis_r0 || rs > vis_r1 {
+                continue;
+            }
+            for r in (rs + 1).max(vis_r0)..re.min(vis_r1 + 1) {
+                for c in cs..ce {
+                    h_edges[(r - vis_r0) * ncols + c].spanned = true;
+                }
+            }
+            for r in rs.max(vis_r0)..re.min(vis_r1) {
+                for c in (cs + 1)..ce {
+                    v_edges[(r - vis_r0) * (ncols + 1) + c].spanned = true;
+                }
+            }
+        }
+
+        // 2. Cell borders (highest specificity = 4).
+        for cell in &table.cells {
+            let cs = (cell.col_start as usize).min(ncols);
+            let ce = (cell.col_end as usize).min(ncols);
+            let rs = (cell.row_start as usize).min(nrows);
+            let re = (cell.row_end as usize).min(nrows);
+            if cs >= ce || rs >= re || re < vis_r0 || rs > vis_r1 {
+                continue;
+            }
+            let Some(styles) = tree.get(cell.node_id).and_then(|n| n.primary_styles()) else {
+                continue;
+            };
+            let b = styles.get_border();
+            let cur = styles.clone_color();
+            let tc = b.border_top_color.resolve_to_absolute(&cur).as_srgb_color();
+            let bc = b.border_bottom_color.resolve_to_absolute(&cur).as_srgb_color();
+            let lc = b.border_left_color.resolve_to_absolute(&cur).as_srgb_color();
+            let rc = b.border_right_color.resolve_to_absolute(&cur).as_srgb_color();
+            let tw = b.border_top_width.0.to_f64_px();
+            let bw = b.border_bottom_width.0.to_f64_px();
+            let lw = b.border_left_width.0.to_f64_px();
+            let rw = b.border_right_width.0.to_f64_px();
+
+            if rs >= vis_r0 && rs <= vis_r1 {
+                let row_off = (rs - vis_r0) * ncols;
+                for c in cs..ce {
+                    merge_border(&mut h_edges[row_off + c], tw, b.border_top_style, tc, 4);
+                }
+            }
+            if re >= vis_r0 && re <= vis_r1 {
+                let row_off = (re - vis_r0) * ncols;
+                for c in cs..ce {
+                    merge_border(&mut h_edges[row_off + c], bw, b.border_bottom_style, bc, 4);
+                }
+            }
+            for r in rs.max(vis_r0)..re.min(vis_r1) {
+                let v_off = (r - vis_r0) * (ncols + 1);
+                merge_border(&mut v_edges[v_off + cs], lw, b.border_left_style, lc, 4);
+                merge_border(&mut v_edges[v_off + ce], rw, b.border_right_style, rc, 4);
+            }
+        }
+
+        // 3. Row & row-group borders (specificity = 3 and 2).
+        let row_scan_start = vis_r0.saturating_sub(1);
+        let row_scan_end = (vis_r1 + 1).min(nrows).min(table.rows.len());
+        for (r_idx, row_info) in table.rows[row_scan_start..row_scan_end]
+            .iter()
+            .enumerate()
+            .map(|(i, row)| (row_scan_start + i, row))
+        {
+            if let Some(styles) = tree.get(row_info.node_id).and_then(|n| n.primary_styles()) {
+                let b = styles.get_border();
+                let cur = styles.clone_color();
+                let tc = b.border_top_color.resolve_to_absolute(&cur).as_srgb_color();
+                let bc = b.border_bottom_color.resolve_to_absolute(&cur).as_srgb_color();
+                let lc = b.border_left_color.resolve_to_absolute(&cur).as_srgb_color();
+                let rc = b.border_right_color.resolve_to_absolute(&cur).as_srgb_color();
+                let tw = b.border_top_width.0.to_f64_px();
+                let bw = b.border_bottom_width.0.to_f64_px();
+                let lw = b.border_left_width.0.to_f64_px();
+                let rw = b.border_right_width.0.to_f64_px();
+                if r_idx >= vis_r0 && r_idx <= vis_r1 {
+                    let row_off = (r_idx - vis_r0) * ncols;
+                    for c in 0..ncols {
+                        merge_border(&mut h_edges[row_off + c], tw, b.border_top_style, tc, 3);
+                    }
+                }
+                if r_idx + 1 >= vis_r0 && r_idx < vis_r1 {
+                    let row_off = (r_idx + 1 - vis_r0) * ncols;
+                    for c in 0..ncols {
+                        merge_border(&mut h_edges[row_off + c], bw, b.border_bottom_style, bc, 3);
+                    }
+                }
+                if r_idx >= vis_r0 && r_idx < vis_r1 {
+                    let v_off = (r_idx - vis_r0) * (ncols + 1);
+                    merge_border(&mut v_edges[v_off], lw, b.border_left_style, lc, 3);
+                    merge_border(&mut v_edges[v_off + ncols], rw, b.border_right_style, rc, 3);
+                }
+            }
+            if let Some(rg_id) = row_info.row_group_id {
+                let is_first_in_group =
+                    r_idx == 0 || table.rows[r_idx - 1].row_group_id != Some(rg_id);
+                let is_last_in_group = r_idx + 1 >= table.rows.len()
+                    || r_idx + 1 >= nrows
+                    || table.rows[r_idx + 1].row_group_id != Some(rg_id);
+                if let Some(styles) = tree.get(rg_id).and_then(|n| n.primary_styles()) {
+                    let b = styles.get_border();
+                    let cur = styles.clone_color();
+                    if is_first_in_group && r_idx >= vis_r0 && r_idx <= vis_r1 {
+                        let tc = b.border_top_color.resolve_to_absolute(&cur).as_srgb_color();
+                        let tw = b.border_top_width.0.to_f64_px();
+                        let row_off = (r_idx - vis_r0) * ncols;
+                        for c in 0..ncols {
+                            merge_border(&mut h_edges[row_off + c], tw, b.border_top_style, tc, 2);
+                        }
+                    }
+                    if is_last_in_group && r_idx + 1 >= vis_r0 && r_idx < vis_r1 {
+                        let bc = b.border_bottom_color.resolve_to_absolute(&cur).as_srgb_color();
+                        let bw = b.border_bottom_width.0.to_f64_px();
+                        let row_off = (r_idx + 1 - vis_r0) * ncols;
+                        for c in 0..ncols {
+                            merge_border(&mut h_edges[row_off + c], bw, b.border_bottom_style, bc, 2);
+                        }
+                    }
+                    if r_idx >= vis_r0 && r_idx < vis_r1 {
+                        let lc = b.border_left_color.resolve_to_absolute(&cur).as_srgb_color();
+                        let rc = b.border_right_color.resolve_to_absolute(&cur).as_srgb_color();
+                        let v_off = (r_idx - vis_r0) * (ncols + 1);
+                        merge_border(
+                            &mut v_edges[v_off],
+                            b.border_left_width.0.to_f64_px(),
+                            b.border_left_style,
+                            lc,
+                            2,
+                        );
+                        merge_border(
+                            &mut v_edges[v_off + ncols],
+                            b.border_right_width.0.to_f64_px(),
+                            b.border_right_style,
+                            rc,
+                            2,
+                        );
+                    }
+                }
+            }
+        }
+
+        // 4. Table outer borders (specificity = 1).
+        {
+            let b = self.style.get_border();
+            let cur = self.style.clone_color();
+            let tc = b.border_top_color.resolve_to_absolute(&cur).as_srgb_color();
+            let bc = b.border_bottom_color.resolve_to_absolute(&cur).as_srgb_color();
+            let lc = b.border_left_color.resolve_to_absolute(&cur).as_srgb_color();
+            let rc = b.border_right_color.resolve_to_absolute(&cur).as_srgb_color();
+            let tw = b.border_top_width.0.to_f64_px();
+            let bw = b.border_bottom_width.0.to_f64_px();
+            let lw = b.border_left_width.0.to_f64_px();
+            let rw = b.border_right_width.0.to_f64_px();
+            if vis_r0 == 0 {
+                for slot in h_edges.iter_mut().take(ncols) {
+                    merge_border(slot, tw, b.border_top_style, tc, 1);
+                }
+            }
+            if vis_r1 == nrows {
+                let bot_off = vis_rows * ncols;
+                for c in 0..ncols {
+                    merge_border(&mut h_edges[bot_off + c], bw, b.border_bottom_style, bc, 1);
+                }
+            }
+            for r in 0..vis_rows {
+                let v_off = r * (ncols + 1);
+                merge_border(&mut v_edges[v_off], lw, b.border_left_style, lc, 1);
+                merge_border(&mut v_edges[v_off + ncols], rw, b.border_right_style, rc, 1);
+            }
+        }
+
+        fn draw_seg<S: PaintScene + BlurLayer>(
+            scene: &mut S,
+            transform: Affine,
+            scale: f64,
+            p0: Point,
+            p1: Point,
+            seg: &SegBorder,
+            is_horizontal: bool,
+        ) {
+            let w = (seg.width * scale).max(1.0);
+            match seg.style {
+                BorderStyle::Dashed => {
+                    let stroke = Stroke::new(w).with_dashes(0.0, [w * 3.0, w * 2.0]);
+                    scene.stroke(&stroke, transform, seg.color, None, &kurbo::Line::new(p0, p1));
+                }
+                BorderStyle::Dotted => {
+                    let stroke = Stroke::new(w)
+                        .with_caps(kurbo::Cap::Round)
+                        .with_dashes(0.0, [0.0, w * 2.0]);
+                    scene.stroke(&stroke, transform, seg.color, None, &kurbo::Line::new(p0, p1));
+                }
+                BorderStyle::Double if w >= 3.0 => {
+                    let lw = (w / 3.0).max(1.0);
+                    let off = (w - lw) * 0.5;
+                    let d = if is_horizontal { Vec2::new(0.0, off) } else { Vec2::new(off, 0.0) };
+                    let stroke = Stroke::new(lw);
+                    scene.stroke(&stroke, transform, seg.color, None, &kurbo::Line::new(p0 - d, p1 - d));
+                    scene.stroke(&stroke, transform, seg.color, None, &kurbo::Line::new(p0 + d, p1 + d));
+                }
+                _ => {
+                    let color = match seg.style {
+                        BorderStyle::Inset | BorderStyle::Groove => shade_3d_border_color(seg.color, false),
+                        BorderStyle::Outset | BorderStyle::Ridge => shade_3d_border_color(seg.color, true),
+                        _ => seg.color,
+                    };
+                    let half = w * 0.5;
+                    let rect = if is_horizontal {
+                        Rect::new(p0.x, p0.y - half, p1.x, p0.y + half)
+                    } else {
+                        Rect::new(p0.x - half, p0.y, p0.x + half, p1.y)
+                    };
+                    scene.fill(Fill::NonZero, transform, color, None, &rect);
+                }
+            }
+        }
+
+        let same_seg = |a: &SegBorder, b: &SegBorder| -> bool {
+            a.style == b.style
+                && (a.width - b.width).abs() < 1e-3
+                && a.color == b.color
+                && !a.hidden
+                && !b.hidden
+                && !a.spanned
+                && !b.spanned
+        };
+
+        // 5. Paint coalesced horizontal border runs.
+        for r_local in 0..=vis_rows {
+            let y_dev = hy[vis_r0 + r_local] * self.scale;
+            let mut c = 0;
+            while c < ncols {
+                let seg = h_edges[r_local * ncols + c];
+                if seg.spanned || seg.hidden || seg.style.none_or_hidden() || seg.width <= 0.0 {
+                    c += 1;
+                    continue;
+                }
+                let start_c = c;
+                c += 1;
+                while c < ncols && same_seg(&seg, &h_edges[r_local * ncols + c]) {
+                    c += 1;
+                }
+                let x0 = vx[start_c] * self.scale;
+                let x1 = vx[c] * self.scale;
+                draw_seg(
+                    scene,
+                    self.transform,
+                    self.scale,
+                    Point::new(x0, y_dev),
+                    Point::new(x1, y_dev),
+                    &seg,
+                    true,
+                );
+            }
+        }
+
+        // 6. Paint coalesced vertical border runs.
+        for c in 0..=ncols {
+            let x_dev = vx[c] * self.scale;
+            let mut r_local = 0;
+            while r_local < vis_rows {
+                let seg = v_edges[r_local * (ncols + 1) + c];
+                if seg.spanned || seg.hidden || seg.style.none_or_hidden() || seg.width <= 0.0 {
+                    r_local += 1;
+                    continue;
+                }
+                let start_r = r_local;
+                r_local += 1;
+                while r_local < vis_rows && same_seg(&seg, &v_edges[r_local * (ncols + 1) + c]) {
+                    r_local += 1;
+                }
+                let y0 = hy[vis_r0 + start_r] * self.scale;
+                let y1 = hy[vis_r0 + r_local] * self.scale;
+                draw_seg(
+                    scene,
+                    self.transform,
+                    self.scale,
+                    Point::new(x_dev, y0),
+                    Point::new(x_dev, y1),
+                    &seg,
+                    false,
+                );
+            }
         }
     }
 
@@ -1595,33 +2564,108 @@ impl ElementCx<'_> {
     /// ✅ hidden - Defines a hidden border
     fn draw_outline(&self, scene: &mut (impl PaintScene + BlurLayer)) {
         let outline = self.style.get_outline();
+        let width = self.frame.outline_width;
+        if width <= 0.0 {
+            return;
+        }
 
         let current_color = self.style.clone_color();
-        let color = outline
-            .outline_color
-            .resolve_to_absolute(&current_color)
-            .as_srgb_color();
-
-        let style = match outline.outline_style {
-            OutlineStyle::Auto => return,
-            OutlineStyle::BorderStyle(style) => style,
+        let (style, color) = match outline.outline_style {
+            OutlineStyle::Auto => {
+                // Render focus rings for `outline: auto` using an accessible focus color.
+                let resolved = outline
+                    .outline_color
+                    .resolve_to_absolute(&current_color)
+                    .as_srgb_color();
+                let c = if outline.outline_color.is_currentcolor() {
+                    Color::from_rgba8(0x00, 0x60, 0xDF, 0xE6)
+                } else {
+                    resolved
+                };
+                (BorderStyle::Solid, c)
+            }
+            OutlineStyle::BorderStyle(BorderStyle::None | BorderStyle::Hidden) => return,
+            OutlineStyle::BorderStyle(style) => (
+                style,
+                outline
+                    .outline_color
+                    .resolve_to_absolute(&current_color)
+                    .as_srgb_color(),
+            ),
         };
+        if color.components[3] <= 0.0 {
+            return;
+        }
 
-        let path = match style {
-            BorderStyle::None | BorderStyle::Hidden => return,
-            BorderStyle::Solid => self.frame.outline(),
+        let offset = outline.outline_offset.to_f64_px() * self.scale;
+        match style {
+            BorderStyle::Double if width >= 3.0 => {
+                let line_w = (width / 3.0).max(1.0);
+                let stroke = Stroke::new(line_w);
+                if let Some(inner) = self.frame.outline_centerline_path(offset + line_w * 0.5) {
+                    scene.stroke(&stroke, self.transform, color, None, &inner);
+                }
+                if let Some(outer) =
+                    self.frame.outline_centerline_path(offset + width - line_w * 0.5)
+                {
+                    scene.stroke(&stroke, self.transform, color, None, &outer);
+                }
+            }
+            BorderStyle::Dashed => {
+                if let Some(path) = self.frame.outline_centerline_path(offset + width * 0.5) {
+                    let stroke = Stroke::new(width).with_dashes(0.0, [width * 3.0, width * 2.0]);
+                    scene.stroke(&stroke, self.transform, color, None, &path);
+                }
+            }
+            BorderStyle::Dotted => {
+                if let Some(path) = self.frame.outline_centerline_path(offset + width * 0.5) {
+                    let stroke = Stroke::new(width)
+                        .with_caps(kurbo::Cap::Round)
+                        .with_dashes(0.0, [0.0, width * 2.0]);
+                    scene.stroke(&stroke, self.transform, color, None, &path);
+                }
+            }
+            BorderStyle::Groove | BorderStyle::Ridge if width >= 2.0 => {
+                let half = width * 0.5;
+                let outer_light = style == BorderStyle::Ridge;
+                let outer_c = shade_3d_border_color(color, outer_light);
+                let inner_c = shade_3d_border_color(color, !outer_light);
+                let stroke = Stroke::new(half);
+                if let Some(inner) = self.frame.outline_centerline_path(offset + half * 0.5) {
+                    scene.stroke(&stroke, self.transform, inner_c, None, &inner);
+                }
+                if let Some(outer) = self.frame.outline_centerline_path(offset + width - half * 0.5)
+                {
+                    scene.stroke(&stroke, self.transform, outer_c, None, &outer);
+                }
+            }
+            BorderStyle::Inset | BorderStyle::Outset => {
+                let shaded = shade_3d_border_color(color, style == BorderStyle::Outset);
+                if let Some(path) = self.frame.outline_centerline_path(offset + width * 0.5) {
+                    scene.stroke(&Stroke::new(width), self.transform, shaded, None, &path);
+                }
+            }
+            _ => {
+                if let Some(path) = self.frame.outline_centerline_path(offset + width * 0.5) {
+                    let stroke = Stroke::new(width);
+                    scene.stroke(&stroke, self.transform, color, None, &path);
+                }
+            }
+        }
+    }
+}
 
-            // TODO: Implement other border styles
-            BorderStyle::Inset
-            | BorderStyle::Groove
-            | BorderStyle::Outset
-            | BorderStyle::Ridge
-            | BorderStyle::Dotted
-            | BorderStyle::Dashed
-            | BorderStyle::Double => self.frame.outline(),
-        };
-
-        scene.fill(Fill::NonZero, self.transform, color, None, &path);
+fn shade_3d_border_color(color: Color, lighten: bool) -> Color {
+    let [r, g, b, a] = color.components;
+    if lighten {
+        Color::new([
+            (r + (1.0 - r) * 0.38).min(1.0),
+            (g + (1.0 - g) * 0.38).min(1.0),
+            (b + (1.0 - b) * 0.38).min(1.0),
+            a,
+        ])
+    } else {
+        Color::new([r * 0.62, g * 0.62, b * 0.62, a])
     }
 }
 impl<'a> std::ops::Deref for ElementCx<'a> {
@@ -1669,4 +2713,777 @@ fn create_css_rect(style: &ComputedValues, layout: &Layout, scale: f64) -> CssBo
     };
 
     CssBox::new(border_box, border, padding, outline_width, border_radii)
+}
+
+/// Convert Stylo's computed `filter` / `backdrop-filter` list into device-pixel
+/// [`crate::tinyskia::FilterOp`]s, omitting identity no-ops.
+fn collect_filter_ops(
+    filters: &[style::values::computed::Filter],
+    current_color: &style::color::AbsoluteColor,
+    scale: f64,
+) -> Vec<crate::tinyskia::FilterOp> {
+    use crate::tinyskia::FilterOp;
+    use style::values::computed::Filter;
+
+    let mut ops = Vec::with_capacity(filters.len());
+    for f in filters {
+        match f {
+            Filter::Blur(len) => {
+                let px = len.0.px() * scale as f32;
+                if px >= 0.5 {
+                    ops.push(FilterOp::Blur(px));
+                }
+            }
+            Filter::Brightness(v) => {
+                let k = v.0;
+                if (k - 1.0).abs() > 1e-4 {
+                    ops.push(FilterOp::Brightness(k));
+                }
+            }
+            Filter::Contrast(v) => {
+                let k = v.0;
+                if (k - 1.0).abs() > 1e-4 {
+                    ops.push(FilterOp::Contrast(k));
+                }
+            }
+            Filter::Grayscale(v) => {
+                let k = v.0;
+                if k > 1e-4 {
+                    ops.push(FilterOp::Grayscale(k));
+                }
+            }
+            Filter::HueRotate(angle) => {
+                let rad = angle.radians();
+                if rad.abs() > 1e-4 {
+                    ops.push(FilterOp::HueRotate(rad));
+                }
+            }
+            Filter::Invert(v) => {
+                let k = v.0;
+                if k > 1e-4 {
+                    ops.push(FilterOp::Invert(k));
+                }
+            }
+            Filter::Opacity(v) => {
+                let k = v.0;
+                if (k - 1.0).abs() > 1e-4 {
+                    ops.push(FilterOp::Opacity(k));
+                }
+            }
+            Filter::Saturate(v) => {
+                let k = v.0;
+                if (k - 1.0).abs() > 1e-4 {
+                    ops.push(FilterOp::Saturate(k));
+                }
+            }
+            Filter::Sepia(v) => {
+                let k = v.0;
+                if k > 1e-4 {
+                    ops.push(FilterOp::Sepia(k));
+                }
+            }
+            Filter::DropShadow(shadow) => {
+                let col = shadow
+                    .color
+                    .resolve_to_absolute(current_color)
+                    .as_srgb_color();
+                let [r, g, b, a] = col.components;
+                if a > 0.0 {
+                    ops.push(FilterOp::DropShadow {
+                        dx: shadow.horizontal.px() * scale as f32,
+                        dy: shadow.vertical.px() * scale as f32,
+                        blur: (shadow.blur.px() * scale as f32) * 0.5,
+                        color: [
+                            (r.clamp(0.0, 1.0) * 255.0).round() as u8,
+                            (g.clamp(0.0, 1.0) * 255.0).round() as u8,
+                            (b.clamp(0.0, 1.0) * 255.0).round() as u8,
+                            (a.clamp(0.0, 1.0) * 255.0).round() as u8,
+                        ],
+                    });
+                }
+            }
+            Filter::Url(_) => {}
+        }
+    }
+    ops
+}
+
+pub(super) fn resolve_mix_blend_mode(mode: style::computed_values::mix_blend_mode::T) -> peniko::Mix {
+    use peniko::Mix;
+    use style::computed_values::mix_blend_mode::T as M;
+    match mode {
+        M::Normal => Mix::Normal,
+        M::Multiply => Mix::Multiply,
+        M::Screen => Mix::Screen,
+        M::Overlay => Mix::Overlay,
+        M::Darken => Mix::Darken,
+        M::Lighten => Mix::Lighten,
+        M::ColorDodge => Mix::ColorDodge,
+        M::ColorBurn => Mix::ColorBurn,
+        M::HardLight => Mix::HardLight,
+        M::SoftLight => Mix::SoftLight,
+        M::Difference => Mix::Difference,
+        M::Exclusion => Mix::Exclusion,
+        M::Hue => Mix::Hue,
+        M::Saturation => Mix::Saturation,
+        M::Color => Mix::Color,
+        M::Luminosity => Mix::Luminosity,
+        _ => Mix::Normal,
+    }
+}
+
+/// Resolve CSS `clip-path` (`inset()`, `circle()`, `ellipse()`, `polygon()`, or
+/// geometry box) into a `kurbo::BezPath` in local scaled element coordinates.
+fn resolve_css_clip_path(
+    clip_path: &style::values::computed::basic_shape::ClipPath,
+    frame: &CssBox,
+    scale: f64,
+) -> Option<BezPath> {
+    use kurbo::Shape as _;
+    use style::values::generics::{
+        basic_shape::{BasicShape, ClipPath, ShapeBox, ShapeGeometryBox, ShapeRadius},
+        position::GenericPositionOrAuto,
+    };
+
+    let ref_rect = |gb: &ShapeGeometryBox| -> Rect {
+        match gb {
+            ShapeGeometryBox::ShapeBox(ShapeBox::PaddingBox) => frame.padding_box,
+            ShapeGeometryBox::ShapeBox(ShapeBox::ContentBox) => frame.content_box,
+            _ => frame.border_box,
+        }
+    };
+
+    match clip_path {
+        ClipPath::None | ClipPath::Url(_) => None,
+        ClipPath::Box(gb) => Some(match gb {
+            ShapeGeometryBox::ShapeBox(ShapeBox::PaddingBox) => frame.padding_box_path(),
+            ShapeGeometryBox::ShapeBox(ShapeBox::ContentBox) => frame.content_box_path(),
+            _ => frame.border_box_path(),
+        }),
+        ClipPath::Shape(shape, gb) => {
+            let r = ref_rect(gb);
+            let inv_scale = if scale > 0.0 { 1.0 / scale } else { 1.0 };
+            let rw_css = CSSPixelLength::new((r.width() * inv_scale) as f32);
+            let rh_css = CSSPixelLength::new((r.height() * inv_scale) as f32);
+            let diag_css =
+                CSSPixelLength::new(((r.width().hypot(r.height()) / 2.0_f64.sqrt()) * inv_scale) as f32);
+
+            match shape.as_ref() {
+                BasicShape::Rect(inset) => {
+                    let top = inset.rect.0.resolve(rh_css).px() as f64 * scale;
+                    let right = inset.rect.1.resolve(rw_css).px() as f64 * scale;
+                    let bottom = inset.rect.2.resolve(rh_css).px() as f64 * scale;
+                    let left = inset.rect.3.resolve(rw_css).px() as f64 * scale;
+                    let x0 = r.x0 + left;
+                    let y0 = r.y0 + top;
+                    let x1 = (r.x1 - right).max(x0);
+                    let y1 = (r.y1 - bottom).max(y0);
+                    let inset_box = Rect::new(x0, y0, x1, y1);
+                    let iw_css = CSSPixelLength::new((inset_box.width() * inv_scale) as f32);
+                    let ih_css = CSSPixelLength::new((inset_box.height() * inv_scale) as f32);
+                    let resolve_cr = |cr: &BorderCornerRadius| -> Vec2 {
+                        Vec2 {
+                            x: cr.0.width.0.resolve(iw_css).px() as f64 * scale,
+                            y: cr.0.height.0.resolve(ih_css).px() as f64 * scale,
+                        }
+                    };
+                    let radii = NonUniformRoundedRectRadii {
+                        top_left: resolve_cr(&inset.round.top_left),
+                        top_right: resolve_cr(&inset.round.top_right),
+                        bottom_right: resolve_cr(&inset.round.bottom_right),
+                        bottom_left: resolve_cr(&inset.round.bottom_left),
+                    };
+                    let cb = CssBox::new(inset_box, Insets::ZERO, Insets::ZERO, 0.0, radii);
+                    Some(cb.border_box_path())
+                }
+                BasicShape::Circle(circle) => {
+                    let (cx, cy) = match &circle.position {
+                        GenericPositionOrAuto::Auto => (r.x0 + r.width() * 0.5, r.y0 + r.height() * 0.5),
+                        GenericPositionOrAuto::Position(pos) => (
+                            r.x0 + pos.horizontal.resolve(rw_css).px() as f64 * scale,
+                            r.y0 + pos.vertical.resolve(rh_css).px() as f64 * scale,
+                        ),
+                    };
+                    let dx_close = (cx - r.x0).abs().min((r.x1 - cx).abs());
+                    let dy_close = (cy - r.y0).abs().min((r.y1 - cy).abs());
+                    let dx_far = (cx - r.x0).abs().max((r.x1 - cx).abs());
+                    let dy_far = (cy - r.y0).abs().max((r.y1 - cy).abs());
+                    let rad = match &circle.radius {
+                        ShapeRadius::Length(len) => len.0.resolve(diag_css).px() as f64 * scale,
+                        ShapeRadius::ClosestSide => dx_close.min(dy_close),
+                        ShapeRadius::FarthestSide => dx_far.max(dy_far),
+                    }
+                    .max(0.0);
+                    Some(kurbo::Circle::new((cx, cy), rad).to_path(0.1))
+                }
+                BasicShape::Ellipse(ellipse) => {
+                    let (cx, cy) = match &ellipse.position {
+                        GenericPositionOrAuto::Auto => (r.x0 + r.width() * 0.5, r.y0 + r.height() * 0.5),
+                        GenericPositionOrAuto::Position(pos) => (
+                            r.x0 + pos.horizontal.resolve(rw_css).px() as f64 * scale,
+                            r.y0 + pos.vertical.resolve(rh_css).px() as f64 * scale,
+                        ),
+                    };
+                    let rx = match &ellipse.semiaxis_x {
+                        ShapeRadius::Length(len) => len.0.resolve(rw_css).px() as f64 * scale,
+                        ShapeRadius::ClosestSide => (cx - r.x0).abs().min((r.x1 - cx).abs()),
+                        ShapeRadius::FarthestSide => (cx - r.x0).abs().max((r.x1 - cx).abs()),
+                    }
+                    .max(0.0);
+                    let ry = match &ellipse.semiaxis_y {
+                        ShapeRadius::Length(len) => len.0.resolve(rh_css).px() as f64 * scale,
+                        ShapeRadius::ClosestSide => (cy - r.y0).abs().min((r.y1 - cy).abs()),
+                        ShapeRadius::FarthestSide => (cy - r.y0).abs().max((r.y1 - cy).abs()),
+                    }
+                    .max(0.0);
+                    Some(kurbo::Ellipse::new((cx, cy), (rx, ry), 0.0).to_path(0.1))
+                }
+                BasicShape::Polygon(poly) => {
+                    if poly.coordinates.len() < 3 {
+                        return None;
+                    }
+                    let mut path = BezPath::new();
+                    for (idx, pt) in poly.coordinates.iter().enumerate() {
+                        let px = r.x0 + pt.0.resolve(rw_css).px() as f64 * scale;
+                        let py = r.y0 + pt.1.resolve(rh_css).px() as f64 * scale;
+                        if idx == 0 {
+                            path.move_to((px, py));
+                        } else {
+                            path.line_to((px, py));
+                        }
+                    }
+                    path.close_path();
+                    Some(path)
+                }
+                BasicShape::PathOrShape(_) => None,
+            }
+        }
+    }
+}
+
+fn cached_mask_png(raw: &str) -> Option<std::sync::Arc<tiny_skia::Pixmap>> {
+    use std::collections::HashMap;
+    use std::hash::{Hash, Hasher};
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    static CACHE: OnceLock<Mutex<HashMap<u64, Arc<tiny_skia::Pixmap>>>> = OnceLock::new();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    raw.hash(&mut hasher);
+    let key = hasher.finish();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(pm) = guard.get(&key)
+    {
+        return Some(pm.clone());
+    }
+    let png_bytes = decode_png_data_url(raw)?;
+    let pm = tiny_skia::Pixmap::decode_png(&png_bytes).ok()?;
+    if pm.width() == 0 || pm.height() == 0 {
+        return None;
+    }
+    let arc = Arc::new(pm);
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 64 {
+            guard.clear();
+        }
+        guard.insert(key, arc.clone());
+    }
+    Some(arc)
+}
+
+fn raster_to_premultiplied_pixmap(raster: &RasterImageData) -> Option<tiny_skia::Pixmap> {
+    let w = raster.width;
+    let h = raster.height;
+    let pixel_count = (w as usize).checked_mul(h as usize)?;
+    let byte_len = pixel_count.checked_mul(4)?;
+    let bytes: &[u8] = raster.data.as_ref();
+    if w == 0 || h == 0 || bytes.len() < byte_len {
+        return None;
+    }
+    let mut pm = tiny_skia::Pixmap::new(w, h)?;
+    let src = &bytes[..byte_len];
+    let dst = pm.data_mut();
+    for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+        let a = s[3] as u16;
+        if a == 255 {
+            d.copy_from_slice(s);
+        } else if a == 0 {
+            d.fill(0);
+        } else {
+            d[0] = ((s[0] as u16 * a + 127) / 255) as u8;
+            d[1] = ((s[1] as u16 * a + 127) / 255) as u8;
+            d[2] = ((s[2] as u16 * a + 127) / 255) as u8;
+            d[3] = a as u8;
+        }
+    }
+    Some(pm)
+}
+
+/// Rasterize CSS `mask-image` (gradients, fetched remote raster/SVG URLs,
+/// `data:image/svg+xml`, or `data:image/png` URLs) into a local pixmap respecting
+/// `mask-mode`, `mask-origin`, `mask-clip`, `mask-size`, `mask-position-x/y`,
+/// and `mask-repeat`.
+///
+/// Returns `(pixmap, x0, y0, is_luminance)`.
+#[allow(clippy::too_many_arguments)]
+fn rasterize_css_mask(
+    styles: &ComputedValues,
+    element: &ElementData,
+    frame: &CssBox,
+    transform: Affine,
+    scale: f64,
+    current_color: &style::color::AbsoluteColor,
+    viewport_bounds: (i32, i32, i32, i32),
+    clip_bounds: Option<(f64, f64, f64, f64)>,
+) -> Option<(tiny_skia::Pixmap, i32, i32, bool)> {
+    use style::properties::generated::longhands::{
+        mask_clip::single_value::computed_value::T as MaskClip,
+        mask_mode::single_value::computed_value::T as MaskMode,
+        mask_origin::single_value::computed_value::T as MaskOrigin,
+    };
+    use style::values::generics::{
+        background::BackgroundSize,
+        image::GenericImage,
+        length::GenericLengthPercentageOrAuto,
+    };
+    use style::values::specified::background::BackgroundRepeatKeyword;
+
+    let svg_style = styles.get_svg();
+    let first_mask = svg_style.mask_image.0.first()?;
+    if matches!(first_mask, GenericImage::None) {
+        return None;
+    }
+
+    let mask_mode = svg_style
+        .mask_mode
+        .0
+        .first()
+        .copied()
+        .unwrap_or(MaskMode::MatchSource);
+    let is_luminance = matches!(mask_mode, MaskMode::Luminance);
+
+    let origin_rect = match svg_style
+        .mask_origin
+        .0
+        .first()
+        .copied()
+        .unwrap_or(MaskOrigin::BorderBox)
+    {
+        MaskOrigin::PaddingBox => frame.padding_box,
+        MaskOrigin::ContentBox => frame.content_box,
+        _ => frame.border_box,
+    };
+    let clip_rect = match svg_style
+        .mask_clip
+        .0
+        .first()
+        .copied()
+        .unwrap_or(MaskClip::BorderBox)
+    {
+        MaskClip::PaddingBox => frame.padding_box,
+        MaskClip::ContentBox => frame.content_box,
+        _ => frame.border_box,
+    };
+
+    let b = clip_rect;
+    let corners = [
+        transform * Point::new(b.x0, b.y0),
+        transform * Point::new(b.x1, b.y0),
+        transform * Point::new(b.x0, b.y1),
+        transform * Point::new(b.x1, b.y1),
+    ];
+    let mut x0 = corners.iter().map(|p| p.x).fold(f64::INFINITY, f64::min).floor() as i32;
+    let mut y0 = corners.iter().map(|p| p.y).fold(f64::INFINITY, f64::min).floor() as i32;
+    let mut x1 = corners.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max).ceil() as i32;
+    let mut y1 = corners.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max).ceil() as i32;
+    x0 = x0.max(viewport_bounds.0);
+    y0 = y0.max(viewport_bounds.1);
+    x1 = x1.min(viewport_bounds.2);
+    y1 = y1.min(viewport_bounds.3);
+    if let Some((cx0, cy0, cx1, cy1)) = clip_bounds {
+        x0 = x0.max(cx0.floor() as i32);
+        y0 = y0.max(cy0.floor() as i32);
+        x1 = x1.min(cx1.ceil() as i32);
+        y1 = y1.min(cy1.ceil() as i32);
+    }
+    let w = (x1 - x0).clamp(0, 4096) as u32;
+    let h = (y1 - y0).clamp(0, 4096) as u32;
+    if w == 0 || h == 0 {
+        return None;
+    }
+
+    let inv_scale = if scale > 0.0 { 1.0 / scale } else { 1.0 };
+    let resolve_mask_tile = |nat_w: f64, nat_h: f64| -> (f64, f64, f64, f64) {
+        let ow = origin_rect.width();
+        let oh = origin_rect.height();
+        let size = svg_style
+            .mask_size
+            .0
+            .first()
+            .cloned()
+            .unwrap_or_else(style::values::computed::BackgroundSize::auto);
+        let (tw, th) = match size {
+            BackgroundSize::Cover => {
+                if nat_w > 0.0 && nat_h > 0.0 {
+                    let s = (ow / nat_w).max(oh / nat_h);
+                    (nat_w * s, nat_h * s)
+                } else {
+                    (ow, oh)
+                }
+            }
+            BackgroundSize::Contain => {
+                if nat_w > 0.0 && nat_h > 0.0 {
+                    let s = (ow / nat_w).min(oh / nat_h);
+                    (nat_w * s, nat_h * s)
+                } else {
+                    (ow, oh)
+                }
+            }
+            BackgroundSize::ExplicitSize { width, height } => {
+                let ow_css = CSSPixelLength::new((ow * inv_scale) as f32);
+                let oh_css = CSSPixelLength::new((oh * inv_scale) as f32);
+                match (&width, &height) {
+                    (GenericLengthPercentageOrAuto::Auto, GenericLengthPercentageOrAuto::Auto) => {
+                        (nat_w, nat_h)
+                    }
+                    (GenericLengthPercentageOrAuto::LengthPercentage(lw), GenericLengthPercentageOrAuto::Auto) => {
+                        let tw = lw.0.resolve(ow_css).px() as f64 * scale;
+                        let th = if nat_w > 0.0 { tw * (nat_h / nat_w) } else { nat_h };
+                        (tw, th)
+                    }
+                    (GenericLengthPercentageOrAuto::Auto, GenericLengthPercentageOrAuto::LengthPercentage(lh)) => {
+                        let th = lh.0.resolve(oh_css).px() as f64 * scale;
+                        let tw = if nat_h > 0.0 { th * (nat_w / nat_h) } else { nat_w };
+                        (tw, th)
+                    }
+                    (
+                        GenericLengthPercentageOrAuto::LengthPercentage(lw),
+                        GenericLengthPercentageOrAuto::LengthPercentage(lh),
+                    ) => (
+                        lw.0.resolve(ow_css).px() as f64 * scale,
+                        lh.0.resolve(oh_css).px() as f64 * scale,
+                    ),
+                }
+            }
+        };
+        let pos_x = svg_style.mask_position_x.0.first().map_or(0.0, |px| {
+            let avail = CSSPixelLength::new(((ow - tw) * inv_scale) as f32);
+            px.resolve(avail).px() as f64 * scale
+        });
+        let pos_y = svg_style.mask_position_y.0.first().map_or(0.0, |py| {
+            let avail = CSSPixelLength::new(((oh - th) * inv_scale) as f32);
+            py.resolve(avail).px() as f64 * scale
+        });
+        (origin_rect.x0 + pos_x, origin_rect.y0 + pos_y, tw, th)
+    };
+
+    let repeat = svg_style
+        .mask_repeat
+        .0
+        .first()
+        .cloned()
+        .unwrap_or_else(style::values::computed::BackgroundRepeat::repeat);
+
+    let mut painter = crate::tinyskia::TinySkiaPainter::new(w, h);
+    let local_tf = Affine::translate((-x0 as f64, -y0 as f64)) * transform;
+    painter.push_clip_layer(local_tf, &clip_rect);
+
+    let painted = match first_mask {
+        GenericImage::Gradient(grad) => {
+            let (tx, ty, tw, th) = resolve_mask_tile(origin_rect.width(), origin_rect.height());
+            if tw <= 0.0 || th <= 0.0 {
+                false
+            } else {
+                let tile_rect = Rect::from_origin_size((tx, ty), (tw, th));
+                let draw_tile = |p: &mut crate::tinyskia::TinySkiaPainter, ox: f64, oy: f64| {
+                    let r = Rect::from_origin_size((ox, oy), (tw, th));
+                    let (peniko_grad, grad_tf) =
+                        crate::gradient::to_peniko_gradient(grad, r, r, scale, current_color);
+                    p.fill(Fill::NonZero, local_tf, &peniko_grad, grad_tf, &r);
+                };
+                if matches!(repeat.0, BackgroundRepeatKeyword::NoRepeat)
+                    && matches!(repeat.1, BackgroundRepeatKeyword::NoRepeat)
+                {
+                    draw_tile(&mut painter, tile_rect.x0, tile_rect.y0);
+                } else {
+                    let x_start = if matches!(repeat.0, BackgroundRepeatKeyword::NoRepeat) {
+                        tx
+                    } else {
+                        tx - ((tx - b.x0) / tw).ceil().max(0.0) * tw
+                    };
+                    let x_end = if matches!(repeat.0, BackgroundRepeatKeyword::NoRepeat) {
+                        tx + tw
+                    } else {
+                        b.x1
+                    };
+                    let y_start = if matches!(repeat.1, BackgroundRepeatKeyword::NoRepeat) {
+                        ty
+                    } else {
+                        ty - ((ty - b.y0) / th).ceil().max(0.0) * th
+                    };
+                    let y_end = if matches!(repeat.1, BackgroundRepeatKeyword::NoRepeat) {
+                        ty + th
+                    } else {
+                        b.y1
+                    };
+                    let mut cy = y_start;
+                    let mut rows_drawn = 0;
+                    while cy < y_end - 1e-3 && rows_drawn < 256 {
+                        rows_drawn += 1;
+                        let mut cx = x_start;
+                        let mut cols_drawn = 0;
+                        while cx < x_end - 1e-3 && cols_drawn < 256 {
+                            cols_drawn += 1;
+                            draw_tile(&mut painter, cx, cy);
+                            cx += tw;
+                        }
+                        cy += th;
+                    }
+                }
+                true
+            }
+        }
+        GenericImage::Url(style::values::computed::url::ComputedUrl::Valid(url)) => {
+            let draw_pixmap_tiles = |painter: &mut crate::tinyskia::TinySkiaPainter,
+                                     pm: tiny_skia::PixmapRef<'_>|
+             -> bool {
+                let nat_w = pm.width() as f64 * scale;
+                let nat_h = pm.height() as f64 * scale;
+                let (tx, ty, tw, th) = resolve_mask_tile(nat_w, nat_h);
+                if tw <= 0.0 || th <= 0.0 {
+                    return false;
+                }
+                let sx = tw / pm.width() as f64;
+                let sy = th / pm.height() as f64;
+                let draw_pm = |p: &mut crate::tinyskia::TinySkiaPainter, ox: f64, oy: f64| {
+                    let tf = local_tf
+                        .pre_translate(Vec2::new(ox, oy))
+                        .pre_scale_non_uniform(sx, sy);
+                    let c = tf.as_coeffs();
+                    let ts_tf = tiny_skia::Transform::from_row(
+                        c[0] as f32,
+                        c[1] as f32,
+                        c[2] as f32,
+                        c[3] as f32,
+                        c[4] as f32,
+                        c[5] as f32,
+                    );
+                    let paint = tiny_skia::PixmapPaint {
+                        opacity: 1.0,
+                        blend_mode: tiny_skia::BlendMode::SourceOver,
+                        quality: tiny_skia::FilterQuality::Bilinear,
+                    };
+                    p.pixmap.draw_pixmap(0, 0, pm, &paint, ts_tf, None);
+                };
+                let x_start = if matches!(repeat.0, BackgroundRepeatKeyword::NoRepeat) {
+                    tx
+                } else {
+                    tx - ((tx - b.x0) / tw).ceil().max(0.0) * tw
+                };
+                let x_end = if matches!(repeat.0, BackgroundRepeatKeyword::NoRepeat) {
+                    tx + tw
+                } else {
+                    b.x1
+                };
+                let y_start = if matches!(repeat.1, BackgroundRepeatKeyword::NoRepeat) {
+                    ty
+                } else {
+                    ty - ((ty - b.y0) / th).ceil().max(0.0) * th
+                };
+                let y_end = if matches!(repeat.1, BackgroundRepeatKeyword::NoRepeat) {
+                    ty + th
+                } else {
+                    b.y1
+                };
+                let mut cy = y_start;
+                let mut rows_drawn = 0;
+                while cy < y_end - 1e-3 && rows_drawn < 256 {
+                    rows_drawn += 1;
+                    let mut cx = x_start;
+                    let mut cols_drawn = 0;
+                    while cx < x_end - 1e-3 && cols_drawn < 256 {
+                        cols_drawn += 1;
+                        draw_pm(painter, cx, cy);
+                        cx += tw;
+                    }
+                    cy += th;
+                }
+                true
+            };
+            #[cfg(feature = "svg")]
+            let draw_svg_tiles = |painter: &mut crate::tinyskia::TinySkiaPainter,
+                                  svg: &usvg::Tree|
+             -> bool {
+                let sz = svg.size();
+                if sz.width() <= 0.0 || sz.height() <= 0.0 {
+                    return false;
+                }
+                let nat_w = sz.width() as f64 * scale;
+                let nat_h = sz.height() as f64 * scale;
+                let (tx, ty, tw, th) = resolve_mask_tile(nat_w, nat_h);
+                if tw <= 0.0 || th <= 0.0 {
+                    return false;
+                }
+                let sx = tw / sz.width() as f64;
+                let sy = th / sz.height() as f64;
+                let x_start = if matches!(repeat.0, BackgroundRepeatKeyword::NoRepeat) {
+                    tx
+                } else {
+                    tx - ((tx - b.x0) / tw).ceil().max(0.0) * tw
+                };
+                let x_end = if matches!(repeat.0, BackgroundRepeatKeyword::NoRepeat) {
+                    tx + tw
+                } else {
+                    b.x1
+                };
+                let y_start = if matches!(repeat.1, BackgroundRepeatKeyword::NoRepeat) {
+                    ty
+                } else {
+                    ty - ((ty - b.y0) / th).ceil().max(0.0) * th
+                };
+                let y_end = if matches!(repeat.1, BackgroundRepeatKeyword::NoRepeat) {
+                    ty + th
+                } else {
+                    b.y1
+                };
+                let mut cy = y_start;
+                let mut rows_drawn = 0;
+                while cy < y_end - 1e-3 && rows_drawn < 256 {
+                    rows_drawn += 1;
+                    let mut cx = x_start;
+                    let mut cols_drawn = 0;
+                    while cx < x_end - 1e-3 && cols_drawn < 256 {
+                        cols_drawn += 1;
+                        let svg_tf = local_tf
+                            .pre_translate(Vec2::new(cx, cy))
+                            .pre_scale_non_uniform(sx, sy);
+                        anyrender_svg::render_svg_tree(painter, svg, svg_tf);
+                        cx += tw;
+                    }
+                    cy += th;
+                }
+                true
+            };
+
+            let raw = url.as_str();
+            // 1. Fetched remote `mask-image: url(...)` (SVG or raster) stored on the element.
+            if let Some(Some(mask_entry)) = element.mask_images.first() {
+                if mask_entry.status == zipp_dom::node::Status::Ok {
+                    match &mask_entry.image {
+                        zipp_dom::node::ImageData::Raster(raster) => {
+                            if let Some(pm) = raster_to_premultiplied_pixmap(raster) {
+                                draw_pixmap_tiles(&mut painter, pm.as_ref())
+                            } else {
+                                true
+                            }
+                        }
+                        #[cfg(feature = "svg")]
+                        zipp_dom::node::ImageData::Svg(svg) => draw_svg_tiles(&mut painter, svg),
+                        zipp_dom::node::ImageData::None => true,
+                    }
+                } else {
+                    // CSS Masking Level 1 §7.2: while loading or on fetch error, treat the
+                    // mask layer as transparent black rather than painting an unmasked box.
+                    true
+                }
+            } else if let Some(pm) = cached_mask_png(raw) {
+                draw_pixmap_tiles(&mut painter, (*pm).as_ref())
+            } else {
+                #[cfg(feature = "svg")]
+                {
+                    if let Some(svg_bytes) = decode_svg_data_url(raw)
+                        && let Ok(svg) = zipp_dom::util::parse_svg_cached(&svg_bytes)
+                    {
+                        draw_svg_tiles(&mut painter, &svg)
+                    } else {
+                        false
+                    }
+                }
+                #[cfg(not(feature = "svg"))]
+                {
+                    false
+                }
+            }
+        }
+        _ => false,
+    };
+
+    painter.pop_layer();
+    if painted {
+        Some((painter.pixmap, x0, y0, is_luminance))
+    } else {
+        None
+    }
+}
+
+fn decode_base64_payload(payload: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(payload.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in payload.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' => break,
+            _ => continue,
+        };
+        buf = (buf << 6) | val as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    out
+}
+
+fn decode_png_data_url(url: &str) -> Option<Vec<u8>> {
+    let rest = url
+        .strip_prefix("data:image/png")
+        .or_else(|| url.strip_prefix("DATA:IMAGE/PNG"))?;
+    let (meta, payload) = rest.split_once(',')?;
+    if meta.contains(";base64") {
+        Some(decode_base64_payload(payload))
+    } else {
+        None
+    }
+}
+
+#[cfg(feature = "svg")]
+fn decode_svg_data_url(url: &str) -> Option<Vec<u8>> {
+    let rest = url
+        .strip_prefix("data:image/svg+xml")
+        .or_else(|| url.strip_prefix("DATA:IMAGE/SVG+XML"))?;
+    let (meta, payload) = rest.split_once(',')?;
+    if meta.contains(";base64") {
+        Some(decode_base64_payload(payload))
+    } else {
+        // Percent-decoded UTF-8 SVG payload.
+        let bytes = payload.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                let hex = |c: u8| -> Option<u8> {
+                    match c {
+                        b'0'..=b'9' => Some(c - b'0'),
+                        b'a'..=b'f' => Some(c - b'a' + 10),
+                        b'A'..=b'F' => Some(c - b'A' + 10),
+                        _ => None,
+                    }
+                };
+                if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+        Some(out)
+    }
 }

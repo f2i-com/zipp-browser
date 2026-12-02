@@ -86,8 +86,17 @@ impl Document for HtmlDocument {
         }
         let sub_ids: Vec<usize> = self.inner.sub_document_nodes.iter().copied().collect();
         for id in sub_ids {
+            let mut sub_locked = None;
             if let Some(sub_doc) = self.inner.get_node_mut(id).and_then(|n| n.subdoc_mut()) {
                 wants_more |= sub_doc.animation_frame();
+                sub_locked = Some(sub_doc.inner().pointer_lock_node_id().is_some());
+            }
+            if let Some(is_locked) = sub_locked {
+                if is_locked {
+                    self.inner.set_pointer_lock(Some(id));
+                } else if self.inner.pointer_lock_node_id() == Some(id) {
+                    self.inner.set_pointer_lock(None);
+                }
             }
         }
         wants_more
@@ -105,10 +114,19 @@ impl Document for HtmlDocument {
         }
         let sub_ids: Vec<usize> = self.inner.sub_document_nodes.iter().copied().collect();
         for id in sub_ids {
-            if let Some(sub_doc) = self.inner.get_node_mut(id).and_then(|n| n.subdoc_mut())
-                && let Some(due) = sub_doc.run_tasks()
-            {
-                next = Some(next.map_or(due, |n| n.min(due)));
+            let mut sub_locked = None;
+            if let Some(sub_doc) = self.inner.get_node_mut(id).and_then(|n| n.subdoc_mut()) {
+                if let Some(due) = sub_doc.run_tasks() {
+                    next = Some(next.map_or(due, |n| n.min(due)));
+                }
+                sub_locked = Some(sub_doc.inner().pointer_lock_node_id().is_some());
+            }
+            if let Some(is_locked) = sub_locked {
+                if is_locked {
+                    self.inner.set_pointer_lock(Some(id));
+                } else if self.inner.pointer_lock_node_id() == Some(id) {
+                    self.inner.set_pointer_lock(None);
+                }
             }
         }
         next
@@ -210,18 +228,12 @@ impl HtmlDocument {
 /// Apply a handler's patches in place; whether any element's children were
 /// re-made (and with them node ids).
 fn apply_patches(doc: &mut BaseDocument, patches: Vec<crate::DomPatch>) -> bool {
-    let flid_attr = markup5ever::LocalName::from("data-flid");
-    let mut nodes: std::collections::HashMap<u32, usize> = doc
-        .nodes
-        .iter()
-        .filter_map(|(id, n)| Some((n.attr(flid_attr.clone())?.parse().ok()?, id)))
-        .collect();
     let qual = |name: &str| markup5ever::QualName::new(None, markup5ever::ns!(), markup5ever::LocalName::from(name));
     let mut remade = false;
     for patch in patches {
         match patch {
             crate::DomPatch::Attributes { flid, attrs } => {
-                let Some(&node_id) = nodes.get(&flid) else {
+                let Some(&node_id) = doc.flid_to_node.get(&flid) else {
                     continue;
                 };
                 let Some(current) = doc.nodes.get(node_id).and_then(|n| n.attrs()) else {
@@ -263,42 +275,11 @@ fn apply_patches(doc: &mut BaseDocument, patches: Vec<crate::DomPatch>) -> bool 
                 }
             }
             crate::DomPatch::Children { flid, html } => {
-                let Some(&node_id) = nodes.get(&flid) else {
+                let Some(&node_id) = doc.flid_to_node.get(&flid) else {
                     continue;
                 };
-                // Remove old descendant flids incrementally before replacing children.
-                if let Some(root) = doc.nodes.get(node_id) {
-                    let mut stack: Vec<usize> = root.children.clone();
-                    while let Some(cid) = stack.pop() {
-                        if let Some(child) = doc.nodes.get(cid) {
-                            if let Some(old_flid) = child
-                                .attr(flid_attr.clone())
-                                .and_then(|v| v.parse::<u32>().ok())
-                                && nodes.get(&old_flid) == Some(&cid)
-                            {
-                                nodes.remove(&old_flid);
-                            }
-                            stack.extend_from_slice(&child.children);
-                        }
-                    }
-                }
                 replace_children(doc, node_id, &html);
                 remade = true;
-                // Insert only the newly created subtree's flids instead of rescanning the entire document.
-                if let Some(root) = doc.nodes.get(node_id) {
-                    let mut stack: Vec<usize> = root.children.clone();
-                    while let Some(cid) = stack.pop() {
-                        if let Some(child) = doc.nodes.get(cid) {
-                            if let Some(new_flid) = child
-                                .attr(flid_attr.clone())
-                                .and_then(|v| v.parse::<u32>().ok())
-                            {
-                                nodes.insert(new_flid, cid);
-                            }
-                            stack.extend_from_slice(&child.children);
-                        }
-                    }
-                }
             }
         }
     }
@@ -326,6 +307,16 @@ fn replace_children(doc: &mut BaseDocument, node_id: usize, html: &str) {
     };
     let focused = doc
         .focus_node_id
+        .filter(|&id| is_replaced(doc, id))
+        .and_then(|id| doc.get_node(id))
+        .and_then(|n| {
+            let attr = |name: &str| n.attr(markup5ever::LocalName::from(name)).map(str::to_string);
+            attr("data-flid")
+                .map(|flid| format!("[data-flid=\"{flid}\"]"))
+                .or_else(|| attr("id").map(|id| format!("[id=\"{id}\"]")))
+        });
+    let pointer_locked = doc
+        .pointer_lock_node_id
         .filter(|&id| is_replaced(doc, id))
         .and_then(|id| doc.get_node(id))
         .and_then(|n| {
@@ -439,6 +430,14 @@ fn replace_children(doc: &mut BaseDocument, node_id: usize, html: &str) {
     // `animations.sets` and clears hover/focus/active/mousedown only when
     // those specific IDs are freed — preserving animations and drags on
     // untouched sibling subtrees.
+    if let Some(selector) = pointer_locked {
+        if let Ok(Some(node)) = doc.query_selector(&selector) {
+            doc.set_pointer_lock(Some(node));
+        } else {
+            doc.set_pointer_lock(None);
+            doc.shell_provider.set_pointer_lock(false);
+        }
+    }
     if let Some(selector) = focused
         && let Ok(Some(node)) = doc.query_selector(&selector)
     {

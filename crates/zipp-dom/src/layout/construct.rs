@@ -52,6 +52,194 @@ pub(crate) enum ConstructionTaskResultData {
     InlineLayout(Box<TextLayout>),
 }
 
+/// Returns `true` when `node_id` is a non-replaced, static, visually transparent
+/// `display: inline` element whose only in-flow children are block-level boxes
+/// (e.g. `<span class="telemetry"><div class="card" style="height:100%">`).
+/// Per CSS 2.1 §9.2.1.1, an inline element split around block children does not
+/// establish a height-sizing containing block for those blocks — flattening it
+/// like `display: contents` inside a block formatting context lets percentage
+/// heights (`height: 100%`) resolve against the real enclosing block container.
+fn is_transparent_inline_block_wrapper(doc: &BaseDocument, node_id: usize) -> bool {
+    is_transparent_inline_block_wrapper_inner(doc, node_id, 0)
+}
+
+fn is_transparent_inline_block_wrapper_inner(
+    doc: &BaseDocument,
+    node_id: usize,
+    depth: usize,
+) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    let node = &doc.nodes[node_id];
+    if node.before.is_some() || node.after.is_some() || node.children.is_empty() {
+        return false;
+    }
+    let Some(el) = node.element_data() else {
+        return false;
+    };
+    if matches!(
+        el.name.local,
+        local_name!("img")
+            | local_name!("video")
+            | local_name!("audio")
+            | local_name!("canvas")
+            | local_name!("svg")
+            | local_name!("iframe")
+            | local_name!("object")
+            | local_name!("embed")
+            | local_name!("input")
+            | local_name!("textarea")
+            | local_name!("select")
+            | local_name!("button")
+            | local_name!("hr")
+            | local_name!("br")
+    ) {
+        return false;
+    }
+    let Some(style) = node.primary_styles() else {
+        return false;
+    };
+    let display = style.clone_display();
+    if display.outside() != DisplayOutside::Inline || display.inside() != DisplayInside::Flow {
+        return false;
+    }
+    if style.clone_position() != PositionProperty::Static || style.clone_float() != Float::None {
+        return false;
+    }
+    let bg = style.get_background();
+    if bg
+        .background_color
+        .resolve_to_absolute(&style.clone_color())
+        .alpha
+        > 0.0
+        || bg
+            .background_image
+            .0
+            .iter()
+            .any(|img| !matches!(img, style::values::computed::Image::None))
+    {
+        return false;
+    }
+    let border = style.get_border();
+    if (!border.border_top_style.none_or_hidden() && border.border_top_width.0.0 > 0)
+        || (!border.border_right_style.none_or_hidden() && border.border_right_width.0.0 > 0)
+        || (!border.border_bottom_style.none_or_hidden() && border.border_bottom_width.0.0 > 0)
+        || (!border.border_left_style.none_or_hidden() && border.border_left_width.0.0 > 0)
+    {
+        return false;
+    }
+    let lp_is_zero = |lp: &style::values::computed::LengthPercentage| -> bool {
+        use style::values::computed::length_percentage::Unpacked;
+        match lp.unpack() {
+            Unpacked::Length(len) => len.px() == 0.0,
+            Unpacked::Percentage(pct) => pct.0 == 0.0,
+            Unpacked::Calc(_) => false,
+        }
+    };
+    let padding = style.get_padding();
+    if !lp_is_zero(&padding.padding_top.0)
+        || !lp_is_zero(&padding.padding_right.0)
+        || !lp_is_zero(&padding.padding_bottom.0)
+        || !lp_is_zero(&padding.padding_left.0)
+    {
+        return false;
+    }
+    let effects = style.get_effects();
+    let box_s = style.get_box();
+    if effects.opacity < 1.0
+        || !effects.filter.0.is_empty()
+        || !effects.backdrop_filter.0.is_empty()
+        || !effects.box_shadow.0.is_empty()
+        || crate::stylo_to_kurbo::has_2d_transform(box_s)
+        || box_s.contain.intersects(
+            style::values::specified::box_::Contain::LAYOUT
+                | style::values::specified::box_::Contain::PAINT
+                | style::values::specified::box_::Contain::SIZE,
+        )
+    {
+        return false;
+    }
+    let outline = style.get_outline();
+    if !matches!(
+        outline.outline_style,
+        style::values::specified::OutlineStyle::BorderStyle(
+            style::values::specified::BorderStyle::None
+                | style::values::specified::BorderStyle::Hidden
+        )
+    ) && outline.outline_width.0.0 > 0
+    {
+        return false;
+    }
+
+    let mut has_block = false;
+    if !children_are_only_blocks(doc, node_id, depth + 1, &mut has_block) {
+        return false;
+    }
+    has_block
+}
+
+fn children_are_only_blocks(
+    doc: &BaseDocument,
+    parent_id: usize,
+    depth: usize,
+    has_block: &mut bool,
+) -> bool {
+    if depth > 10 {
+        return false;
+    }
+    for &cid in &doc.nodes[parent_id].children {
+        let child = &doc.nodes[cid];
+        if child.data.kind() == NodeKind::Comment || child.is_whitespace_node() {
+            continue;
+        }
+        let Some(cs) = child.primary_styles() else {
+            return false;
+        };
+        let cdisp = cs.clone_display();
+        if cdisp.outside() == DisplayOutside::None {
+            continue;
+        }
+        let is_in_flow = matches!(
+            cs.clone_position(),
+            PositionProperty::Static | PositionProperty::Relative | PositionProperty::Sticky
+        ) && matches!(cs.clone_float(), Float::None);
+        if !is_in_flow {
+            continue;
+        }
+        if cdisp.inside() == DisplayInside::Contents {
+            if !children_are_only_blocks(doc, cid, depth + 1, has_block) {
+                return false;
+            }
+            continue;
+        }
+        match cdisp.outside() {
+            DisplayOutside::Block
+            | DisplayOutside::TableCaption
+            | DisplayOutside::InternalTable => {
+                *has_block = true;
+            }
+            DisplayOutside::Inline => {
+                if is_transparent_inline_block_wrapper_inner(doc, cid, depth) {
+                    *has_block = true;
+                } else {
+                    return false;
+                }
+            }
+            DisplayOutside::None => {}
+        }
+    }
+    true
+}
+
+#[inline]
+fn is_flattenable_in_flow(doc: &BaseDocument, child_id: usize) -> bool {
+    doc.nodes[child_id]
+        .primary_styles()
+        .is_some_and(|s| matches!(s.clone_display().inside(), DisplayInside::Contents))
+        || is_transparent_inline_block_wrapper(doc, child_id)
+}
+
 #[inline]
 fn push_children_and_pseudos(layout_children: &mut Vec<usize>, node: &Node) {
     if let Some(before) = node.before {
@@ -144,20 +332,180 @@ pub(crate) fn collect_layout_children(
                 outer_html =
                     outer_html.replace("<svg", "<svg xmlns=\"http://www.w3.org/2000/svg\"");
             }
+            if outer_html.contains("xlink:") && !outer_html.contains("xmlns:xlink") {
+                outer_html = outer_html.replace(
+                    "<svg",
+                    "<svg xmlns:xlink=\"http://www.w3.org/1999/xlink\"",
+                );
+            }
+
+            // Forward document-level `<symbol>` / `<defs>` targets referenced by
+            // `<use href="#...">` / `<use xlink:href="#...">` into an inline `<defs>`
+            // block so SVG icon sprites render cleanly inside `usvg`.
+            if outer_html.contains("<use") && outer_html.contains('#') {
+                let mut injected_defs = String::new();
+                let mut seen_refs: Vec<String> = Vec::new();
+                let bytes = outer_html.as_bytes();
+                let mut pos = 0usize;
+                while let Some(rel) = outer_html[pos..].find("href=\"#") {
+                    let id_start = pos + rel + "href=\"#".len();
+                    if let Some(id_end_rel) = outer_html[id_start..].find('"') {
+                        let ref_id = &outer_html[id_start..id_start + id_end_rel];
+                        if !ref_id.is_empty()
+                            && !seen_refs.iter().any(|s| s == ref_id)
+                            && !outer_html.contains(&format!("id=\"{ref_id}\""))
+                        {
+                            seen_refs.push(ref_id.to_string());
+                            if let Some(target_id) = doc.get_element_by_id(ref_id)
+                                && target_id != container_node_id
+                                && let Some(target_node) = doc.get_node(target_id)
+                            {
+                                injected_defs.push_str(&target_node.outer_html());
+                            }
+                        }
+                        pos = id_start + id_end_rel + 1;
+                    } else {
+                        break;
+                    }
+                    if pos >= bytes.len() {
+                        break;
+                    }
+                }
+                if !injected_defs.is_empty()
+                    && let Some(gt) = outer_html.find('>')
+                {
+                    let mut with_defs =
+                        String::with_capacity(outer_html.len() + injected_defs.len() + 15);
+                    with_defs.push_str(&outer_html[..=gt]);
+                    with_defs.push_str("<defs>");
+                    with_defs.push_str(&injected_defs);
+                    with_defs.push_str("</defs>");
+                    with_defs.push_str(&outer_html[gt + 1..]);
+                    outer_html = with_defs;
+                }
+            }
+
+            // Collect inherited `fill` / `stroke` declarations from this `<svg>`
+            // or its ancestor wrappers — checking both inline `style` attributes
+            // (e.g. `<div style="fill: currentcolor"><svg>`) AND simple tag/class/id
+            // rules in document SVG CSS (e.g. `.icon-wrap { fill: currentcolor; }`).
+            let svg_css = doc.combined_svg_css();
+            let mut inherited_svg_css = String::new();
+            {
+                let mut found_fill: Option<String> = None;
+                let mut found_stroke: Option<String> = None;
+                fn extract_decls(
+                    found_fill: &mut Option<String>,
+                    found_stroke: &mut Option<String>,
+                    decls: &str,
+                ) {
+                    for decl in decls.split(';') {
+                        if let Some((k, v)) = decl.split_once(':') {
+                            let kl = k.trim().to_ascii_lowercase();
+                            let val = v
+                                .trim()
+                                .strip_suffix("!important")
+                                .unwrap_or(v.trim())
+                                .trim();
+                            if val.is_empty() {
+                                continue;
+                            }
+                            if kl == "fill" && found_fill.is_none() {
+                                *found_fill = Some(val.to_string());
+                            } else if kl == "stroke" && found_stroke.is_none() {
+                                *found_stroke = Some(val.to_string());
+                            }
+                        }
+                    }
+                }
+
+                let mut cur_id = Some(container_node_id);
+                let mut hops = 0usize;
+                while let Some(id) = cur_id {
+                    if hops >= 8 || (found_fill.is_some() && found_stroke.is_some()) {
+                        break;
+                    }
+                    hops += 1;
+                    let Some(n) = doc.get_node(id) else { break };
+                    if let Some(style_attr) = n.attr(local_name!("style")) {
+                        extract_decls(&mut found_fill, &mut found_stroke, style_attr);
+                    }
+                    if !svg_css.is_empty()
+                        && (found_fill.is_none() || found_stroke.is_none())
+                        && let Some(el_data) = n.element_data()
+                    {
+                        let n_tag = el_data.name.local.as_ref();
+                        let n_id = n.attr(local_name!("id"));
+                        let n_classes = n.attr(local_name!("class"));
+                        let matches_simple_sel = |sel: &str| -> bool {
+                            let s = sel.trim();
+                            if s.is_empty() || s.contains(' ') || s.contains('>') || s.contains('+') || s.contains('~') {
+                                return false;
+                            }
+                            if let Some(cls) = s.strip_prefix('.') {
+                                return n_classes.is_some_and(|c| c.split_whitespace().any(|tok| tok == cls));
+                            }
+                            if let Some(want_id) = s.strip_prefix('#') {
+                                return n_id == Some(want_id);
+                            }
+                            s.eq_ignore_ascii_case(n_tag)
+                        };
+                        let mut rest = svg_css;
+                        while let Some(open) = rest.find('{') {
+                            let prelude = &rest[..open];
+                            let after_open = &rest[open + 1..];
+                            let Some(close) = after_open.find('}') else { break };
+                            let body = &after_open[..close];
+                            if prelude.split(',').any(matches_simple_sel) {
+                                extract_decls(&mut found_fill, &mut found_stroke, body);
+                            }
+                            rest = &after_open[close + 1..];
+                        }
+                    }
+                    cur_id = n.parent;
+                }
+                if found_fill.is_some() || found_stroke.is_some() {
+                    inherited_svg_css.push_str("svg{");
+                    if let Some(f) = found_fill {
+                        inherited_svg_css.push_str("fill:");
+                        inherited_svg_css.push_str(&f);
+                        inherited_svg_css.push(';');
+                    }
+                    if let Some(s) = found_stroke {
+                        inherited_svg_css.push_str("stroke:");
+                        inherited_svg_css.push_str(&s);
+                        inherited_svg_css.push(';');
+                    }
+                    inherited_svg_css.push('}');
+                }
+            }
 
             // Inject document SVG presentation CSS rules (e.g. `.softn-mark-ground { fill: var(--ink-3); }`)
-            // with `var(--...)` and `currentColor` resolved against this `<svg>`'s Stylo computed styles.
-            let svg_css = doc.combined_svg_css();
-            if !svg_css.is_empty() {
+            // and inherited ancestor `fill`/`stroke` rules with `var(--...)` and `currentColor`
+            // resolved against this `<svg>`'s Stylo computed styles.
+            if !svg_css.is_empty() || !inherited_svg_css.is_empty() {
+                let raw_css = if inherited_svg_css.is_empty() {
+                    svg_css.to_string()
+                } else if svg_css.is_empty() {
+                    inherited_svg_css
+                } else {
+                    format!("{inherited_svg_css}\n{svg_css}")
+                };
                 let resolved_css = if let Some(styles) = doc.get_node(container_node_id).and_then(|n| n.primary_styles()) {
-                    let mut css = crate::node::resolve_css_vars_in_attr(svg_css, &styles, 0);
-                    if css.contains("currentColor") || css.contains("currentcolor") {
+                    let mut css = crate::node::resolve_css_vars_in_attr(&raw_css, &styles, 0);
+                    if css.contains("currentColor")
+                        || css.contains("currentcolor")
+                        || css.contains("CURRENTCOLOR")
+                    {
                         let color = crate::node::color_to_svg_rgb(&styles.clone_color());
-                        css = css.replace("currentColor", &color).replace("currentcolor", &color);
+                        css = css
+                            .replace("currentColor", &color)
+                            .replace("currentcolor", &color)
+                            .replace("CURRENTCOLOR", &color);
                     }
                     css
                 } else {
-                    svg_css.to_string()
+                    raw_css
                 };
                 if let Some(gt) = outer_html.find('>') {
                     let mut injected = String::with_capacity(outer_html.len() + resolved_css.len() + 15);
@@ -228,14 +576,32 @@ pub(crate) fn collect_layout_children(
             return;
         }
 
-        //Only ol tags have start and reversed attributes
+        // Only `<ol>` has `start` and `reversed` attributes (HTML §4.4.5).
+        // `reversed` is an HTML boolean attribute (presence enables it); when `start`
+        // is omitted on a reversed `<ol>`, the starting ordinal equals the number of
+        // list-item children.
         let (mut index, reversed) = if tag_name == "ol" {
-            (
-                el.attr_parsed(local_name!("start"))
-                    .map(|start: usize| start.saturating_sub(1))
-                    .unwrap_or(0),
-                el.attr_parsed(local_name!("reversed")).unwrap_or(false),
-            )
+            let is_reversed = el.has_attr(local_name!("reversed"));
+            let explicit_start = el
+                .attr(local_name!("start"))
+                .and_then(|s| s.trim().parse::<i64>().ok());
+            let start_val = match explicit_start {
+                Some(s) => s,
+                None if is_reversed => {
+                    let count = doc.nodes[container_node_id]
+                        .children
+                        .iter()
+                        .filter(|&&cid| {
+                            doc.nodes[cid]
+                                .primary_styles()
+                                .is_some_and(|s| s.get_box().display.is_list_item())
+                        })
+                        .count();
+                    count.max(1) as i64
+                }
+                None => 1,
+            };
+            (start_val, is_reversed)
         } else {
             (1, false)
         };
@@ -289,24 +655,39 @@ pub(crate) fn collect_layout_children(
             // block whose only child was `contents` around block children took
             // them all to be inline and laid them out as an inline formatting
             // context: a `height:100%` among them resolved to nothing, and an
-            // app root positioned absolutely inside it collapsed (every
-            // softn.com app is wrapped so).
-            fn box_children(doc: &BaseDocument, node_id: usize, out: &mut Vec<usize>, has_contents: &mut bool) {
-                for &child_id in &doc.nodes[node_id].children {
-                    let is_contents = doc.nodes[child_id]
-                        .primary_styles()
-                        .is_some_and(|s| matches!(s.clone_display().inside(), DisplayInside::Contents));
-                    if is_contents {
-                        *has_contents = true;
-                        box_children(doc, child_id, out, has_contents);
-                    } else {
-                        out.push(child_id);
+            // Zero-alloc fast path when no child has `display: contents` (99%+ of boxes).
+            let mut contents_boxes: Option<Vec<usize>> = None;
+            for (idx, &child_id) in doc.nodes[container_node_id].children.iter().enumerate() {
+                if is_flattenable_in_flow(doc, child_id) {
+                    has_contents = true;
+                    let mut boxes = Vec::with_capacity(doc.nodes[container_node_id].children.len());
+                    boxes.extend_from_slice(&doc.nodes[container_node_id].children[..idx]);
+                    fn collect_contents(doc: &BaseDocument, node_id: usize, out: &mut Vec<usize>) {
+                        for &cid in &doc.nodes[node_id].children {
+                            if is_flattenable_in_flow(doc, cid) {
+                                collect_contents(doc, cid, out);
+                            } else {
+                                out.push(cid);
+                            }
+                        }
                     }
+                    collect_contents(doc, child_id, &mut boxes);
+                    for &rest_id in &doc.nodes[container_node_id].children[idx + 1..] {
+                        if is_flattenable_in_flow(doc, rest_id) {
+                            collect_contents(doc, rest_id, &mut boxes);
+                        } else {
+                            boxes.push(rest_id);
+                        }
+                    }
+                    contents_boxes = Some(boxes);
+                    break;
                 }
             }
-            let mut boxes = Vec::new();
-            box_children(doc, container_node_id, &mut boxes, &mut has_contents);
-            for child in boxes.iter().copied().map(|child_id| &doc.nodes[child_id]) {
+            let child_slice: &[usize] = match contents_boxes.as_deref() {
+                Some(v) => v,
+                None => &doc.nodes[container_node_id].children,
+            };
+            for child in child_slice.iter().copied().map(|child_id| &doc.nodes[child_id]) {
                 // Unwraps on Text and SVG nodes
                 let style = child.primary_styles();
                 let style = style.as_ref();
@@ -536,13 +917,10 @@ fn flush_pseudo_elements(doc: &mut BaseDocument, node_id: usize) {
                     .insert(NodeFlags::IS_IN_DOCUMENT);
             }
 
-            let content = &pe_style.as_ref().get_counters().content;
-            if let Content::Items(item_data) = content {
-                let items = &item_data.items[0..item_data.alt_start.min(item_data.items.len())];
-                if let Some(ContentItem::String(owned_str)) = items.first() {
-                    let text_node_id = doc.create_text_node(owned_str);
-                    doc.nodes[new_node_id].children.push(text_node_id);
-                }
+            let resolved_text = resolve_pseudo_content(doc, node_id, pe_style);
+            if !resolved_text.is_empty() {
+                let text_node_id = doc.create_text_node(&resolved_text);
+                doc.nodes[new_node_id].children.push(text_node_id);
             }
 
             let mut element_data = StyloElementData::default();
@@ -556,9 +934,30 @@ fn flush_pseudo_elements(doc: &mut BaseDocument, node_id: usize) {
             node.insert_damage(ALL_DAMAGE);
         }
 
-        // Else: Update psuedo element
+        // Else: Update pseudo-element styles AND dynamic generated content
         if let (Some(pe_node_id), Some(pe_style)) = (pe_node_id, pe_style) {
-            // TODO: Update content
+            let resolved_text = resolve_pseudo_content(doc, node_id, &pe_style);
+            let existing_child = doc.nodes[pe_node_id].children.first().copied();
+            match existing_child {
+                Some(child_id) if !resolved_text.is_empty() => {
+                    if let Some(td) = doc.nodes[child_id].text_data_mut() {
+                        if td.content != resolved_text {
+                            td.content = resolved_text;
+                            doc.nodes[node_id].insert_damage(ALL_DAMAGE);
+                        }
+                    }
+                }
+                Some(_) if resolved_text.is_empty() => {
+                    doc.nodes[pe_node_id].children.clear();
+                    doc.nodes[node_id].insert_damage(ALL_DAMAGE);
+                }
+                None if !resolved_text.is_empty() => {
+                    let text_node_id = doc.create_text_node(&resolved_text);
+                    doc.nodes[pe_node_id].children.push(text_node_id);
+                    doc.nodes[node_id].insert_damage(ALL_DAMAGE);
+                }
+                _ => {}
+            }
 
             let mut node_styles = doc.nodes[pe_node_id].stylo_element_data.get_mut();
             let node_styles = &mut node_styles.as_mut().unwrap();
@@ -571,6 +970,62 @@ fn flush_pseudo_elements(doc: &mut BaseDocument, node_id: usize) {
             }
         }
     }
+}
+
+/// Evaluate all `ContentItem`s in a `::before`/`::after` `content` property
+/// (`String`, `Attr(...)`, `OpenQuote`, `CloseQuote`, multi-item lists).
+fn resolve_pseudo_content(
+    doc: &BaseDocument,
+    owner_node_id: usize,
+    pe_style: &style::properties::ComputedValues,
+) -> String {
+    let content = &pe_style.get_counters().content;
+    let Content::Items(item_data) = content else {
+        return String::new();
+    };
+    let items = &item_data.items[0..item_data.alt_start.min(item_data.items.len())];
+    let mut out = String::new();
+    for item in items {
+        match item {
+            ContentItem::String(owned_str) => out.push_str(owned_str.as_ref()),
+            ContentItem::Attr(attr) => {
+                if let Some(elem) = doc.nodes[owner_node_id].element_data() {
+                    if let Some(val) = elem
+                        .attrs()
+                        .iter()
+                        .find(|a| a.name.local.as_ref() == attr.attribute.as_ref())
+                    {
+                        out.push_str(&val.value);
+                    }
+                }
+            }
+            ContentItem::OpenQuote => {
+                // Count enclosing `<q>` ancestors to pick primary vs secondary quote pair.
+                let mut depth = 0usize;
+                let mut p = doc.nodes[owner_node_id].parent;
+                while let Some(pid) = p {
+                    if doc.nodes[pid].data.is_element_with_tag_name(&local_name!("q")) {
+                        depth += 1;
+                    }
+                    p = doc.nodes[pid].parent;
+                }
+                out.push(if depth.is_multiple_of(2) { '“' } else { '‘' });
+            }
+            ContentItem::CloseQuote => {
+                let mut depth = 0usize;
+                let mut p = doc.nodes[owner_node_id].parent;
+                while let Some(pid) = p {
+                    if doc.nodes[pid].data.is_element_with_tag_name(&local_name!("q")) {
+                        depth += 1;
+                    }
+                    p = doc.nodes[pid].parent;
+                }
+                out.push(if depth.is_multiple_of(2) { '”' } else { '’' });
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Handles the cases where there are text nodes or inline nodes that need to be wrapped in an anonymous block node
@@ -625,7 +1080,11 @@ fn collect_complex_layout_children(
         // MDN, `main{display:contents}` in the page grid took the grid item inside
         // it (`.layout__header`, `grid-area:header`) away too, and its heading and
         // article became auto-placed grid items, the article in a 32px column.
-        else if display_inside == DisplayInside::Contents {
+        else if display_inside == DisplayInside::Contents
+            || (!hide_whitespace && is_transparent_inline_block_wrapper(doc, child_id))
+        {
+            doc.nodes[child_id]
+                .remove_damage(CONSTRUCT_BOX | CONSTRUCT_DESCENDENT | CONSTRUCT_FC);
             collect_complex_layout_children(
                 doc,
                 child_id,
@@ -728,7 +1187,7 @@ impl BaseDocument {
                 .map(|text| text.content.as_str())
                 .collect()
         } else {
-            el.attr(local_name!("value")).unwrap_or(" ").to_string()
+            el.attr(local_name!("value")).unwrap_or("").to_string()
         }
     }
 }
@@ -745,6 +1204,18 @@ fn create_text_editor(doc: &mut BaseDocument, input_element_id: usize, is_multil
         .map(|s| stylo_to_parley::style(node.id, s))
         .unwrap_or_default();
     let placeholder = node.attr(local_name!("placeholder")).filter(|p| !p.is_empty()).map(str::to_string);
+    let text_align = node
+        .primary_styles()
+        .map(|s| s.clone_text_align())
+        .unwrap_or(style::values::computed::TextAlign::Start);
+    let parley_align = match text_align {
+        style::values::computed::TextAlign::Center
+        | style::values::computed::TextAlign::MozCenter => parley::Alignment::Center,
+        style::values::computed::TextAlign::Right
+        | style::values::computed::TextAlign::End
+        | style::values::computed::TextAlign::MozRight => parley::Alignment::End,
+        _ => parley::Alignment::Start,
+    };
 
     let element = &mut node.data.downcast_element_mut().unwrap();
     if !matches!(element.special_data, SpecialElementData::TextInput(_)) {
@@ -759,9 +1230,22 @@ fn create_text_editor(doc: &mut BaseDocument, input_element_id: usize, is_multil
     };
 
     let scale = doc.viewport.scale_f64() as f32;
+    let scale_bits = scale.to_bits();
+    let (style_changed, placeholder_changed) = match text_input_data.cached_style.as_deref() {
+        Some(c) => (
+            c.scale_bits != scale_bits || c.alignment != parley_align || c.style != parley_style,
+            c.placeholder != placeholder,
+        ),
+        None => (true, true),
+    };
+    if !style_changed && !placeholder_changed {
+        return;
+    }
+
     let style_editor = |editor: &mut parley::PlainEditor<TextBrush>| {
         editor.set_scale(scale);
         editor.set_width(None);
+        editor.set_alignment(parley_align);
         let styles = editor.edit_styles();
         styles.retain(|_| false);
         styles.insert(StyleProperty::FontSize(parley_style.font_size));
@@ -775,23 +1259,38 @@ fn create_text_editor(doc: &mut BaseDocument, input_element_id: usize, is_multil
         styles.insert(StyleProperty::FontStyle(parley_style.font_style));
         styles.insert(StyleProperty::FontWeight(parley_style.font_weight));
         styles.insert(StyleProperty::LetterSpacing(parley_style.letter_spacing));
+        styles.insert(StyleProperty::WordSpacing(parley_style.word_spacing));
     };
 
-    style_editor(&mut text_input_data.editor);
-    text_input_data.editor.refresh_layout(&mut doc.font_ctx.lock().unwrap(), &mut doc.layout_ctx);
+    if style_changed {
+        style_editor(&mut text_input_data.editor);
+        text_input_data.cached_wrap_width = None;
+        text_input_data
+            .editor
+            .refresh_layout(&mut doc.font_ctx.lock().unwrap(), &mut doc.layout_ctx);
+    }
 
     // Its placeholder, in its font, for the renderer to show while it is
     // empty. It was never drawn: an empty field gave no hint what it was for.
-    text_input_data.placeholder = placeholder.map(|text| {
-        let mut editor = text_input_data
-            .placeholder
-            .take()
-            .unwrap_or_else(|| Box::new(parley::PlainEditor::new(16.0)));
-        style_editor(&mut editor);
-        editor.set_text(&text);
-        editor.refresh_layout(&mut doc.font_ctx.lock().unwrap(), &mut doc.layout_ctx);
-        editor
-    });
+    if style_changed || placeholder_changed {
+        text_input_data.cached_wrap_width = None;
+        text_input_data.placeholder = placeholder.as_ref().map(|text| {
+            let mut editor = text_input_data
+                .placeholder
+                .take()
+                .unwrap_or_else(|| Box::new(parley::PlainEditor::new(16.0)));
+            style_editor(&mut editor);
+            editor.set_text(text);
+            editor.refresh_layout(&mut doc.font_ctx.lock().unwrap(), &mut doc.layout_ctx);
+            editor
+        });
+    }
+    text_input_data.cached_style = Some(Box::new(crate::node::TextInputStyleCache {
+        scale_bits,
+        alignment: parley_align,
+        style: parley_style,
+        placeholder,
+    }));
 }
 
 fn create_checkbox_input(doc: &mut BaseDocument, input_element_id: usize) {
@@ -945,9 +1444,12 @@ pub(crate) fn build_inline_layout_into(
     let mut builder = layout_ctx.tree_builder(font_ctx, scale, true, &parley_style);
 
     // Set whitespace collapsing mode
-    let collapse_mode = root_node_style
+    let root_ws_collapse = root_node_style
         .as_ref()
-        .map(|s| s.get_inherited_text().white_space_collapse)
+        .map(|s| s.get_inherited_text().white_space_collapse);
+    let root_is_pre_line = root_ws_collapse
+        == Some(style::computed_values::white_space_collapse::T::PreserveBreaks);
+    let collapse_mode = root_ws_collapse
         .map(stylo_to_parley::white_space_collapse)
         .unwrap_or(WhiteSpaceCollapse::Collapse);
     builder.set_white_space_mode(collapse_mode);
@@ -978,6 +1480,7 @@ pub(crate) fn build_inline_layout_into(
             inline_context_root_node_id,
             before_id,
             collapse_mode,
+            root_is_pre_line,
             text_transform,
             root_line_height,
         );
@@ -989,6 +1492,7 @@ pub(crate) fn build_inline_layout_into(
             inline_context_root_node_id,
             child_id,
             collapse_mode,
+            root_is_pre_line,
             text_transform,
             root_line_height,
         );
@@ -1000,6 +1504,7 @@ pub(crate) fn build_inline_layout_into(
             inline_context_root_node_id,
             after_id,
             collapse_mode,
+            root_is_pre_line,
             text_transform,
             root_line_height,
         );
@@ -1008,12 +1513,14 @@ pub(crate) fn build_inline_layout_into(
     text_layout.text = builder.build_into(&mut text_layout.layout);
     return;
 
+    #[allow(clippy::too_many_arguments)]
     fn build_inline_layout_recursive(
         builder: &mut TreeBuilder<TextBrush>,
         nodes: &Slab<Node>,
         parent_id: usize,
         node_id: usize,
         collapse_mode: WhiteSpaceCollapse,
+        parent_is_pre_line: bool,
         parent_text_transform: TextTransform,
         root_line_height: f32,
     ) {
@@ -1026,8 +1533,11 @@ pub(crate) fn build_inline_layout_into(
         let style = style.as_ref();
 
         // Set whitespace collapsing mode
-        let collapse_mode = style
-            .map(|s| s.clone_white_space_collapse())
+        let ws_collapse = style.map(|s| s.clone_white_space_collapse());
+        let is_pre_line = ws_collapse
+            .map(|w| w == style::computed_values::white_space_collapse::T::PreserveBreaks)
+            .unwrap_or(parent_is_pre_line);
+        let collapse_mode = ws_collapse
             .map(stylo_to_parley::white_space_collapse)
             .unwrap_or(collapse_mode);
         builder.set_white_space_mode(collapse_mode);
@@ -1045,7 +1555,9 @@ pub(crate) fn build_inline_layout_into(
                     }
                 }
 
-                let display = node.display_style().unwrap_or(Display::inline());
+                let display = style
+                    .map(|s| s.clone_display())
+                    .unwrap_or(Display::inline());
                 let position = style
                     .map(|s| s.clone_position())
                     .unwrap_or(PositionProperty::Static);
@@ -1071,6 +1583,7 @@ pub(crate) fn build_inline_layout_into(
                                 parent_id,
                                 child_id,
                                 collapse_mode,
+                                is_pre_line,
                                 text_transform,
                                 root_line_height,
                             );
@@ -1107,21 +1620,18 @@ pub(crate) fn build_inline_layout_into(
                             builder.set_white_space_mode(collapse_mode);
                         } else {
                             // node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
-                            let mut style = node
-                                .primary_styles()
-                                .map(|s| stylo_to_parley::style(node.id, &s))
+                            let mut parley_span_style = style
+                                .map(|s| stylo_to_parley::style(node.id, s))
                                 .unwrap_or_default();
 
-
-                            let font_size = style.font_size;
+                            let font_size = parley_span_style.font_size;
 
                             // Floor the line-height of the span by the line-height of the inline context
                             // See https://www.w3.org/TR/CSS21/visudet.html#line-height
-                            style.line_height = parley::LineHeight::Absolute(
-                                resolve_line_height(style.line_height, font_size)
+                            parley_span_style.line_height = parley::LineHeight::Absolute(
+                                resolve_line_height(parley_span_style.line_height, font_size)
                                     .max(root_line_height),
                             );
-
 
                             // parley DELETES the leading and trailing whitespace
                             // of every style span; CSS collapses it against its
@@ -1139,7 +1649,7 @@ pub(crate) fn build_inline_layout_into(
                                 builder.push_text(" ");
                             }
 
-                            builder.push_style_span(style);
+                            builder.push_style_span(parley_span_style);
 
                             if let Some(before_id) = node.before {
                                 build_inline_layout_recursive(
@@ -1148,6 +1658,7 @@ pub(crate) fn build_inline_layout_into(
                                     node_id,
                                     before_id,
                                     collapse_mode,
+                                    is_pre_line,
                                     text_transform,
                                     root_line_height,
                                 );
@@ -1160,6 +1671,7 @@ pub(crate) fn build_inline_layout_into(
                                     node_id,
                                     child_id,
                                     collapse_mode,
+                                    is_pre_line,
                                     text_transform,
                                     root_line_height,
                                 );
@@ -1171,6 +1683,7 @@ pub(crate) fn build_inline_layout_into(
                                     node_id,
                                     after_id,
                                     collapse_mode,
+                                    is_pre_line,
                                     text_transform,
                                     root_line_height,
                                 );
@@ -1198,18 +1711,65 @@ pub(crate) fn build_inline_layout_into(
                 };
             }
             NodeData::Text(data) => {
-                // node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
+                // Handle `white-space: pre-line` (`PreserveBreaks`): collapse
+                // horizontal whitespace runs while preserving explicit newlines.
+                let is_pre_line = parent_is_pre_line;
+                let pre_line_buf: Option<String> = if is_pre_line {
+                        let mut out = String::with_capacity(data.content.len());
+                        let mut prev_space = false;
+                        for ch in data.content.chars() {
+                            if ch == '\n' {
+                                if prev_space && out.ends_with(' ') {
+                                    out.pop();
+                                }
+                                out.push('\n');
+                                prev_space = true; // trim leading spaces after newline
+                            } else if ch == ' ' || ch == '\t' || ch == '\r' {
+                                if !prev_space {
+                                    out.push(' ');
+                                    prev_space = true;
+                                }
+                            } else {
+                                out.push(ch);
+                                prev_space = false;
+                            }
+                        }
+                        Some(out)
+                    } else {
+                        None
+                    };
+                let src = pre_line_buf.as_deref().unwrap_or(&data.content);
 
-                // TODO: optimize case transforms to be non-allocating
                 match parent_text_transform {
                     TextTransform::UPPERCASE => {
-                        builder.push_text(&data.content.to_uppercase());
+                        builder.push_text(&src.to_uppercase());
                     }
                     TextTransform::LOWERCASE => {
-                        builder.push_text(&data.content.to_lowercase());
+                        builder.push_text(&src.to_lowercase());
+                    }
+                    TextTransform::CAPITALIZE => {
+                        let mut out = String::with_capacity(src.len());
+                        let mut start_of_word = true;
+                        for ch in src.chars() {
+                            if ch.is_whitespace() || ch == '-' || ch == '/' {
+                                out.push(ch);
+                                start_of_word = true;
+                            } else if start_of_word && ch.is_alphabetic() {
+                                for uc in ch.to_uppercase() {
+                                    out.push(uc);
+                                }
+                                start_of_word = false;
+                            } else {
+                                out.push(ch);
+                                if ch.is_alphanumeric() {
+                                    start_of_word = false;
+                                }
+                            }
+                        }
+                        builder.push_text(&out);
                     }
                     _ => {
-                        builder.push_text(&data.content);
+                        builder.push_text(src);
                     }
                 }
             }

@@ -100,7 +100,6 @@ affects = "layout"
 type = "LineClamp"
 initial = "computed::LineClamp::none()"
 struct = "box"
-engine = "gecko"
 spec = "https://drafts.csswg.org/css-overflow-3/#line-clamp"
 affects = "layout"
 
@@ -129,7 +128,6 @@ affects = "layout"
 type = "ColorOrAuto"
 initial = "generics::color::ColorOrAuto::Auto"
 struct = "inherited_ui"
-engine = "gecko"
 spec = "https://drafts.csswg.org/css-ui-4/#widget-accent"
 ignored_when_colors_disabled = true
 affects = "paint"
@@ -333,7 +331,6 @@ affects = ""
 type = "Appearance"
 initial = "computed::Appearance::None"
 struct = "box"
-engine = "gecko"
 extra_prefixes = ["moz:layout.css.moz-appearance.enabled", "webkit"]
 spec = "https://drafts.csswg.org/css-ui-4/#propdef-appearance"
 animation_type = "discrete"
@@ -885,7 +882,6 @@ affects = "layout"
 type = "FontFeatureSettings"
 initial = "computed::FontFeatureSettings::normal()"
 struct = "font"
-engine = "gecko"
 initial_specified_value = "specified::FontFeatureSettings::normal()"
 extra_prefixes = ["moz:layout.css.prefixes.font-features", "webkit"]
 animation_type = "discrete"
@@ -1035,7 +1031,6 @@ affects = "layout"
 type = "FontVariantNumeric"
 initial = "computed::FontVariantNumeric::empty()"
 struct = "font"
-engine = "gecko"
 initial_specified_value = "specified::FontVariantNumeric::empty()"
 animation_type = "discrete"
 gecko_ffi_name = "mFont.variantNumeric"
@@ -2423,7 +2418,6 @@ affects = "paint"
 type = "position::HorizontalPosition"
 initial = "computed::LengthPercentage::zero_percent()"
 struct = "svg"
-engine = "gecko"
 extra_prefixes = ["webkit"]
 initial_specified_value = "specified::PositionComponent::Center"
 spec = "https://drafts.fxtf.org/css-masking-1/#propdef-mask-position"
@@ -2434,7 +2428,6 @@ affects = "paint"
 type = "position::VerticalPosition"
 initial = "computed::LengthPercentage::zero_percent()"
 struct = "svg"
-engine = "gecko"
 extra_prefixes = ["webkit"]
 initial_specified_value = "specified::PositionComponent::Center"
 spec = "https://drafts.fxtf.org/css-masking-1/#propdef-mask-position"
@@ -2445,7 +2438,6 @@ affects = "paint"
 type = "BackgroundRepeat"
 initial = "computed::BackgroundRepeat::repeat()"
 struct = "svg"
-engine = "gecko"
 initial_specified_value = "specified::BackgroundRepeat::repeat()"
 extra_prefixes = ["webkit"]
 animation_type = "discrete"
@@ -2457,7 +2449,6 @@ affects = "paint"
 type = "background::BackgroundSize"
 initial = "computed::BackgroundSize::auto()"
 struct = "svg"
-engine = "gecko"
 initial_specified_value = "specified::BackgroundSize::auto()"
 extra_prefixes = ["webkit"]
 spec = "https://drafts.fxtf.org/css-masking-1/#propdef-mask-size"
@@ -2557,7 +2548,6 @@ affects = "layout"
 type = "Color"
 initial = "computed_value::T::currentcolor()"
 struct = "inherited_text"
-engine = "gecko"
 ignored_when_colors_disabled = true
 spec = "https://compat.spec.whatwg.org/#the-webkit-text-fill-color"
 affects = "paint"
@@ -2566,7 +2556,6 @@ affects = "paint"
 type = "Color"
 initial = "computed_value::T::currentcolor()"
 struct = "inherited_text"
-engine = "gecko"
 initial_specified_value = "specified::Color::currentcolor()"
 ignored_when_colors_disabled = true
 spec = "https://compat.spec.whatwg.org/#the-webkit-text-stroke-color"
@@ -2576,7 +2565,6 @@ affects = "paint"
 type = "LineWidth"
 initial = "app_units::Au(0)"
 struct = "inherited_text"
-engine = "gecko"
 initial_specified_value = "specified::LineWidth::zero()"
 spec = "https://compat.spec.whatwg.org/#the-webkit-text-stroke-width"
 animation_type = "discrete"
@@ -2712,7 +2700,6 @@ affects = "overflow"
 type = "LengthPercentageOrAuto"
 initial = "computed::LengthPercentageOrAuto::auto()"
 struct = "inherited_text"
-engine = "gecko"
 spec = "https://drafts.csswg.org/css-text-decor-4/#underline-offset"
 affects = "overflow"
 
@@ -2861,7 +2848,6 @@ affects = "layout"
 type = "TextDecorationLength"
 initial = "generics::text::GenericTextDecorationLength::Auto"
 struct = "text"
-engine = "gecko"
 initial_specified_value = "generics::text::GenericTextDecorationLength::Auto"
 spec = "https://drafts.csswg.org/css-text-decor-4/#text-decoration-width-property"
 affects = "overflow"
@@ -3585,7 +3571,7 @@ animation_type = "discrete"
 affects = "paint"
 servo_restyle_damage = "repaint"
 vector = {}
-keyword = { values = ["scroll", "fixed"], extra_gecko_values = ["local"], gecko_enum_prefix = "StyleImageLayerAttachment" }
+keyword = { values = ["scroll", "fixed", "local"], gecko_enum_prefix = "StyleImageLayerAttachment" }
 
 [background-clip]
 struct = "background"
@@ -3595,7 +3581,7 @@ affects = "paint"
 extra_prefixes = ["webkit"]
 servo_restyle_damage = "repaint"
 vector = {}
-keyword = { values = ["border-box", "padding-box", "content-box"], extra_gecko_values = ["text"], gecko_enum_prefix = "StyleGeometryBox", gecko_inexhaustive = true }
+keyword = { values = ["border-box", "padding-box", "content-box", "text"], gecko_enum_prefix = "StyleGeometryBox", gecko_inexhaustive = true }
 
 [background-origin]
 struct = "background"
@@ -3609,7 +3595,6 @@ keyword = { values = ["padding-box", "border-box", "content-box"], gecko_enum_pr
 
 [background-blend-mode]
 struct = "background"
-engine = "gecko"
 vector = {}
 animation_type = "discrete"
 spec = "https://drafts.fxtf.org/compositing/#background-blend-mode"
@@ -4026,7 +4011,6 @@ keyword = { values = ["luminance", "alpha"] }
 
 [mask-mode]
 struct = "svg"
-engine = "gecko"
 spec = "https://drafts.fxtf.org/css-masking-1/#propdef-mask-mode"
 animation_type = "discrete"
 affects = "paint"
@@ -4035,27 +4019,24 @@ keyword = { values = ["match-source", "alpha", "luminance"] }
 
 [mask-clip]
 struct = "svg"
-engine = "gecko"
 spec = "https://drafts.fxtf.org/css-masking-1/#propdef-mask-clip"
 animation_type = "discrete"
 affects = "paint"
 vector = {}
 extra_prefixes = ["webkit"]
-keyword = { values = ["border-box", "content-box", "padding-box"], extra_gecko_values = ["fill-box", "stroke-box", "view-box", "no-clip"], gecko_enum_prefix = "StyleGeometryBox", gecko_inexhaustive = true }
+keyword = { values = ["border-box", "content-box", "padding-box", "fill-box", "stroke-box", "view-box", "no-clip"], gecko_enum_prefix = "StyleGeometryBox", gecko_inexhaustive = true }
 
 [mask-origin]
 struct = "svg"
-engine = "gecko"
 spec = "https://drafts.fxtf.org/css-masking-1/#propdef-mask-origin"
 animation_type = "discrete"
 affects = "paint"
 vector = {}
 extra_prefixes = ["webkit"]
-keyword = { values = ["border-box", "content-box", "padding-box"], extra_gecko_values = ["fill-box", "stroke-box", "view-box"], gecko_enum_prefix = "StyleGeometryBox", gecko_inexhaustive = true }
+keyword = { values = ["border-box", "content-box", "padding-box", "fill-box", "stroke-box", "view-box"], gecko_enum_prefix = "StyleGeometryBox", gecko_inexhaustive = true }
 
 [mask-composite]
 struct = "svg"
-engine = "gecko"
 spec = "https://drafts.fxtf.org/css-masking-1/#propdef-mask-composite"
 animation_type = "discrete"
 affects = "paint"
@@ -4156,7 +4137,6 @@ keyword = { values = ["normal", "reverse"] }
 
 [-moz-box-orient]
 struct = "xul"
-engine = "gecko"
 spec = "Nonstandard (https://developer.mozilla.org/en-US/docs/Web/CSS/box-orient)"
 animation_type = "discrete"
 affects = "layout"

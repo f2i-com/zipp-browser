@@ -4,15 +4,16 @@
 //! so a server-rendered page's scripts found none of its elements, and a
 //! `<canvas>` written in the HTML could not be drawn on. This parses the page
 //! with html5ever and gives the shim its body as JSON (`__zippHostCall("seed")`),
-//! `[bodyAttributes, children, headChildren, htmlAttributes]`, where an element is
-//! `[tag, [name, value, ...], [children], ns?]` (`ns` "s" for SVG, "m" for
-//! MathML) and text is a string. The head is there for scripts that read it
-//! -- its `<meta>`s, a JSON `<script>` of settings (GitHub's `#client-env`) --
-//! and is never rendered from the shim.
+//! `[bodyAttributes, children, headChildren, htmlAttributes, headAttributes]`,
+//! where an element is `[tag, [name, value, ...], [children], ns?]` (`ns` "s"
+//! for SVG, "m" for MathML), a comment is `[8, data]`, and text is a string.
+//! Preserving comment nodes (`<!--$-->`, `<!--$?-->`, `<!--/$-->`) is critical
+//! for Next.js / React 18+ streaming Suspense (`$RC`/`$RV`) and hydration.
+//! The head is there for scripts that read it -- its `<meta>`s, a JSON
+//! `<script>` of settings (GitHub's `#client-env`) -- and is never rendered
+//! from the shim.
 //!
-//! Left out: comments; `<noscript>`, since scripts run; and what is inside
-//! `#root`, which a client-rendered app fills itself, starting from empty as it
-//! always has here.
+//! Left out: `<noscript>` during normal page loads, since scripts run.
 
 use std::borrow::Cow;
 use std::cell::{Ref, RefCell};
@@ -27,7 +28,8 @@ enum Kind {
     Document,
     Element { name: QualName, attrs: Vec<Attribute>, template: Option<usize> },
     Text(StrTendril),
-    /// A comment, processing instruction, or a template's contents.
+    Comment(StrTendril),
+    /// A processing instruction or a template's contents container.
     Other,
 }
 
@@ -104,8 +106,8 @@ impl TreeSink for Sink {
         self.push(Kind::Element { name, attrs, template })
     }
 
-    fn create_comment(&self, _text: StrTendril) -> usize {
-        self.push(Kind::Other)
+    fn create_comment(&self, text: StrTendril) -> usize {
+        self.push(Kind::Comment(text))
     }
 
     fn create_pi(&self, _target: StrTendril, _data: StrTendril) -> usize {
@@ -246,13 +248,22 @@ fn parse_html_json_inner(html: &str, keep_all: bool) -> Option<String> {
     out.push(',');
     write_children(&mut out, &nodes, body, keep_all, 0);
     out.push(',');
-    match nodes[html_el].children.iter().find(|&&c| is(c, &local_name!("head"))) {
-        Some(&head) => write_children(&mut out, &nodes, head, keep_all, 0),
+    let head_node = nodes[html_el].children.iter().find(|&&c| is(c, &local_name!("head"))).copied();
+    match head_node {
+        Some(head) => write_children(&mut out, &nodes, head, keep_all, 0),
         None => out.push_str("[]"),
     }
     out.push(',');
     if let Kind::Element { attrs, .. } = &nodes[html_el].kind {
         write_attrs(&mut out, attrs);
+    }
+    out.push(',');
+    match head_node.and_then(|head| match &nodes[head].kind {
+        Kind::Element { attrs, .. } => Some(attrs),
+        _ => None,
+    }) {
+        Some(attrs) => write_attrs(&mut out, attrs),
+        None => out.push_str("[]"),
     }
     out.push(']');
     Some(out)
@@ -289,6 +300,12 @@ fn write_node(out: &mut String, nodes: &[Node], id: usize, keep_all: bool, depth
             write_str(out, text);
             true
         }
+        Kind::Comment(text) => {
+            out.push_str("[8,");
+            write_str(out, text);
+            out.push(']');
+            true
+        }
         Kind::Element { name, attrs, template } => {
             if !keep_all && name.ns == ns!(html) && name.local == local_name!("noscript") {
                 return false;
@@ -298,12 +315,7 @@ fn write_node(out: &mut String, nodes: &[Node], id: usize, keep_all: bool, depth
             out.push(',');
             write_attrs(out, attrs);
             out.push(',');
-            let is_root = !keep_all && attrs.iter().any(|a| a.name.local == local_name!("id") && &*a.value == "root");
-            if is_root {
-                out.push_str("[]");
-            } else {
-                write_children(out, nodes, template.unwrap_or(id), keep_all, depth);
-            }
+            write_children(out, nodes, template.unwrap_or(id), keep_all, depth);
             if name.ns == ns!(svg) {
                 out.push_str(",\"s\"");
             } else if name.ns == ns!(mathml) {
@@ -377,23 +389,23 @@ mod tests {
     #[test]
     fn seeds_the_body() {
         let json = body_json(
-            "<!doctype html><html lang=en><head><meta name=release content=1></head><body class=\"x\"><h1 id=a>Hi &amp; \"you\"</h1><!-- c -->\
+            "<!doctype html><html lang=en><head data-info=\"f:1\"><meta name=release content=1></head><body class=\"x\"><h1 id=a>Hi &amp; \"you\"</h1><!-- c -->\
              <canvas width=640></canvas><noscript>no</noscript><div id=root><p>ssr</p></div>\
              <svg viewBox=\"0 0 1 1\"><path d=\"M0\"/></svg></body></html>",
         )
         .unwrap();
         assert_eq!(
             json,
-            "[[\"class\",\"x\"],[[\"h1\",[\"id\",\"a\"],[\"Hi & \\\"you\\\"\"]],\
-             [\"canvas\",[\"width\",\"640\"],[]],[\"div\",[\"id\",\"root\"],[]],\
+            "[[\"class\",\"x\"],[[\"h1\",[\"id\",\"a\"],[\"Hi & \\\"you\\\"\"]],[8,\" c \"],\
+             [\"canvas\",[\"width\",\"640\"],[]],[\"div\",[\"id\",\"root\"],[[\"p\",[],[\"ssr\"]]]],\
              [\"svg\",[\"viewBox\",\"0 0 1 1\"],[[\"path\",[\"d\",\"M0\"],[],\"s\"]],\"s\"]],\
-             [[\"meta\",[\"name\",\"release\",\"content\",\"1\"],[]]],[\"lang\",\"en\"]]"
+             [[\"meta\",[\"name\",\"release\",\"content\",\"1\"],[]]],[\"lang\",\"en\"],[\"data-info\",\"f:1\"]]"
         );
     }
 
     #[test]
     fn a_page_without_markup_still_has_a_body() {
-        assert_eq!(body_json("").as_deref(), Some("[[],[],[],[]]"));
+        assert_eq!(body_json("").as_deref(), Some("[[],[],[],[],[]]"));
     }
 
     #[test]

@@ -55,6 +55,11 @@ input[type=tel]:dir(ltr) {
 input,
 textarea {
     display: inline-block;
+    appearance: auto;
+    border: 1px solid #999;
+    padding: 2px;
+    color: FieldText;
+    background-color: Field;
 }
 
 input[type="checkbox"] {
@@ -62,6 +67,9 @@ input[type="checkbox"] {
     width: 14px;
     height: 14px;
     margin: 3px 3px 3px 4px;
+    padding: 0;
+    border: none;
+    background-color: transparent;
 }
 
 input[type="radio"] {
@@ -70,14 +78,50 @@ input[type="radio"] {
     height: 14px;
     border-radius: 14px;
     border: none;
+    padding: 0;
+    background-color: transparent;
     margin: 3px 3px 3px 4px;
 }
 
-input,
-textarea {
-    border: 1px solid #999;
+input[type="range"] {
+    display: inline-block;
+    appearance: auto;
+    box-sizing: border-box;
+    border: none;
+    padding: 0;
+    background-color: transparent;
+    width: 129px;
+    height: 16px;
+    margin: 2px;
+}
+
+input[type="color"] {
+    display: inline-block;
+    appearance: auto;
+    box-sizing: border-box;
+    width: 44px;
+    height: 23px;
     padding: 2px;
-    background-color: white;
+    border: 1px solid #999;
+    background-color: Field;
+}
+
+progress {
+    display: inline-block;
+    appearance: auto;
+    box-sizing: border-box;
+    width: 160px;
+    height: 14px;
+    vertical-align: -0.2em;
+}
+
+meter {
+    display: inline-block;
+    appearance: auto;
+    box-sizing: border-box;
+    width: 80px;
+    height: 14px;
+    vertical-align: -0.2em;
 }
 
 input:focus,
@@ -90,15 +134,23 @@ input[type="submit"],
 input[type="reset"],
 input[type="button"] {
     display: inline-block;
+    appearance: auto;
     box-sizing: border-box;
     border: 1px solid #999;
-    border-radius: 1px;
+    border-radius: 2px;
     padding: 1px 6px;
-    color: black;
-    background-color: #EFEFEF;
+    color: ButtonText;
+    background-color: ButtonFace;
     /* A button's label in its middle, as browsers have it (and up and down:
        layout/inline.rs). */
     text-align: center;
+}
+
+button:disabled,
+input:disabled,
+select:disabled,
+textarea:disabled {
+    opacity: 0.55;
 }
 
 input[type="file"] {
@@ -113,14 +165,29 @@ input[type="file"] {
    no size, and a page's select (a form's "Focus") was not there at all. */
 select {
     display: inline-block;
+    appearance: auto;
     border: 1px solid #999;
     border-radius: 3px;
     padding: 1px 24px 1px 4px;
-    color: black;
-    background-color: white;
+    color: FieldText;
+    background-color: Field;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+}
+
+fieldset {
+    display: block;
+    margin-inline: 2px;
+    padding-block-start: 0.35em;
+    padding-inline: 0.75em;
+    padding-block-end: 0.625em;
+    border: 2px groove #c0c0c0;
+}
+
+legend {
+    display: block;
+    padding-inline: 2px;
 }
 
 option {
@@ -319,7 +386,7 @@ h6 {
 
 listing {
     display: block;
-    font-family: -moz-fixed;
+    font-family: monospace;
     font-size: medium;
     white-space: pre;
     margin-block-start: 1em;
@@ -330,7 +397,7 @@ xmp,
 pre,
 plaintext {
     display: block;
-    font-family: -moz-fixed;
+    font-family: monospace;
     white-space: pre;
     margin-block-start: 1em;
     margin-block-end: 1em;
@@ -580,7 +647,7 @@ th {
     vertical-align: inherit;
     font-weight: bold;
     padding: 1px;
-    text-align: -moz-center-or-inherit;
+    text-align: center;
 }
 
 :is(tr, tbody, thead, tfoot, table)>form:-moz-is-html {
@@ -629,7 +696,7 @@ tt,
 code,
 kbd,
 samp {
-    font-family: -moz-fixed;
+    font-family: monospace;
 }
 
 u,
@@ -869,6 +936,10 @@ details[open]>summary:first-of-type {
     list-style-type: disclosure-open;
 }
 
+details:not([open])>:not(summary) {
+    display: none;
+}
+
 /* media elements */
 video {
     object-fit: contain;
@@ -935,8 +1006,8 @@ dialog {
     padding: 1em;
     background-color: Canvas;
     color: CanvasText;
-    width: -moz-fit-content;
-    height: -moz-fit-content;
+    width: fit-content;
+    height: fit-content;
 }
 
 dialog:not([open]) {
@@ -1075,37 +1146,30 @@ slot {
 }
 
 /* Popover UA style, https://html.spec.whatwg.org/#flow-content-3 */
-/* stylelint-disable-next-line media-query-no-invalid */
-@media (-moz-bool-pref: "dom.element.popover.enabled") {
-    [popover]:not(:popover-open):not(dialog[open]) {
-        display: none;
-    }
+[popover]:not(:popover-open):not(dialog[open]) {
+    display: none;
+}
 
-    dialog:popover-open {
-        display: block;
-    }
+dialog:popover-open {
+    display: block;
+}
 
-    [popover] {
-        position: fixed;
-        inset: 0;
-        width: fit-content;
-        height: fit-content;
-        margin: auto;
-        border: solid;
-        padding: 0.25em;
-        overflow: auto;
-        color: CanvasText;
-        background-color: Canvas;
-    }
+[popover] {
+    position: fixed;
+    inset: 0;
+    width: fit-content;
+    height: fit-content;
+    margin: auto;
+    border: solid;
+    padding: 0.25em;
+    overflow: auto;
+    color: CanvasText;
+    background-color: Canvas;
+}
 
-    :popover-open {
-        -moz-top-layer: top;
-    }
-
-    :popover-open::backdrop {
-        position: fixed;
-        inset: 0;
-        pointer-events: none !important;
-        background-color: transparent;
-    }
+:popover-open::backdrop {
+    position: fixed;
+    inset: 0;
+    pointer-events: none !important;
+    background-color: transparent;
 }

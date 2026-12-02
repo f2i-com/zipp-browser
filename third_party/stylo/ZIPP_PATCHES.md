@@ -53,3 +53,47 @@ among servo's static atoms, so `MEDIA_FEATURES` is built on first use (a
 Raised the Servo style worker thread stack size default from `512` KB to `4096` KB
 so complex deeply-nested Shadow DOM / Tailwind / SoftN business apps do not
 overflow `StyleThread#N` stacks on Windows.
+
+## Round 2 CSS Parity Patches (Selectors, Units, Typography, Masking & Backgrounds)
+
+- **`servo/selector_parser.rs` & `data.rs`**: Enabled `:has()` (`parse_has() -> true`) and
+  `:nth-child(An+B of S)` (`parse_nth_child_of() -> true`); aliased
+  `::-webkit-input-placeholder` and `::-moz-placeholder` to `PseudoElement::Placeholder`
+  and promoted `PseudoElement::Placeholder` to an eager pseudo (`EAGER_PSEUDO_COUNT = 5`).
+- **`device/servo.rs`**: Fixed `calc_line_height` for `LineHeight::Normal` to
+  return `font.font_size.computed_size() * 1.2` instead of `0px` (fixing `lh`/`rlh` units).
+- **`servo/media_features.rs`**: Marked `device-width`, `device-height`, and
+  `device-aspect-ratio` with `FeatureFlags::VIEWPORT_DEPENDENT`.
+- **`values/specified/box.rs` & `style_adjuster.rs`**: Enabled `-webkit-box`,
+  `-webkit-inline-box`, `display: flow-root`, and `adjust_for_webkit_line_clamp` on Servo.
+- **`values/specified/text.rs`**: Enabled `word-break: break-word` on Servo.
+- **`properties/longhands.toml`, `shorthands.toml`, `shorthands.rs`, `properties.mako.rs`, `values/{generics,specified}/font.rs`**:
+  Enabled `-webkit-line-clamp`, `-moz-box-orient` / `-webkit-box-orient`,
+  `accent-color`, `appearance`, `font-feature-settings`, `font-variant-numeric`,
+  `-webkit-text-fill-color`, `-webkit-text-stroke-color`, `-webkit-text-stroke-width`,
+  `-webkit-text-stroke`, `text-underline-offset`, `text-decoration-thickness`,
+  `background-attachment: local`, `background-clip: text`, `background-blend-mode`,
+  and full CSS Masking Level 1 (`mask`, `mask-position`, `mask-position-x/y`,
+  `mask-repeat`, `mask-size`, `mask-mode`, `mask-clip`, `mask-origin`, `mask-composite`)
+  on Servo builds (updating `size_of_test!(ComputedValues, 232)`).
+
+## `servo/selector_parser.rs`: `ServoElementSnapshot` state-only snapshots
+
+`ServoElementSnapshot::get_attr` and `any_attr_ignore_ns` previously called
+`self.attrs.as_ref().unwrap()`, panicking when a state-only snapshot (created
+by `snapshot_state_and` on focus/hover/active changes, leaving `attrs: None`)
+was queried by `StylesheetInvalidationSet::invalidation_kind_for` via
+`snapshot.id_attr()`. Both methods now return `None` / `false` safely when
+`self.attrs` is `None`.
+
+## Guard unstyled `ElementData` during style invalidation
+
+`zipp-dom` pre-initializes `ElementData` (with `styles.primary == None`) on
+newly created nodes before their first style traversal. Previously,
+`ElementData::invalidate_style_if_needed`, `should_process_descendants`,
+`invalidation::stylesheets::invalidate_position_try`, and
+`invalidation::viewport_units::invalidate_recursively` assumed `Some(data)`
+implied `data.has_styles()`, panicking at `ElementStyles::primary().unwrap()`
+when progressive DOM updates mutated attributes or invalidated across newly
+inserted unstyled elements. All four entry points now guard on `data.has_styles()`
+(matching `StylesheetInvalidationSet::process_invalidations_in_subtree`).

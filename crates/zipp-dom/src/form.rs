@@ -141,7 +141,24 @@ impl BaseDocument {
                 url::form_urlencoded::Serializer::new(&mut query).extend_pairs(pairs);
                 parsed_action.set_query(Some(&query));
             }
-            ("http" | "https", FormMethod::Post) => post_resource = Body::Form(entry),
+            ("http" | "https", FormMethod::Post) => {
+                // Normalize line endings on all string entries per HTML §4.10.21.4.
+                let normalized = FormData(
+                    entry
+                        .0
+                        .into_iter()
+                        .map(|Entry { name, value }| {
+                            let name = normalize_line_endings(&name);
+                            let value = match value {
+                                EntryValue::String(s) => EntryValue::String(normalize_line_endings(&s)),
+                                other => other,
+                            };
+                            Entry { name, value }
+                        })
+                        .collect(),
+                );
+                post_resource = Body::Form(normalized);
+            }
             ("mailto", FormMethod::Get) => {
                 let pairs = convert_to_list_of_name_value_pairs(entry);
                 parsed_action.query_pairs_mut().extend_pairs(pairs);
@@ -211,6 +228,41 @@ impl BaseDocument {
 /// A [`FormData`] containing all valid form control entries.
 ///
 /// <https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#constructing-the-form-data-set>
+/// Returns `true` if `node_id` is disabled directly OR inside a disabled `<fieldset>`
+/// (excluding descendants of that fieldset's first `<legend>` child) per HTML §4.10.18.5.
+pub(crate) fn is_effectively_disabled(doc: &BaseDocument, node_id: usize) -> bool {
+    if doc
+        .get_node(node_id)
+        .and_then(|n| n.element_data())
+        .is_some_and(|el| el.attr(local_name!("disabled")).is_some())
+    {
+        return true;
+    }
+    let mut prev_id = node_id;
+    let mut cur = doc.get_node(node_id).and_then(|n| n.parent);
+    while let Some(anc_id) = cur {
+        let Some(anc) = doc.get_node(anc_id) else {
+            break;
+        };
+        if let Some(el) = anc.element_data()
+            && el.name.local == local_name!("fieldset")
+            && el.attr(local_name!("disabled")).is_some()
+        {
+            let first_legend = anc.children.iter().copied().find(|&cid| {
+                doc.get_node(cid)
+                    .and_then(|n| n.element_data())
+                    .is_some_and(|cel| cel.name.local == local_name!("legend"))
+            });
+            if first_legend != Some(prev_id) {
+                return true;
+            }
+        }
+        prev_id = anc_id;
+        cur = anc.parent;
+    }
+    false
+}
+
 fn construct_entry_list(doc: &BaseDocument, form_id: usize, submitter_id: usize) -> FormData {
     let mut entry_list = FormData::new();
 
@@ -249,49 +301,44 @@ fn construct_entry_list(doc: &BaseDocument, form_id: usize, submitter_id: usize)
             continue;
         }
 
-        let element_type = element.attr(local_name!("type"));
+        let element_type = element.attr(local_name!("type")).map(str::to_ascii_lowercase);
+        let type_str = element_type.as_deref();
 
         //  If any of the following are true:
         //   field has a datalist element ancestor;
-        //   field is disabled;
+        //   field is disabled (directly or via ancestor `<fieldset disabled>`);
         //   field is a button but it is not submitter;
         //   field is an input element whose type attribute is in the Checkbox state and whose checkedness is false; or
         //   field is an input element whose type attribute is in the Radio Button state and whose checkedness is false,
         //  then continue.
         if datalist_ancestor(doc, node.id)
-            || element.attr(local_name!("disabled")).is_some()
+            || is_effectively_disabled(doc, node.id)
             || (element.name.local == local_name!("button") && node.id != submitter_id)
             || element.name.local == local_name!("input")
-                && ((matches!(element_type, Some("checkbox" | "radio"))
+                && ((matches!(type_str, Some("checkbox" | "radio"))
                     && !element.checkbox_input_checked().unwrap_or(false))
-                    || matches!(element_type, Some("button" | "reset"))
-                    || (element_type == Some("submit") && node.id != submitter_id))
+                    || matches!(type_str, Some("button" | "reset"))
+                    || (type_str == Some("submit") && node.id != submitter_id))
         {
             continue;
         }
 
-        // If the field element is an input element whose type attribute is in the Image Button state, then:
-        if element_type == Some("image") {
-            // If the field element is not submitter, then continue.
+        // If the field element is an input element whose type attribute is in the Image Button state:
+        if element.name.local == local_name!("input") && type_str == Some("image") {
             if node.id != submitter_id {
                 continue;
             }
-            // TODO: If the field element has a name attribute specified and its value is not the empty string, let name be that value followed by U+002E (.). Otherwise, let name be the empty string.
-            //   Let namex be the concatenation of name and U+0078 (x).
-            //   Let namey be the concatenation of name and U+0079 (y).
-            //   Let (x, y) be the selected coordinate.
-            //   Create an entry with namex and x, and append it to entry list.
-            //   Create an entry with namey and y, and append it to entry list.
-            //   Continue.
+            let prefix = element
+                .attr(local_name!("name"))
+                .filter(|s| !s.is_empty())
+                .map(|n| format!("{n}."))
+                .unwrap_or_default();
+            create_entry(&format!("{prefix}x"), "0".into());
+            create_entry(&format!("{prefix}y"), "0".into());
             continue;
         }
 
-        // TODO: If the field is a form-associated custom element,
-        //  then perform the entry construction algorithm given field and entry list,
-        //  then continue.
-
         // If either the field element does not have a name attribute specified, or its name attribute's value is the empty string, then continue.
-        // Let name be the value of the field element's name attribute.
         let Some(name) = element
             .attr(local_name!("name"))
             .filter(|str| !str.is_empty())
@@ -346,50 +393,47 @@ fn construct_entry_list(doc: &BaseDocument, form_id: usize, submitter_id: usize)
             continue;
         }
 
-        // Otherwise, if the field element is an input element whose type attribute is in the Checkbox state or the Radio Button state, then:
+        // Checkbox / Radio: default value is "on" when value attribute is absent.
         if element.name.local == local_name!("input")
-            && matches!(element_type, Some("checkbox" | "radio"))
+            && matches!(type_str, Some("checkbox" | "radio"))
         {
-            // If the field element has a value attribute specified, then let value be the value of that attribute; otherwise, let value be the string "on".
             let value = element.attr(local_name!("value")).unwrap_or("on");
-            // Create an entry with name and value, and append it to entry list.
             create_entry(name, value.into());
             continue;
         }
-        // Otherwise, if the field element is an input element whose type attribute is in the File Upload state, then:
+        // File Upload state
         #[cfg(feature = "file_input")]
-        if element.name.local == local_name!("input") && matches!(element_type, Some("file")) {
-            // If there are no selected files, then create an entry with name and a new File object with an empty name, application/octet-stream as type, and an empty body, and append it to entry list.
+        if element.name.local == local_name!("input") && type_str == Some("file") {
             let Some(files) = element.file_data() else {
                 create_entry(name, EntryValue::EmptyFile);
                 continue;
             };
             if files.is_empty() {
                 create_entry(name, EntryValue::EmptyFile);
-            }
-            // Otherwise, for each file in selected files, create an entry with name and a File object representing the file, and append it to entry list.
-            else {
+            } else {
                 for path_buf in files.iter() {
                     create_entry(name, path_buf.clone().into());
                 }
             }
             continue;
         }
-        //Otherwise, if the field element is an input element whose type attribute is in the Hidden state and name is an ASCII case-insensitive match for "_charset_":
+        // Hidden `_charset_` input
         if element.name.local == local_name!("input")
-            && element_type == Some("hidden")
+            && type_str == Some("hidden")
             && name.eq_ignore_ascii_case("_charset_")
         {
-            // Let charset be the name of encoding.
-            let charset = "UTF-8"; // TODO: Support multiple encodings.
-            // Create an entry with name and charset, and append it to entry list.
-            create_entry(name, charset.into());
-        }
-        // Otherwise, create an entry with name and the value of the field element, and append it to entry list.
-        else if let Some(text) = element.text_input_data() {
+            create_entry(name, "UTF-8".into());
+        } else if let Some(text) = element.text_input_data() {
             create_entry(name, text.editor.text().to_string().as_str().into());
         } else if let Some(value) = element.attr(local_name!("value")) {
             create_entry(name, value.into());
+        } else if element.name.local == local_name!("button")
+            || (element.name.local == local_name!("input")
+                && matches!(type_str, Some("submit" | "hidden")))
+        {
+            // Per HTML §4.10.21.4, named submit buttons and hidden inputs without a
+            // `value` attribute still contribute `(name, "")`.
+            create_entry(name, "".into());
         }
     }
     entry_list
@@ -425,10 +469,9 @@ fn get_submitter_attr(
         .and_then(|element_data| {
             let is_submitter = element_data.is_submit_button()
                 || (element_data.name.local == local_name!("input")
-                    && matches!(
-                        element_data.attr(local_name!("type")),
-                        Some("submit" | "image")
-                    ));
+                    && element_data.attr(local_name!("type")).is_some_and(|t| {
+                        t.eq_ignore_ascii_case("submit") || t.eq_ignore_ascii_case("image")
+                    }));
             if is_submitter {
                 element_data.attr(local_name)
             } else {
@@ -484,7 +527,8 @@ pub enum RequestContentType {
 impl FromStr for RequestContentType {
     type Err = ();
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Ok(match s {
+        let lower = s.trim().to_ascii_lowercase();
+        Ok(match lower.as_str() {
             "application/x-www-form-urlencoded" => RequestContentType::FormUrlEncoded,
             "multipart/form-data" => RequestContentType::MultipartFormData,
             "text/plain" => RequestContentType::TextPlain,

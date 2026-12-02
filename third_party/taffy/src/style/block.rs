@@ -15,6 +15,13 @@ pub trait BlockContainerStyle: CoreStyle {
     fn align_content(&self) -> Option<AlignContent> {
         Style::<Self::CustomIdent>::DEFAULT.align_content
     }
+
+    /// Whether this block container explicitly establishes a new Block Formatting Context
+    /// (e.g. `display: flow-root`, `overflow: hidden` rewritten to `clip`, or `contain: layout|paint`).
+    #[inline(always)]
+    fn establishes_bfc(&self) -> bool {
+        false
+    }
 }
 
 /// The set of styles required for a Block layout item (child of a Block container)
@@ -22,6 +29,12 @@ pub trait BlockItemStyle: CoreStyle {
     /// Whether the item is a table. Table children are handled specially in block layout.
     #[inline(always)]
     fn is_table(&self) -> bool {
+        false
+    }
+
+    /// Whether this block item establishes its own Block Formatting Context.
+    #[inline(always)]
+    fn establishes_bfc(&self) -> bool {
         false
     }
 

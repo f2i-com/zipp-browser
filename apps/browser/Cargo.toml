@@ -51,7 +51,7 @@ html5ever = { workspace = true }
 # In-repo workspace crates
 # zipp-dom's defaults less `system_fonts`, which is this crate's own feature:
 # asking for zipp-dom's `default` turned it on whatever this crate's features said.
-zipp-dom = { workspace = true, features = ["svg", "woff-rust", "block", "flexbox", "grid", "tracing", "file_input", "parallel-construct"] }
+zipp-dom = { workspace = true, features = ["svg", "woff-rust", "block", "flexbox", "grid", "tracing", "file_input", "parallel-construct", "incremental"] }
 zipp-renderer = { workspace = true, features = ["default"] }
 # `cookies`: the page loader and `document.cookie` use the shell's jar.
 zipp-shell = { workspace = true, features = ["default", "http2", "cookies"] }
@@ -72,6 +72,7 @@ linebender_resource_handle = { workspace = true }
 # IO & Networking
 tokio = { workspace = true, features = ["rt-multi-thread"], optional = true }
 url = { workspace = true, features = ["serde"] }
+encoding_rs = { workspace = true }
 reqwest = { workspace = true, features = ["blocking", "rustls-tls", "cookies", "http2", "gzip", "brotli", "deflate"] }
 mimalloc = { version = "0.1.52", default-features = false }
 

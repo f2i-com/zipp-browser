@@ -54,6 +54,15 @@ impl TabHistory {
         Some(url)
     }
 
+    pub fn go(&mut self, delta: isize) -> Option<String> {
+        let next = self.index as isize + delta;
+        if next < 0 || (next as usize) >= self.entries.len() {
+            return None;
+        }
+        self.index = next as usize;
+        Some(self.entries[self.index].clone())
+    }
+
     pub fn can_back(&self) -> bool {
         self.index > 0
     }
@@ -81,6 +90,7 @@ struct Tab {
     title: String,
     history: TabHistory,
     cached_html: Option<String>,
+    cached_cookie_gen: u64,
     loading: bool,
 }
 
@@ -206,6 +216,7 @@ impl TabManager {
             title: default_title_for_url(initial_url),
             history: TabHistory::new(initial_url),
             cached_html: None,
+            cached_cookie_gen: 0,
             loading: false,
         });
         id
@@ -245,10 +256,11 @@ impl TabManager {
     fn target_for_active(&mut self, use_cache: bool) -> TabTarget {
         let nav_gen = self.next_gen();
         let tab = &self.tabs[self.active_index];
+        let cache_fresh = use_cache && tab.cached_cookie_gen == zipp_shell::cookies::generation();
         TabTarget {
             id: tab.id,
             url: tab.url.clone(),
-            cached_html: if use_cache { tab.cached_html.clone() } else { None },
+            cached_html: if cache_fresh { tab.cached_html.clone() } else { None },
             nav_gen,
         }
     }
@@ -263,6 +275,7 @@ impl TabManager {
             title: default_title_for_url(&dest),
             history: TabHistory::new(&dest),
             cached_html: None,
+            cached_cookie_gen: 0,
             loading: !is_internal_url(&dest),
         };
         let insert_at = if adjacent {
@@ -329,6 +342,7 @@ impl TabManager {
             None => self.active_index,
         };
         let removed = self.tabs.remove(idx);
+        crate::site_storage::clear_tab_session(removed.id);
         if !zipp_shell::profile::is_incognito()
             && (removed.url != NEW_TAB_URL || removed.history.len() > 1)
         {
@@ -349,6 +363,7 @@ impl TabManager {
                 title: default_title_for_url(NEW_TAB_URL),
                 history: TabHistory::new(NEW_TAB_URL),
                 cached_html: None,
+                cached_cookie_gen: 0,
                 loading: false,
             });
             self.active_index = 0;
@@ -386,6 +401,7 @@ impl TabManager {
                 title: closed.title,
                 history: closed.history,
                 cached_html: None,
+                cached_cookie_gen: 0,
                 loading: !is_internal_url(&url),
             },
         );
@@ -402,9 +418,37 @@ impl TabManager {
             tab.url = url.clone();
             tab.title = default_title_for_url(&url);
             tab.cached_html = None;
+            tab.cached_cookie_gen = 0;
             tab.loading = !is_internal_url(&url);
         }
         self.target_for_active(false)
+    }
+
+    fn replace_active(&mut self, url: String) -> TabTarget {
+        self.ensure_initialized(&url);
+        self.record_last_web(&url);
+        if let Some(tab) = self.active_tab_mut() {
+            tab.history.replace_current(&url);
+            tab.url = url.clone();
+            tab.title = default_title_for_url(&url);
+            tab.cached_html = None;
+            tab.cached_cookie_gen = 0;
+            tab.loading = !is_internal_url(&url);
+        }
+        self.target_for_active(false)
+    }
+
+    fn active_go(&mut self, delta: isize) -> Option<TabTarget> {
+        let dest = self.active_tab_mut()?.history.go(delta)?;
+        self.record_last_web(&dest);
+        if let Some(tab) = self.active_tab_mut() {
+            tab.url = dest.clone();
+            tab.title = default_title_for_url(&dest);
+            tab.cached_html = None;
+            tab.cached_cookie_gen = 0;
+            tab.loading = !is_internal_url(&dest);
+        }
+        Some(self.target_for_active(false))
     }
 
     fn active_back(&mut self) -> Option<TabTarget> {
@@ -497,10 +541,50 @@ impl TabManager {
         let Some(tab) = self.active_tab_mut() else {
             return false;
         };
-        let changed = tab.title != cleaned || tab.loading;
+        if tab.title == cleaned {
+            return false;
+        }
         tab.title = cleaned;
+        true
+    }
+
+    fn set_tab_loading(&mut self, id: u64, nav_gen: Option<u64>, loading: bool) -> bool {
+        if let Some(expected_gen) = nav_gen
+            && !self.is_active_nav_gen(id, expected_gen)
+        {
+            return false;
+        }
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else {
+            return false;
+        };
+        if tab.loading == loading {
+            return false;
+        }
+        tab.loading = loading;
+        true
+    }
+
+    fn set_active_loading(&mut self, loading: bool) -> bool {
+        let Some(tab) = self.active_tab_mut() else {
+            return false;
+        };
+        if tab.loading == loading {
+            return false;
+        }
+        tab.loading = loading;
+        true
+    }
+
+    fn stop_active_loading(&mut self) -> bool {
+        self.next_gen();
+        let Some(tab) = self.active_tab_mut() else {
+            return false;
+        };
+        if !tab.loading {
+            return false;
+        }
         tab.loading = false;
-        changed
+        true
     }
 
     fn update_tab_url_if_matches(&mut self, id: u64, expected_url: &str, final_url: &str) -> bool {
@@ -519,18 +603,34 @@ impl TabManager {
     }
 
     fn store_tab_html(&mut self, id: u64, url: &str, html: String, title: Option<&str>) -> bool {
+        self.store_tab_html_with_loading(id, url, html, title, false)
+    }
+
+    fn store_tab_html_with_loading(
+        &mut self,
+        id: u64,
+        url: &str,
+        html: String,
+        title: Option<&str>,
+        keep_loading: bool,
+    ) -> bool {
         let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else {
             return false;
         };
         if tab.url != url {
             return false;
         }
-        let mut changed = tab.loading;
-        tab.loading = false;
+        let mut changed = false;
+        if !keep_loading && tab.loading {
+            tab.loading = false;
+            changed = true;
+        }
         if html.len() <= MAX_TAB_HTML_BYTES {
             tab.cached_html = Some(html);
+            tab.cached_cookie_gen = zipp_shell::cookies::generation();
         } else {
             tab.cached_html = None;
+            tab.cached_cookie_gen = 0;
         }
         if let Some(t) = title {
             let cleaned = clean_title(t);
@@ -592,6 +692,11 @@ pub fn ensure_initialized(fallback_url: &str) {
         mgr.init(fallback_url);
         bump_generation();
     }
+}
+
+pub fn active_tab_id() -> u64 {
+    let mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+    mgr.active_tab().map(|t| t.id).unwrap_or(0)
 }
 
 pub fn active_url() -> String {
@@ -677,6 +782,22 @@ pub fn navigate_active(url: String) -> TabTarget {
     res
 }
 
+pub fn replace_active(url: String) -> TabTarget {
+    let mut mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+    let res = mgr.replace_active(url);
+    bump_generation();
+    res
+}
+
+pub fn active_go(delta: isize) -> Option<TabTarget> {
+    let mut mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+    let res = mgr.active_go(delta);
+    if res.is_some() {
+        bump_generation();
+    }
+    res
+}
+
 pub fn active_back() -> Option<TabTarget> {
     let mut mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
     let res = mgr.active_back();
@@ -742,6 +863,51 @@ pub fn store_tab_html(id: u64, url: &str, html: String, title: Option<&str>) {
     if mgr.store_tab_html(id, url, html, title) {
         bump_generation();
     }
+}
+
+pub fn store_tab_html_keeping_loading(
+    id: u64,
+    url: &str,
+    html: String,
+    title: Option<&str>,
+    keep_loading: bool,
+) {
+    let mut mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+    if mgr.store_tab_html_with_loading(id, url, html, title, keep_loading) {
+        bump_generation();
+    }
+}
+
+pub fn set_tab_loading(id: u64, nav_gen: u64, loading: bool) {
+    let mut mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+    if mgr.set_tab_loading(id, Some(nav_gen), loading) {
+        bump_generation();
+    }
+}
+
+pub fn set_active_loading(loading: bool) {
+    let mut mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+    if mgr.set_active_loading(loading) {
+        bump_generation();
+    }
+}
+
+pub fn stop_active_loading() -> bool {
+    let mut mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+    let stopped = mgr.stop_active_loading();
+    bump_generation();
+    stopped
+}
+
+pub fn active_is_loading() -> bool {
+    let mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+    mgr.active_tab().is_some_and(|t| t.loading)
+}
+
+pub fn active_id_and_gen() -> (u64, u64) {
+    let mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+    let id = mgr.active_tab().map_or(0, |t| t.id);
+    (id, mgr.nav_gen)
 }
 
 pub fn clear_cached_html() {
@@ -870,5 +1036,30 @@ mod tests {
         // Stale redirect update for an old URL does not clobber the tab.
         assert!(!mgr.update_tab_url_if_matches(t1, "https://lance.name", "https://other.example/"));
         assert_eq!(mgr.active_tab().unwrap().url, "https://www.lance.name/");
+    }
+
+    #[test]
+    fn progressive_loading_and_stop_lifecycle() {
+        let mut mgr = TabManager::new();
+        let _t1 = mgr.init("https://start.example");
+        let target = mgr.navigate_active("https://heavy.example".into());
+        assert!(mgr.active_tab().unwrap().loading);
+        // Storing initial HTML with keep_loading=true keeps the spinner active while scripts/resources load.
+        mgr.store_tab_html_with_loading(
+            target.id,
+            "https://heavy.example",
+            "<html><title>Heavy</title></html>".into(),
+            Some("Heavy"),
+            true,
+        );
+        assert!(mgr.active_tab().unwrap().loading);
+        assert_eq!(mgr.active_tab().unwrap().title, "Heavy");
+        // Updating title mid-load preserves loading state.
+        assert!(mgr.update_active_title("Heavy App"));
+        assert!(mgr.active_tab().unwrap().loading);
+        // Stop bumps nav_gen (cancelling stale workers) and clears loading.
+        assert!(mgr.stop_active_loading());
+        assert!(!mgr.active_tab().unwrap().loading);
+        assert!(!mgr.is_active_nav_gen(target.id, target.nav_gen));
     }
 }

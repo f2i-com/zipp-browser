@@ -36,8 +36,12 @@ struct Edit {
 
 /// The result of linking a graph.
 pub struct Linked {
-    /// The emitted classic script.
+    /// The emitted classic script (combined, for single-shot callers / workers).
     pub source: String,
+    /// Per-module `__zippDefine(...)` / `__zippAlias(...)` scripts for isolated execution + `js_opt`.
+    pub module_defs: Vec<(String, String)>,
+    /// Entrypoint URLs to invoke via `__zippRunModule(...)`.
+    pub entry_runs: Vec<String>,
     /// How many modules were fetched and linked.
     pub module_count: usize,
     /// The fetched `(url, raw_source)` for each linked module (for DevTools).
@@ -47,6 +51,29 @@ pub struct Linked {
     /// app will fail at runtime, and silently emitting a graph with a hole in
     /// it turns that into an inscrutable "undefined is not a function".
     pub failures: Vec<(String, String)>,
+}
+
+impl Linked {
+    /// Materialize the combined classic script on demand (for `ZIPP_DUMP_LINKED`
+    /// or single-shot callers when `source` was omitted to save memory/copying).
+    pub fn combined_source(&self) -> String {
+        if !self.source.is_empty() {
+            return self.source.clone();
+        }
+        let est_cap: usize = self.module_defs.iter().map(|(_, d)| d.len()).sum::<usize>()
+            + self.entry_runs.iter().map(|e| e.len() + 24).sum::<usize>()
+            + 64;
+        let mut out = String::with_capacity(est_cap);
+        out.push_str("\n;(function(){\n");
+        for (_, def) in &self.module_defs {
+            out.push_str(def);
+        }
+        for e in &self.entry_runs {
+            out.push_str(&format!("__zippRunModule({});\n", js_string(e)));
+        }
+        out.push_str("})();\n");
+        out
+    }
 }
 
 /// Cache key for rewritten ES modules: `(url, eager_dynamic, import_map_fp, source_hash, source_len)`.
@@ -71,15 +98,17 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
 
 /// A page's `<script type="importmap">`: what `import "three"` means.
 ///
-/// Only `imports` is honoured (not `scopes`): an exact key, or else the
-/// longest key ending in `/` that prefixes the specifier. A key or specifier
-/// that looks like a URL (`/`, `./`, `../`, a scheme) is resolved first, as
-/// the spec says, so a map can also redirect URLs.
+/// Honours both top-level `imports` and per-prefix `scopes` (longest matching
+/// scope wins over top-level `imports`), with WICG trailing-slash prefix
+/// validation. A key or specifier that looks like a URL (`/`, `./`, `../`, a
+/// scheme) is resolved first, as the spec says.
 #[derive(Default, Clone)]
 pub struct ImportMap {
     /// Keys and the absolute URLs they map to, in order: the first map to
     /// name a key keeps it.
     imports: Vec<(String, String)>,
+    /// Per-scope `(scope_prefix_url, entries)` overrides.
+    scopes: Vec<(String, Vec<(String, String)>)>,
 }
 
 fn url_like(spec: &str) -> bool {
@@ -91,6 +120,37 @@ fn url_like(spec: &str) -> bool {
         })
 }
 
+fn parse_import_entries(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    page_url: &str,
+    resolve: &dyn Fn(&str, &str) -> String,
+    dest: &mut Vec<(String, String)>,
+) {
+    for (key, target) in obj {
+        let Some(target) = target.as_str() else { continue };
+        let resolved_target = resolve(page_url, target);
+        // WICG Import Maps: a prefix key ending with `/` MUST map to a target ending with `/`.
+        if key.ends_with('/') && !resolved_target.ends_with('/') {
+            continue;
+        }
+        let key = if url_like(key) { resolve(page_url, key) } else { key.clone() };
+        if !dest.iter().any(|(k, _)| *k == key) {
+            dest.push((key, resolved_target));
+        }
+    }
+}
+
+fn match_import_entries(entries: &[(String, String)], key: &str) -> Option<String> {
+    if let Some((_, target)) = entries.iter().find(|(k, _)| *k == key) {
+        return Some(target.clone());
+    }
+    entries
+        .iter()
+        .filter(|(k, _)| k.ends_with('/') && key.starts_with(k.as_str()))
+        .max_by_key(|(k, _)| k.len())
+        .map(|(k, target)| format!("{target}{}", &key[k.len()..]))
+}
+
 impl ImportMap {
     /// Add one map's entries (its JSON), resolving against the page.
     pub fn add(&mut self, json: &str, page_url: &str, resolve: &dyn Fn(&str, &str) -> String) {
@@ -98,33 +158,44 @@ impl ImportMap {
             crate::blog!("[ESM] import map is not JSON");
             return;
         };
-        let Some(imports) = map.get("imports").and_then(|i| i.as_object()) else {
-            return;
-        };
-        for (key, target) in imports {
-            let Some(target) = target.as_str() else { continue };
-            let key = if url_like(key) { resolve(page_url, key) } else { key.clone() };
-            if !self.imports.iter().any(|(k, _)| *k == key) {
-                self.imports.push((key, resolve(page_url, target)));
+        if let Some(imports) = map.get("imports").and_then(|i| i.as_object()) {
+            parse_import_entries(imports, page_url, resolve, &mut self.imports);
+        }
+        if let Some(scopes) = map.get("scopes").and_then(|s| s.as_object()) {
+            for (scope_key, scope_val) in scopes {
+                let Some(scope_obj) = scope_val.as_object() else { continue };
+                let scope_prefix = resolve(page_url, scope_key);
+                if let Some((_, existing)) = self.scopes.iter_mut().find(|(p, _)| *p == scope_prefix) {
+                    parse_import_entries(scope_obj, page_url, resolve, existing);
+                } else {
+                    let mut entries = Vec::new();
+                    parse_import_entries(scope_obj, page_url, resolve, &mut entries);
+                    if !entries.is_empty() {
+                        self.scopes.push((scope_prefix, entries));
+                    }
+                }
             }
+            // Longest scope prefix wins first.
+            self.scopes.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
         }
     }
 
     /// `spec`, imported from `base`, as the map rewrites it; `None` when no
     /// entry applies.
     pub fn resolve(&self, base: &str, spec: &str, resolve: &dyn Fn(&str, &str) -> String) -> Option<String> {
-        if self.imports.is_empty() {
+        if self.imports.is_empty() && self.scopes.is_empty() {
             return None;
         }
         let key = if url_like(spec) { resolve(base, spec) } else { spec.to_string() };
-        if let Some((_, target)) = self.imports.iter().find(|(k, _)| *k == key) {
-            return Some(target.clone());
+        // Check matching scopes (already sorted longest-prefix first).
+        for (scope_prefix, entries) in &self.scopes {
+            let matches_scope = base == scope_prefix.as_str()
+                || (scope_prefix.ends_with('/') && base.starts_with(scope_prefix.as_str()));
+            if matches_scope && let Some(hit) = match_import_entries(entries, &key) {
+                return Some(hit);
+            }
         }
-        self.imports
-            .iter()
-            .filter(|(k, _)| k.ends_with('/') && key.starts_with(k.as_str()))
-            .max_by_key(|(k, _)| k.len())
-            .map(|(k, target)| format!("{target}{}", &key[k.len()..]))
+        match_import_entries(&self.imports, &key)
     }
 
     /// `spec`, imported from `base`, as a browser resolves it: through the
@@ -140,18 +211,32 @@ impl ImportMap {
     /// The map as a JS object literal, for `import()` with a computed
     /// specifier, which resolves at runtime (`__zippResolveModuleUrl`).
     pub fn to_js(&self) -> String {
-        let entries: serde_json::Map<String, serde_json::Value> =
+        let imports: serde_json::Map<String, serde_json::Value> =
             self.imports.iter().map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone()))).collect();
-        serde_json::Value::Object(entries).to_string()
+        if self.scopes.is_empty() {
+            return serde_json::Value::Object(imports).to_string();
+        }
+        let mut scopes_map = serde_json::Map::new();
+        for (prefix, entries) in &self.scopes {
+            let em: serde_json::Map<String, serde_json::Value> =
+                entries.iter().map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone()))).collect();
+            scopes_map.insert(prefix.clone(), serde_json::Value::Object(em));
+        }
+        let mut root = serde_json::Map::new();
+        root.insert("__zippMapV2".into(), serde_json::Value::Bool(true));
+        root.insert("imports".into(), serde_json::Value::Object(imports));
+        root.insert("scopes".into(), serde_json::Value::Object(scopes_map));
+        serde_json::Value::Object(root).to_string()
     }
 
     /// Stable fingerprint of this map's entries for module rewrite caching.
     pub fn fingerprint(&self) -> u64 {
-        if self.imports.is_empty() {
+        if self.imports.is_empty() && self.scopes.is_empty() {
             return 0;
         }
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.imports.hash(&mut h);
+        self.scopes.hash(&mut h);
         h.finish()
     }
 }
@@ -294,6 +379,19 @@ fn rewrite_module(
     eager_dynamic: bool,
     resolve: &dyn Fn(&str, &str) -> String,
 ) -> Result<Rewritten, String> {
+    // Support ES2025 JSON modules (`import cfg from './cfg.json' with { type: 'json' }`):
+    // if the URL looks like JSON or JS parsing fails on a valid JSON document, wrap as default export.
+    let path_part = url.split(['?', '#']).next().unwrap_or(url);
+    let looks_json_url = path_part.to_ascii_lowercase().ends_with(".json");
+    if looks_json_url && serde_json::from_str::<serde_json::Value>(source).is_ok() {
+        return Ok(Rewritten {
+            body: format!("const __zippDefault=JSON.parse({});", js_string(source)),
+            deps: Vec::new(),
+            export_calls: vec!["__exp(\"default\",()=>__zippDefault);".to_string()],
+            top_level_await: false,
+        });
+    }
+
     let allocator = Allocator::default();
     let ret = Parser::new(&allocator, source, SourceType::mjs()).parse();
     if !ret.errors.is_empty() {
@@ -362,10 +460,11 @@ fn rewrite_module(
             }
             ox::Statement::ExportNamedDeclaration(d) => {
                 let span = d.span();
-                let out = String::new();
+                let mut out = String::new();
                 if let Some(src) = &d.source {
-                    // `export {a as b} from "./m"` â€” no local binding is made.
+                    // `export {a as b} from "./m"` — still evaluate `./m` for side effects.
                     let abs = add_dep(&src.value, &mut deps);
+                    out.push_str(&format!("__imp({});", js_string(&abs)));
                     for s in &d.specifiers {
                         let local = match &s.local {
                             ox::ModuleExportName::IdentifierName(i) => i.name.to_string(),
@@ -474,7 +573,7 @@ fn rewrite_module(
     let mut scan = DynamicScan::default();
     scan.visit_program(program);
     let top_level_await = scan.top_level_await;
-    for (start, end, arg_start, arg_end) in scan.dyn_imports {
+    for &(start, end, arg_start, arg_end) in &scan.dyn_imports {
         let arg_text = &source[arg_start as usize..arg_end as usize];
         // A literal specifier is resolved now, so the target is part of the
         // graph and already fetched. A computed one can only be resolved
@@ -502,10 +601,23 @@ fn rewrite_module(
             }
         }
     }
+    let inner_edit_spans: Vec<(u32, u32)> = scan
+        .meta_spans
+        .iter()
+        .copied()
+        .chain(scan.dyn_imports.iter().map(|&(s, e, _, _)| (s, e)))
+        .collect();
     for (start, end) in scan.meta_spans {
         edits.push(Edit { start, end, text: "__meta".into() });
     }
     for h in scan.set_value_hoists {
+        // Do not overwrite an inner `import.meta` or `import()` edit inside this statement.
+        if inner_edit_spans
+            .iter()
+            .any(|&(s, e)| s >= h.stmt_start && e <= h.stmt_end)
+        {
+            continue;
+        }
         let recv = &source[h.recv_start as usize..h.recv_end as usize];
         let arg0 = &source[h.arg0.0 as usize..h.arg0.1 as usize];
         let arg1 = &source[h.arg1.0 as usize..h.arg1.1 as usize];
@@ -629,15 +741,12 @@ pub fn link_graph(
     fetch: &(dyn Fn(&str) -> Result<String, String> + Sync),
     resolve: &(dyn Fn(&str, &str) -> String + Sync),
 ) -> Linked {
-    link_impl(entries, &[], &HashSet::new(), true, true, None, fetch, resolve)
+    let fetch_pair = |u: &str| fetch(u).map(|s| (s, u.to_string()));
+    link_impl(entries, &[], &HashSet::new(), true, true, true, None, &fetch_pair, resolve)
 }
 
 /// Fetch and link only static dependencies reachable from `entries`, deferring
 /// dynamic `import(...)` chunks to on-demand runtime linking (`esm_link`).
-///
-/// Modern Vite/Webpack SPAs often reference hundreds of code-split route chunks
-/// via literal `import("./Route.js")`. Deferring them avoids downloading and
-/// compiling megabytes of unused routes on initial page load.
 #[allow(dead_code)]
 pub fn link_graph_lazy(
     entries: &[String],
@@ -645,21 +754,28 @@ pub fn link_graph_lazy(
     fetch: &(dyn Fn(&str) -> Result<String, String> + Sync),
     resolve: &(dyn Fn(&str, &str) -> String + Sync),
 ) -> Linked {
-    link_impl(entries, &[], &HashSet::new(), true, false, Some(import_map_fp), fetch, resolve)
+    let fetch_pair = |u: &str| fetch(u).map(|s| (s, u.to_string()));
+    link_impl(entries, &[], &HashSet::new(), true, false, true, Some(import_map_fp), &fetch_pair, resolve)
 }
 
-/// Like [`link_graph_lazy`], but also pre-fetches `modulepreloads` (e.g. from
-/// `<link rel="modulepreload">` hints in `<head>`) in parallel alongside wave 0
-/// so bundler chunks (`vendor-react`, `rolldown-runtime`, etc.) land in a single
-/// network round-trip without executing unused hints.
+type FetchPairResult = Result<(String, String), String>;
+type RedirectFetcher<'a> = &'a (dyn Fn(&str) -> FetchPairResult + Sync);
+
+/// Like [`link_graph_lazy`], but also pre-fetches `modulepreloads` in parallel
+/// AND honors post-redirect final URLs (`fetch` returns `(source, final_url)`)
+/// so CDN redirects (`esm.sh`, `unpkg`) resolve relative imports and
+/// `import.meta.url` against the redirected URL.
+///
+/// Omits eager concatenation of `Linked.source` because main-page execution runs
+/// `module_defs` individually; call `Linked::combined_source()` when needed.
 pub fn link_graph_lazy_with_preloads(
     entries: &[String],
     modulepreloads: &[String],
     import_map_fp: u64,
-    fetch: &(dyn Fn(&str) -> Result<String, String> + Sync),
+    fetch: RedirectFetcher<'_>,
     resolve: &(dyn Fn(&str, &str) -> String + Sync),
 ) -> Linked {
-    link_impl(entries, modulepreloads, &HashSet::new(), true, false, Some(import_map_fp), fetch, resolve)
+    link_impl(entries, modulepreloads, &HashSet::new(), true, false, false, Some(import_map_fp), fetch, resolve)
 }
 
 /// [`link_graph`], leaving out the modules in `linked` (the page has them),
@@ -672,12 +788,14 @@ pub fn link_more(
     fetch: &(dyn Fn(&str) -> Result<String, String> + Sync),
     resolve: &(dyn Fn(&str, &str) -> String + Sync),
 ) -> Linked {
-    link_impl(entries, &[], linked, run, true, None, fetch, resolve)
+    let fetch_pair = |u: &str| fetch(u).map(|s| (s, u.to_string()));
+    link_impl(entries, &[], linked, run, true, true, None, &fetch_pair, resolve)
 }
 
 /// Lazy counterpart to [`link_more`]: links only static dependencies of
 /// `entries` (excluding `linked`), deferring further dynamic imports and using
 /// the in-memory module rewrite cache keyed by `import_map_fp`.
+#[allow(dead_code)]
 pub fn link_more_lazy(
     entries: &[String],
     linked: &HashSet<String>,
@@ -686,7 +804,20 @@ pub fn link_more_lazy(
     fetch: &(dyn Fn(&str) -> Result<String, String> + Sync),
     resolve: &(dyn Fn(&str, &str) -> String + Sync),
 ) -> Linked {
-    link_impl(entries, &[], linked, run, false, Some(import_map_fp), fetch, resolve)
+    let fetch_pair = |u: &str| fetch(u).map(|s| (s, u.to_string()));
+    link_impl(entries, &[], linked, run, false, true, Some(import_map_fp), &fetch_pair, resolve)
+}
+
+/// Redirect-aware counterpart to [`link_more_lazy`].
+pub fn link_more_lazy_with_redirects(
+    entries: &[String],
+    linked: &HashSet<String>,
+    run: bool,
+    import_map_fp: u64,
+    fetch: RedirectFetcher<'_>,
+    resolve: &(dyn Fn(&str, &str) -> String + Sync),
+) -> Linked {
+    link_impl(entries, &[], linked, run, false, true, Some(import_map_fp), fetch, resolve)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -696,13 +827,14 @@ fn link_impl(
     linked: &HashSet<String>,
     run: bool,
     eager_dynamic: bool,
+    build_combined: bool,
     cache_map_fp: Option<u64>,
-    fetch: &(dyn Fn(&str) -> Result<String, String> + Sync),
+    fetch: RedirectFetcher<'_>,
     resolve: &(dyn Fn(&str, &str) -> String + Sync),
 ) -> Linked {
     let mut wave: Vec<String> = entries.iter().filter(|e| !linked.contains(*e)).cloned().collect();
     let mut seen: HashSet<String> = entries.iter().chain(linked.iter()).cloned().collect();
-    let mut prefetched: HashMap<String, Result<String, String>> = HashMap::new();
+    let mut prefetched: HashMap<String, FetchPairResult> = HashMap::new();
     let mut pending_preloads: Vec<String> = modulepreloads
         .iter()
         .filter(|u| !seen.contains(*u) && url_like(u))
@@ -710,6 +842,7 @@ fn link_impl(
         .cloned()
         .collect();
     let mut modules: Vec<(String, Rewritten)> = Vec::new();
+    let mut aliases: Vec<(String, String)> = Vec::new();
     let mut loaded_modules: Vec<(String, String)> = Vec::new();
     let mut failures: Vec<(String, String)> = Vec::new();
     let js_from = std::env::var("ZIPP_JS_FROM").ok();
@@ -754,7 +887,7 @@ fn link_impl(
         } else if network_urls.len() > 1 {
             let workers = network_urls.len().min(MAX_PARALLEL_FETCHES);
             let next_idx = std::sync::atomic::AtomicUsize::new(0);
-            let results: Vec<std::sync::Mutex<Option<Result<String, String>>>> =
+            let results: Vec<std::sync::Mutex<Option<FetchPairResult>>> =
                 (0..network_urls.len()).map(|_| std::sync::Mutex::new(None)).collect();
             std::thread::scope(|s| {
                 for _ in 0..workers {
@@ -779,7 +912,7 @@ fn link_impl(
             }
         }
 
-        let fetched: Vec<(String, Result<String, String>)> = to_fetch
+        let fetched: Vec<(String, FetchPairResult)> = to_fetch
             .into_iter()
             .map(|u| {
                 let res = prefetched
@@ -790,32 +923,51 @@ fn link_impl(
             .collect();
 
         struct WaveItem {
-            url: String,
+            requested_url: String,
+            final_url: String,
             source: String,
             cache_key: Option<(String, bool, u64, u64, usize)>,
             rewritten: Option<Result<Rewritten, String>>,
         }
         let mut items: Vec<WaveItem> = Vec::with_capacity(fetched.len());
-        for (url, res) in fetched {
-            let source = match res {
-                Ok(s) => s,
+        for (requested_url, res) in fetched {
+            let (source, final_url) = match res {
+                Ok(pair) => pair,
                 Err(e) => {
-                    failures.push((url, format!("fetch failed: {e}")));
+                    failures.push((requested_url, format!("fetch failed: {e}")));
                     continue;
                 }
             };
+            let effective_url = if final_url.is_empty() {
+                requested_url.clone()
+            } else {
+                final_url
+            };
+            if effective_url != requested_url {
+                aliases.push((requested_url.clone(), effective_url.clone()));
+                if !seen.insert(effective_url.clone()) {
+                    // Already linked under its canonical post-redirect URL; alias suffices.
+                    continue;
+                }
+            }
             // Same `ZIPP_JS_FROM`/`ZIPP_JS_TO` rewrite the classic-script path has.
             let source = match (&js_from, &js_to) {
                 (Some(from), Some(to)) if source.contains(from.as_str()) => {
-                    crate::blog!("[ESM] substituted page source in {url}");
+                    crate::blog!("[ESM] substituted page source in {effective_url}");
                     source.replace(from.as_str(), to.as_str())
                 }
                 _ => source,
             };
             let cache_key = cache_map_fp.map(|fp| {
-                (url.clone(), eager_dynamic, fp, hash_bytes(source.as_bytes()), source.len())
+                (effective_url.clone(), eager_dynamic, fp, hash_bytes(source.as_bytes()), source.len())
             });
-            items.push(WaveItem { url, source, cache_key, rewritten: None });
+            items.push(WaveItem {
+                requested_url,
+                final_url: effective_url,
+                source,
+                cache_key,
+                rewritten: None,
+            });
         }
 
         // Batch-check rewrite cache under a single lock.
@@ -839,7 +991,7 @@ fn link_impl(
             .collect();
         if uncached_indices.len() == 1 {
             let i = uncached_indices[0];
-            items[i].rewritten = Some(rewrite_module(&items[i].url, &items[i].source, eager_dynamic, resolve));
+            items[i].rewritten = Some(rewrite_module(&items[i].final_url, &items[i].source, eager_dynamic, resolve));
         } else if uncached_indices.len() > 1 {
             let max_threads = std::thread::available_parallelism()
                 .map_or(4, |n| n.get())
@@ -860,7 +1012,7 @@ fn link_impl(
                                 break;
                             }
                             let idx = indices_ref[j];
-                            let res = rewrite_module(&items_ref[idx].url, &items_ref[idx].source, eager_dynamic, resolve);
+                            let res = rewrite_module(&items_ref[idx].final_url, &items_ref[idx].source, eager_dynamic, resolve);
                             *slots_ref[j].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
                         }
                     });
@@ -898,48 +1050,122 @@ fn link_impl(
                             wave.push(d.clone());
                         }
                     }
-                    loaded_modules.push((item.url.clone(), item.source));
-                    modules.push((item.url, rw));
+                    loaded_modules.push((item.final_url.clone(), item.source));
+                    modules.push((item.final_url, rw));
                 }
-                Err(e) => failures.push((item.url, format!("parse failed: {e}"))),
+                Err(e) => failures.push((item.requested_url, format!("parse failed: {e}"))),
             }
         }
     }
 
-    let est_cap: usize = modules
+    // Bottom-up Top-Level `await` propagation: any module importing a TLA module
+    // must itself be `async` and `await` that dependency before destructuring.
+    let alias_map: HashMap<&str, &str> = aliases
         .iter()
-        .map(|(url, rw)| {
-            url.len()
-                + rw.body.len()
-                + rw.export_calls.iter().map(|c| c.len() + 1).sum::<usize>()
-                + 96
-        })
-        .sum::<usize>()
-        + entries.iter().map(|e| e.len() + 24).sum::<usize>()
-        + 64;
-    let mut out = String::with_capacity(est_cap);
-    out.push_str("\n;(function(){\n");
+        .map(|(from, to)| (from.as_str(), to.as_str()))
+        .collect();
+    let mut async_set: HashSet<String> = modules
+        .iter()
+        .filter(|(_, rw)| rw.top_level_await)
+        .map(|(u, _)| u.clone())
+        .collect();
+    if !async_set.is_empty() {
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (u, rw) in &modules {
+                if async_set.contains(u) {
+                    continue;
+                }
+                let depends_on_async = rw.deps.iter().any(|d| {
+                    let canon = alias_map.get(d.as_str()).copied().unwrap_or(d.as_str());
+                    async_set.contains(d) || async_set.contains(canon)
+                });
+                if depends_on_async {
+                    async_set.insert(u.clone());
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    let mut module_defs: Vec<(String, String)> = Vec::with_capacity(modules.len() + usize::from(!aliases.is_empty()));
+    let mut alias_block = String::new();
+    for (from, to) in &aliases {
+        alias_block.push_str(&format!("__zippAlias({},{});\n", js_string(from), js_string(to)));
+    }
+    if !alias_block.is_empty() {
+        module_defs.push(("__aliases__".to_string(), alias_block.clone()));
+    }
+
     for (url, rw) in &modules {
-        out.push_str(&format!(
-            "__zippDefine({},{}function(__imp,__exp,__expAll,__dyn,__dynRel,__meta){{\n",
+        let is_async = async_set.contains(url);
+        let body = if is_async {
+            let mut b = rw.body.clone();
+            for d in &rw.deps {
+                let canon = alias_map.get(d.as_str()).copied().unwrap_or(d.as_str());
+                if async_set.contains(d) || async_set.contains(canon) {
+                    let needle = format!("__imp({})", js_string(d));
+                    let repl = format!("(await __zippAwaitModule({}))", js_string(d));
+                    b = b.replace(&needle, &repl);
+                }
+            }
+            b
+        } else {
+            rw.body.clone()
+        };
+        let mut def = String::with_capacity(
+            url.len()
+                + body.len()
+                + rw.export_calls.iter().map(|c| c.len() + 1).sum::<usize>()
+                + 112,
+        );
+        def.push_str(&format!(
+            "__zippDefine({},{}function(__imp,__exp,__expAll,__dyn,__dynRel,__meta){{\"use strict\";\n",
             js_string(url),
-            if rw.top_level_await { "async " } else { "" }
+            if is_async { "async " } else { "" }
         ));
         for call in &rw.export_calls {
-            out.push_str(call);
-            out.push('\n');
+            def.push_str(call);
+            def.push('\n');
         }
-        out.push_str(&rw.body);
-        out.push_str("\n});\n");
+        def.push_str(&body);
+        def.push_str("\n});\n");
+        module_defs.push((url.clone(), def));
     }
-    if run {
-        for e in entries {
-            out.push_str(&format!("__zippRunModule({});\n", js_string(e)));
-        }
-    }
-    out.push_str("})();\n");
 
-    Linked { source: out, module_count: modules.len(), loaded_modules, failures }
+    let entry_runs: Vec<String> = if run {
+        entries.to_vec()
+    } else {
+        Vec::new()
+    };
+
+    let out = if build_combined {
+        let est_cap: usize = module_defs.iter().map(|(_, d)| d.len()).sum::<usize>()
+            + entry_runs.iter().map(|e| e.len() + 24).sum::<usize>()
+            + 64;
+        let mut s = String::with_capacity(est_cap);
+        s.push_str("\n;(function(){\n");
+        for (_, def) in &module_defs {
+            s.push_str(def);
+        }
+        for e in &entry_runs {
+            s.push_str(&format!("__zippRunModule({});\n", js_string(e)));
+        }
+        s.push_str("})();\n");
+        s
+    } else {
+        String::new()
+    };
+
+    Linked {
+        source: out,
+        module_defs,
+        entry_runs,
+        module_count: modules.len(),
+        loaded_modules,
+        failures,
+    }
 }
 
 /// Registry + instantiation, injected once alongside the linked graph.
@@ -947,64 +1173,110 @@ pub const MODULE_RUNTIME_JS: &str = r#"
 // ES module registry. `__zippDefine` records a module; `__zippRunModule`
 // instantiates one. Namespaces are created BEFORE a module body runs and
 // exports are defined as getters at the top of it, so an import cycle sees the
-// binding rather than an empty object â€” the same shape real ESM has.
+// binding rather than an empty object — the same shape real ESM has.
 var __zippModuleDefs = {};
 var __zippModuleNs = {};
 var __zippModulePromises = {};
+var __zippModuleErrors = {};
+var __zippModuleAliases = {};
 function __zippDefine(url, fn) { __zippModuleDefs[url] = fn; }
-// The page's import map, if it has one (`ImportMap::resolve` at runtime).
+function __zippAlias(from, to) { __zippModuleAliases[from] = to; }
+function __zippCanonicalModuleUrl(u) {
+    var seen = 0;
+    while (Object.prototype.hasOwnProperty.call(__zippModuleAliases, u) && seen < 8) {
+        u = __zippModuleAliases[u];
+        seen++;
+    }
+    return u;
+}
+function __zippMatchMapEntries(entries, key) {
+    if (!entries) return null;
+    if (Object.prototype.hasOwnProperty.call(entries, key)) return entries[key];
+    var best = '';
+    for (var k in entries) {
+        if (k.charAt(k.length - 1) === '/' && key.indexOf(k) === 0 && k.length > best.length) best = k;
+    }
+    if (best) return entries[best] + key.slice(best.length);
+    return null;
+}
+// The page's import map, if it has one (`ImportMap::resolve` at runtime, incl. scopes).
 function __zippResolveModuleUrl(base, spec) {
-    var map = typeof __zippImportMap !== 'undefined' ? __zippImportMap : {};
+    var raw = typeof __zippImportMap !== 'undefined' ? __zippImportMap : {};
     var key = spec;
     if (/^(\/|\.\.?\/|[a-z][a-z0-9+.-]+:)/i.test(spec)) {
         try { key = String(new URL(spec, base)); } catch (e) {}
     }
-    if (Object.prototype.hasOwnProperty.call(map, key)) return map[key];
-    var best = '';
-    for (var k in map) {
-        if (k.charAt(k.length - 1) === '/' && key.indexOf(k) === 0 && k.length > best.length) best = k;
+    if (raw && raw.__zippMapV2) {
+        var scopes = raw.scopes || {};
+        var matchedScopes = [];
+        for (var sp in scopes) {
+            if (base === sp || (sp.charAt(sp.length - 1) === '/' && base.indexOf(sp) === 0)) {
+                matchedScopes.push(sp);
+            }
+        }
+        matchedScopes.sort(function(a, b) { return b.length - a.length; });
+        for (var si = 0; si < matchedScopes.length; si++) {
+            var hit = __zippMatchMapEntries(scopes[matchedScopes[si]], key);
+            if (hit !== null) return hit;
+        }
+        var topHit = __zippMatchMapEntries(raw.imports, key);
+        if (topHit !== null) return topHit;
+    } else {
+        var flatHit = __zippMatchMapEntries(raw, key);
+        if (flatHit !== null) return flatHit;
     }
-    if (best) return map[best] + key.slice(best.length);
     // A bare name the map does not have stays one, and fails to import.
     if (key === spec) return spec;
     try { return String(new URL(spec, base)); } catch (e) { return spec; }
 }
-// A module for `import()`: linked up front, or -- a chunk whose URL the page
-// computes as it runs, which no reading of the source can find -- fetched and
-// linked now, with whatever it imports that is not here yet. Before, such an
-// import resolved to an empty namespace, and a bundler's loader reported the
-// chunk as failed.
+function __zippAwaitModule(u) {
+    u = __zippCanonicalModuleUrl(u);
+    var ns = __zippRunModule(u);
+    if (Object.prototype.hasOwnProperty.call(__zippModulePromises, u)) {
+        return __zippModulePromises[u];
+    }
+    return ns;
+}
 function __zippImportModule(u) {
     if (!/^[a-z][a-z0-9+.-]+:/i.test(u)) {
         return Promise.reject(new TypeError('Failed to resolve module specifier "' + u +
             '". Relative references must start with either "/", "./", or "../".'));
     }
-    if (!Object.prototype.hasOwnProperty.call(__zippModuleDefs, u)) {
+    var cu = __zippCanonicalModuleUrl(u);
+    if (!Object.prototype.hasOwnProperty.call(__zippModuleDefs, cu)) {
         var src = '';
         try { src = __zippHostCall('esm_link', u, JSON.stringify(Object.keys(__zippModuleDefs))); } catch (e) {}
         if (src) {
             try { (0, eval)(src); } catch (e) { env.log('error', 'module ' + u + ' could not be linked: ' + e); }
         }
-        if (!Object.prototype.hasOwnProperty.call(__zippModuleDefs, u)) {
+        cu = __zippCanonicalModuleUrl(u);
+        if (!Object.prototype.hasOwnProperty.call(__zippModuleDefs, cu)) {
             return Promise.reject(new TypeError('Failed to fetch dynamically imported module: ' + u));
         }
     }
-    var ns = __zippRunModule(u);
-    if (Object.prototype.hasOwnProperty.call(__zippModulePromises, u)) {
-        return __zippModulePromises[u];
+    var ns = __zippRunModule(cu);
+    if (Object.prototype.hasOwnProperty.call(__zippModuleErrors, cu)) {
+        return Promise.reject(__zippModuleErrors[cu]);
+    }
+    if (Object.prototype.hasOwnProperty.call(__zippModulePromises, cu)) {
+        return __zippModulePromises[cu];
     }
     return Promise.resolve(ns);
 }
 function __zippRunModule(url) {
+    url = __zippCanonicalModuleUrl(url);
     if (Object.prototype.hasOwnProperty.call(__zippModuleNs, url)) {
         return __zippModuleNs[url];
     }
     var fn = __zippModuleDefs[url];
     if (!fn) {
         env.log('error', 'module not linked: ' + url);
-        return {};
+        var emptyNs = Object.create(null);
+        try { Object.defineProperty(emptyNs, Symbol.toStringTag, { value: 'Module' }); } catch (e) {}
+        return emptyNs;
     }
-    var ns = {};
+    var ns = Object.create(null);
+    try { Object.defineProperty(ns, Symbol.toStringTag, { value: 'Module' }); } catch (e) {}
     // Registered before the body runs: a cycle back into this module gets this
     // same object rather than recursing forever.
     __zippModuleNs[url] = ns;
@@ -1035,7 +1307,11 @@ function __zippRunModule(url) {
         if (dbg) env.log('info', 'esm dynamic(rel) ' + spec + ' -> ' + u);
         return __zippImportModule(u);
     };
-    var meta = { url: url, env: { MODE: 'production', PROD: true, DEV: false, BASE_URL: '/' } };
+    var meta = {
+        url: url,
+        resolve: function (spec) { return __zippResolveModuleUrl(url, String(spec)); },
+        env: { MODE: 'production', PROD: true, DEV: false, BASE_URL: '/' }
+    };
     if (typeof __zippEsmDebug !== 'undefined' && __zippEsmDebug) {
         env.log('info', 'esm run ' + url);
     }
@@ -1043,13 +1319,16 @@ function __zippRunModule(url) {
         env.log('error', 'module threw: ' + url + ': ' + ((e && (e.stack || e.message)) || e));
     };
     try {
-        // A module that awaits at top level is an async function: its
-        // exports are there once it settles, and a rejection is its throw.
         var done = fn(imp, exp, expAll, dyn, dynRel, meta);
         if (done && typeof done.then === 'function') {
-            __zippModulePromises[url] = done.then(function () { return ns; }, function (e) { threw(e); throw e; });
+            __zippModulePromises[url] = done.then(function () { return ns; }, function (e) {
+                __zippModuleErrors[url] = e;
+                threw(e);
+                throw e;
+            });
         }
     } catch (e) {
+        __zippModuleErrors[url] = e;
         threw(e);
     }
     if (typeof __zippEsmDebug !== 'undefined' && __zippEsmDebug) {
@@ -1246,6 +1525,58 @@ mod tests {
         let more = link_more_lazy(&["http://x/lazy.js".to_string()], &already, false, 0, &fetch, &res);
         assert_eq!(more.module_count, 1);
         assert!(more.source.contains("const b = 99;"));
+    }
+
+    #[test]
+    fn round3_import_map_scopes_json_redirect_and_tla() {
+        let real_res = |base: &str, spec: &str| {
+            url::Url::parse(base)
+                .and_then(|b| b.join(spec))
+                .map(|u| u.to_string())
+                .unwrap_or_else(|_| spec.to_string())
+        };
+        // 1. ImportMap scopes + longest-prefix precedence + WICG trailing slash check
+        let mut map = ImportMap::default();
+        map.add(
+            r#"{
+                "imports": { "pkg": "/v1/pkg.js", "bad/": "/no-trailing-slash" },
+                "scopes": {
+                    "/app/": { "pkg": "/v2/pkg.js" },
+                    "/app/sub/": { "pkg": "/v3/pkg.js" }
+                }
+            }"#,
+            "http://x/",
+            &real_res,
+        );
+        assert_eq!(map.resolve("http://x/other.js", "pkg", &real_res).as_deref(), Some("http://x/v1/pkg.js"));
+        assert_eq!(map.resolve("http://x/app/main.js", "pkg", &real_res).as_deref(), Some("http://x/v2/pkg.js"));
+        assert_eq!(map.resolve("http://x/app/sub/a.js", "pkg", &real_res).as_deref(), Some("http://x/v3/pkg.js"));
+        assert!(map.resolve("http://x/other.js", "bad/foo", &real_res).is_none(), "prefix without trailing slash target must be ignored");
+
+        // 2. Redirect-aware linking + JSON module + TLA propagation + import.meta.resolve
+        let fetch = |url: &str| -> Result<(String, String), String> {
+            match url {
+                "http://cdn.test/entry" => Ok((
+                    "import cfg from './data.json'; import { v } from './async_dep.js'; export const resolved = import.meta.resolve('./x.js'); export const out = cfg.ok + v;"
+                        .to_string(),
+                    "http://cdn.test/v2/entry.js".to_string(),
+                )),
+                "http://cdn.test/v2/data.json" => Ok((r#"{"ok":10}"#.to_string(), "http://cdn.test/v2/data.json".to_string())),
+                "http://cdn.test/v2/async_dep.js" => Ok((
+                    "export const v = await Promise.resolve(32);".to_string(),
+                    "http://cdn.test/v2/async_dep.js".to_string(),
+                )),
+                other => Err(format!("unexpected fetch {other}")),
+            }
+        };
+        let linked = link_graph_lazy_with_preloads(&["http://cdn.test/entry".to_string()], &[], 0, &fetch, &real_res);
+        assert!(linked.failures.is_empty(), "failures: {:?}", linked.failures);
+        assert_eq!(linked.module_count, 3);
+        let combined = linked.combined_source();
+        assert!(combined.contains(r#"__zippAlias("http://cdn.test/entry","http://cdn.test/v2/entry.js");"#), "{combined}");
+        assert!(combined.contains(r#"__zippAwaitModule("http://cdn.test/v2/async_dep.js")"#), "TLA dep must be awaited: {combined}");
+        assert!(combined.contains("__meta.resolve"), "import.meta.resolve must survive: {combined}");
+        assert!(combined.contains(r#"JSON.parse("{\"ok\":10}")"#), "JSON module must be wrapped: {combined}");
     }
 }
 

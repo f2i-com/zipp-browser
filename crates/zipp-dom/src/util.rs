@@ -35,6 +35,7 @@ static SVG_TREE_CACHE: LazyLock<Mutex<SvgTreeCache>> =
 pub enum ImageType {
     Image,
     Background(usize),
+    Mask(usize),
 }
 
 /// A point
@@ -293,7 +294,10 @@ fn extract_svg_css_rules_depth(css: &str, recursion_depth: u8) -> String {
         let inner = &css[block_start..block_end];
         if let Some(at) = prelude.strip_prefix('@') {
             let at_lower = at.trim_start().to_ascii_lowercase();
-            if at_lower.starts_with("layer") {
+            let recurse_at = at_lower.starts_with("layer")
+                || at_lower.starts_with("supports")
+                || (at_lower.starts_with("media") && !at_lower.contains("print"));
+            if recurse_at {
                 out.push_str(&extract_svg_css_rules_depth(inner, recursion_depth + 1));
             }
             continue;
@@ -306,62 +310,88 @@ fn extract_svg_css_rules_depth(css: &str, recursion_depth: u8) -> String {
                 continue;
             };
             let prop = prop.trim();
-            let prop_lower = prop.to_ascii_lowercase();
             let val = val.trim();
             if val.is_empty() {
                 continue;
             }
-            let is_paint = matches!(
-                prop_lower.as_str(),
-                "fill"
-                    | "stroke"
-                    | "stroke-width"
-                    | "stroke-linecap"
-                    | "stroke-linejoin"
-                    | "stroke-dasharray"
-                    | "stroke-dashoffset"
-                    | "stroke-miterlimit"
-                    | "fill-opacity"
-                    | "stroke-opacity"
-                    | "fill-rule"
-                    | "clip-rule"
-                    | "stop-color"
-                    | "stop-opacity"
-            );
-            let is_svg_compat = is_paint
-                || matches!(
-                    prop_lower.as_str(),
-                    "opacity"
-                        | "display"
-                        | "visibility"
-                        | "color"
-                        | "font-size"
-                        | "font-weight"
-                        | "font-family"
-                        | "text-anchor"
-                        | "dominant-baseline"
-                );
+            let (is_paint, canonical) = if prop.eq_ignore_ascii_case("fill") {
+                (true, Some("fill"))
+            } else if prop.eq_ignore_ascii_case("stroke") {
+                (true, Some("stroke"))
+            } else if prop.eq_ignore_ascii_case("stroke-width") {
+                (true, Some("stroke-width"))
+            } else if prop.eq_ignore_ascii_case("stroke-linecap") {
+                (true, Some("stroke-linecap"))
+            } else if prop.eq_ignore_ascii_case("stroke-linejoin") {
+                (true, Some("stroke-linejoin"))
+            } else if prop.eq_ignore_ascii_case("stroke-dasharray") {
+                (true, Some("stroke-dasharray"))
+            } else if prop.eq_ignore_ascii_case("stroke-dashoffset") {
+                (true, Some("stroke-dashoffset"))
+            } else if prop.eq_ignore_ascii_case("stroke-miterlimit") {
+                (true, Some("stroke-miterlimit"))
+            } else if prop.eq_ignore_ascii_case("fill-opacity") {
+                (true, Some("fill-opacity"))
+            } else if prop.eq_ignore_ascii_case("stroke-opacity") {
+                (true, Some("stroke-opacity"))
+            } else if prop.eq_ignore_ascii_case("fill-rule") {
+                (true, Some("fill-rule"))
+            } else if prop.eq_ignore_ascii_case("clip-rule") {
+                (true, Some("clip-rule"))
+            } else if prop.eq_ignore_ascii_case("stop-color") {
+                (true, Some("stop-color"))
+            } else if prop.eq_ignore_ascii_case("stop-opacity") {
+                (true, Some("stop-opacity"))
+            } else if prop.eq_ignore_ascii_case("opacity") {
+                (false, Some("opacity"))
+            } else if prop.eq_ignore_ascii_case("display") {
+                (false, Some("display"))
+            } else if prop.eq_ignore_ascii_case("visibility") {
+                (false, Some("visibility"))
+            } else if prop.eq_ignore_ascii_case("color") {
+                (false, Some("color"))
+            } else if prop.eq_ignore_ascii_case("font-size") {
+                (false, Some("font-size"))
+            } else if prop.eq_ignore_ascii_case("font-weight") {
+                (false, Some("font-weight"))
+            } else if prop.eq_ignore_ascii_case("font-family") {
+                (false, Some("font-family"))
+            } else if prop.eq_ignore_ascii_case("text-anchor") {
+                (false, Some("text-anchor"))
+            } else if prop.eq_ignore_ascii_case("dominant-baseline") {
+                (false, Some("dominant-baseline"))
+            } else {
+                (false, None)
+            };
             if is_paint {
                 has_paint = true;
             }
-            if is_svg_compat {
+            if let Some(prop_lower) = canonical {
                 let clean_val = val.strip_suffix("!important").unwrap_or(val).trim();
-                svg_decls.push_str(&prop_lower);
+                svg_decls.push_str(prop_lower);
                 svg_decls.push(':');
                 svg_decls.push_str(clean_val);
                 svg_decls.push(';');
             }
         }
         if has_paint && !prelude.is_empty() {
-            // Strip CSS comments from prelude and keep simple selectors that
-            // `usvg`'s `simplecss` engine understands.
-            let mut clean_sels = Vec::new();
+            // Strip Shadow DOM scope attribute prefixes like `[data-zsr="..."]`
+            // and keep simple selectors that `usvg`'s `simplecss` engine understands.
+            let mut clean_sels: Vec<String> = Vec::new();
             for sel in prelude.split(',') {
-                let sel = sel.trim();
-                if sel.is_empty() || sel.contains(':') || sel.contains('[') {
+                let mut s = sel.trim().to_string();
+                while let Some(start) = s.find("[data-zsr=") {
+                    if let Some(end) = s[start..].find(']') {
+                        s.replace_range(start..start + end + 1, "");
+                    } else {
+                        break;
+                    }
+                }
+                let s = s.trim();
+                if s.is_empty() || s.contains(':') || s.contains('[') {
                     continue;
                 }
-                clean_sels.push(sel);
+                clean_sels.push(s.to_string());
             }
             if !clean_sels.is_empty() {
                 out.push_str(&clean_sels.join(","));

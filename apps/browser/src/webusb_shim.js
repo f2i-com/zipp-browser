@@ -344,11 +344,19 @@
       });
     },
     addEventListener: function (type, fn) {
-      if (listeners[type] && listeners[type].indexOf(fn) < 0) listeners[type].push(fn);
+      if (!fn || !listeners[type]) return;
+      if (typeof __listenerId === "function") __listenerId(fn);
+      var exists = listeners[type].some(function (f) {
+        return typeof __sameListener === "function" ? __sameListener(f, fn) : f === fn;
+      });
+      if (!exists) listeners[type].push(fn);
       watch();
     },
     removeEventListener: function (type, fn) {
-      if (listeners[type]) listeners[type] = listeners[type].filter(function (f) { return f !== fn; });
+      if (!fn || !listeners[type]) return;
+      listeners[type] = listeners[type].filter(function (f) {
+        return typeof __sameListener === "function" ? !__sameListener(f, fn) : f !== fn;
+      });
     },
     onconnect: null,
     ondisconnect: null,

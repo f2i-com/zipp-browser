@@ -89,6 +89,7 @@ fn worker_loop() {
         if !alive {
             continue;
         }
+        let _scope_guard = ScopeGuard::enter(job.scope);
         let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(job.run)) {
             Ok(r) => r,
             Err(_) => Err("Error: fetch worker panicked".into()),
@@ -266,4 +267,6 @@ pub(crate) fn drop_scope(scope: u64) {
     let (lock, _) = &*POOL;
     let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
     q.jobs.retain(|j| j.scope != scope);
+    drop(q);
+    crate::clear_fetch_bodies_for_scope(scope);
 }

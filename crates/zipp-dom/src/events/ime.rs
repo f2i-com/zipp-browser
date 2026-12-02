@@ -30,7 +30,7 @@ pub(crate) fn handle_ime_event<F: FnMut(DomEvent)>(
                     driver.insert_or_replace_selection(&text);
                     let value = input_data.editor.raw_text().to_string();
                     drop(font_ctx);
-                    doc.text_content_dirty = true;
+                    doc.note_text_content(&text);
                     dispatch_event(DomEvent::new(
                         node_id,
                         DomEventData::Input(InputEvent { value }),
