@@ -1407,6 +1407,118 @@ T("HTMLCollection .item/.namedItem, textContent fast patch, and DOMRect", functi
     return colOk && noopOk && textPatchOk && rectOk;
 });
 
+T("NodeList/Attr/NamedNodeMap/CSSSupportsRule globals, navigator.plugins, Map subclass setPrototypeOf, and <html> theme patches", function() {
+    // 1. DOM collection, Attr, NamedNodeMap, and CSSOM globals
+    var d = document.createElement("div");
+    d.setAttribute("data-k", "v1");
+    var c = document.createElement("span");
+    d.appendChild(c);
+    document.body.appendChild(d);
+    var qsa = document.querySelectorAll("span");
+    var attrNode = d.attributes.getNamedItem("data-k");
+    var attrValDesc = Object.getOwnPropertyDescriptor(Attr.prototype, "value");
+    var htmlErrDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "onerror");
+    var xhrErrDesc = Object.getOwnPropertyDescriptor(XMLHttpRequestEventTarget.prototype, "onerror");
+    var xhrReadyDesc = Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype, "readyState");
+    var ifaceOk = typeof NodeList === "function"
+        && ("forEach" in NodeList.prototype)
+        && (qsa instanceof NodeList)
+        && (d.childNodes instanceof NodeList)
+        && (d.children instanceof HTMLCollection)
+        && (d.attributes instanceof NamedNodeMap)
+        && typeof Attr === "function"
+        && (attrNode instanceof Attr)
+        && attrValDesc && typeof attrValDesc.get === "function"
+        && attrValDesc.get.call(attrNode) === "v1"
+        && htmlErrDesc && typeof htmlErrDesc.get === "function" && typeof htmlErrDesc.set === "function"
+        && typeof XMLHttpRequestEventTarget === "function"
+        && xhrErrDesc && typeof xhrErrDesc.get === "function"
+        && xhrReadyDesc && typeof xhrReadyDesc.get === "function"
+        && typeof CSSSupportsRule === "function"
+        && (d.style instanceof CSSStyleDeclaration);
+    document.body.removeChild(d);
+
+    // 2. navigator.plugins & navigator.mimeTypes
+    var navOk = navigator.plugins !== undefined
+        && typeof navigator.plugins.length === "number"
+        && typeof navigator.plugins.item === "function"
+        && navigator.mimeTypes !== undefined
+        && typeof navigator.mimeTypes.length === "number";
+
+    // 3. Function inheriting from native Map via Object.setPrototypeOf keeps .call/.apply/.bind
+    function SubMapBase() { return Reflect.construct(Map, [], this.constructor); }
+    SubMapBase.prototype = Object.create(Map.prototype);
+    SubMapBase.prototype.constructor = SubMapBase;
+    Object.setPrototypeOf(SubMapBase, Map);
+    function SubMap(pairs) {
+        var inst = SubMapBase.call(this) || this;
+        for (var i = 0; i < pairs.length; i++) SubMapBase.prototype.set.call(inst, pairs[i][0], pairs[i][1]);
+        return inst;
+    }
+    SubMap.prototype = Object.create(SubMapBase.prototype);
+    SubMap.prototype.constructor = SubMap;
+    Object.setPrototypeOf(SubMap, SubMapBase);
+    var sm = new SubMap([["a", 1], ["b", 2]]);
+    var subMapOk = typeof SubMapBase.call === "function"
+        && typeof SubMap.call === "function"
+        && (sm instanceof SubMap) && (sm instanceof Map)
+        && sm.get("a") === 1 && sm.get("b") === 2 && sm.size === 2;
+
+    // 4. <html> data-theme changes emit accurate attr list & ["r", 0, pairs] patch
+    __renderWhole();
+    document.documentElement.setAttribute("data-theme", "light");
+    var pLight = JSON.parse(__zippRenderPatch());
+    var lightHasAttr = Array.isArray(pLight) && pLight.length === 1 && pLight[0][0] === "r"
+        && pLight[0][2].some(function (pair) { return pair[0] === "data-theme" && pair[1] === "light"; });
+    document.documentElement.setAttribute("data-theme", "dark");
+    var pDark = JSON.parse(__zippRenderPatch());
+    var darkHasAttr = Array.isArray(pDark) && pDark.length === 1 && pDark[0][0] === "r"
+        && pDark[0][2].some(function (pair) { return pair[0] === "data-theme" && pair[1] === "dark"; });
+    document.documentElement.removeAttribute("data-theme");
+    var pAuto = JSON.parse(__zippRenderPatch());
+    var autoCleared = Array.isArray(pAuto) && pAuto.length === 1 && pAuto[0][0] === "r"
+        && !pAuto[0][2].some(function (pair) { return pair[0] === "data-theme"; });
+    var htmlOk = lightHasAttr && darkHasAttr && autoCleared;
+
+    return ifaceOk && navOk && subMapOk && htmlOk;
+});
+
+T("Cross-origin iframe contentWindow identity, load dispatch, and frame postMessage delivery", function() {
+    var ifr = document.createElement("iframe");
+    ifr.setAttribute("src", "https://s.yimg.com/pv/games/klondike/index.html");
+    document.body.appendChild(ifr);
+    var cw1 = ifr.contentWindow;
+    var cw2 = ifr.contentWindow;
+    var proxyOk = cw1 !== null && cw1 === cw2
+        && typeof cw1.postMessage === "function"
+        && cw1.closed === false
+        && ifr.contentDocument === null
+        && cw1.document === null
+        && cw1.parent === window;
+
+    var loaded = false;
+    ifr.addEventListener("load", function (ev) {
+        if (ev.target === ifr && ev.bubbles === false) loaded = true;
+    });
+    __zippDispatchIframeLoad(ifr.__zid);
+
+    var gotMsg = null;
+    var onMsg = function (ev) {
+        if (ev.data && ev.data.type === "get-config") gotMsg = ev;
+    };
+    window.addEventListener("message", onMsg);
+    __zippFrameDeliver("child", ifr.__zid, "https://s.yimg.com", 'j:{"type":"get-config","v":2}');
+    window.removeEventListener("message", onMsg);
+    var msgOk = gotMsg !== null
+        && gotMsg.origin === "https://s.yimg.com"
+        && gotMsg.source === cw1
+        && gotMsg.data.v === 2;
+
+    document.body.removeChild(ifr);
+    var detachedClosed = cw1.closed === true && ifr.contentWindow === null;
+    return proxyOk && loaded && msgOk && detachedClosed;
+});
+
 env.log("info", "");
 env.log("info", "=== JS TEST RESULTS: " + _p + "/" + (_p + _f) + " passed ===");
 if (_f > 0) { env.log("warn", _f + " failures:"); for (var i = 0; i < _e.length; i++) env.log("warn", "  " + _e[i]); }

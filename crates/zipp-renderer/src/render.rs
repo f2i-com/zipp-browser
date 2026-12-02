@@ -75,6 +75,11 @@ pub struct DocumentPainter<'dom> {
     /// ancestors still push clips and scroll offsets.
     pub(crate) skip_targets: Option<(HashSet<usize>, HashSet<usize>)>,
     pub(crate) skip_reached: Cell<bool>,
+    /// Inherited CSS transform when painting an embedded `<iframe>` sub-document
+    /// (e.g. `transform: translateY(-50%)` on the `<iframe>` or its ancestors).
+    pub(crate) root_transform: Affine,
+    /// Transformed viewport culling bounds `(x0, y0, x1, y1)` in device pixels.
+    pub(crate) vp_bounds: (f64, f64, f64, f64),
 }
 
 impl<'dom> DocumentPainter<'dom> {
@@ -172,6 +177,8 @@ impl<'dom> DocumentPainter<'dom> {
             other => other,
         };
 
+        let vp_x0 = initial_x * scale;
+        let vp_y0 = initial_y * scale;
         Self {
             dom,
             scale,
@@ -185,7 +192,31 @@ impl<'dom> DocumentPainter<'dom> {
             propagated_body_bg_id,
             skip_targets: None,
             skip_reached: Cell::new(false),
+            root_transform: Affine::IDENTITY,
+            vp_bounds: (vp_x0, vp_y0, vp_x0 + width as f64, vp_y0 + height as f64),
         }
+    }
+
+    /// Apply an inherited CSS transform (from a parent `<iframe>` and its ancestors).
+    pub fn with_root_transform(mut self, transform: Affine) -> Self {
+        self.root_transform = transform;
+        if transform != Affine::IDENTITY {
+            let x0 = self.initial_x * self.scale;
+            let y0 = self.initial_y * self.scale;
+            let x1 = x0 + self.width as f64;
+            let y1 = y0 + self.height as f64;
+            let p0 = transform * Point::new(x0, y0);
+            let p1 = transform * Point::new(x1, y0);
+            let p2 = transform * Point::new(x0, y1);
+            let p3 = transform * Point::new(x1, y1);
+            self.vp_bounds = (
+                p0.x.min(p1.x).min(p2.x).min(p3.x),
+                p0.y.min(p1.y).min(p2.y).min(p3.y),
+                p0.x.max(p1.x).max(p2.x).max(p3.x),
+                p0.y.max(p1.y).max(p2.y).max(p3.y),
+            );
+        }
+        self
     }
 
     pub fn set_skip_until_nodes(&mut self, targets: &[usize]) {
@@ -255,7 +286,7 @@ impl<'dom> DocumentPainter<'dom> {
                     (self.initial_x * self.scale, self.initial_y * self.scale),
                     (bg_width as f64, bg_height as f64),
                 );
-                scene.fill(Fill::NonZero, Affine::IDENTITY, bg_color, None, &rect);
+                scene.fill(Fill::NonZero, self.root_transform, bg_color, None, &rect);
             }
             if let Some(body_id) = self.propagated_body_bg_id
                 && let Some(body_node) = self.dom.as_ref().get_node(body_id)
@@ -288,7 +319,7 @@ impl<'dom> DocumentPainter<'dom> {
                             bottom_left: Vec2::ZERO,
                         },
                     );
-                    let canvas_tf = Affine::translate(canvas_pos.to_vec2() * self.scale);
+                    let canvas_tf = self.root_transform * Affine::translate(canvas_pos.to_vec2() * self.scale);
                     let body_cx = ElementCx {
                         child_transform: Affine::IDENTITY,
                         context: self,
@@ -325,7 +356,7 @@ impl<'dom> DocumentPainter<'dom> {
                 x: self.initial_x - viewport_scroll.x,
                 y: self.initial_y - viewport_scroll.y,
             },
-            Affine::IDENTITY,
+            self.root_transform,
         );
 
         // Render debug overlay
@@ -569,11 +600,10 @@ impl<'dom> DocumentPainter<'dom> {
                 };
 
             if node.stacking_context.is_none() && !ancestor_passthrough {
-                let vp_x0 = self.initial_x * self.scale;
-                let vp_y0 = self.initial_y * self.scale;
-                if screen_y0 > vp_y0 + self.height as f64
+                let (vp_x0, vp_y0, vp_x1, vp_y1) = self.vp_bounds;
+                if screen_y0 > vp_y1
                     || screen_y1 < vp_y0
-                    || screen_x0 > vp_x0 + self.width as f64
+                    || screen_x0 > vp_x1
                     || screen_x1 < vp_x0
                 {
                     return;
@@ -656,8 +686,7 @@ impl<'dom> DocumentPainter<'dom> {
         let needs_group = has_opacity || blend_mix != peniko::Mix::Normal || is_isolated;
 
         let mask_data = if self_visible {
-            let vp_x0 = (self.initial_x * self.scale).floor() as i32;
-            let vp_y0 = (self.initial_y * self.scale).floor() as i32;
+            let (vx0, vy0, vx1, vy1) = self.vp_bounds;
             rasterize_css_mask(
                 &styles,
                 cx.element,
@@ -666,10 +695,10 @@ impl<'dom> DocumentPainter<'dom> {
                 self.scale,
                 &current_color,
                 (
-                    vp_x0,
-                    vp_y0,
-                    vp_x0.saturating_add(self.width as i32),
-                    vp_y0.saturating_add(self.height as i32),
+                    vx0.floor() as i32,
+                    vy0.floor() as i32,
+                    vx1.ceil() as i32,
+                    vy1.ceil() as i32,
                 ),
                 scene.clip_bounds(),
             )
@@ -1773,7 +1802,8 @@ impl ElementCx<'_> {
             let initial_y = self.pos.y + self.frame.content_box.origin().y / scale;
 
             let painter =
-                DocumentPainter::new(&sub_doc, scale, width, height, initial_x, initial_y);
+                DocumentPainter::new(&sub_doc, scale, width, height, initial_x, initial_y)
+                    .with_root_transform(self.child_transform);
             painter.paint_scene(scene);
         }
     }

@@ -19,6 +19,9 @@ pub enum DomPatch {
     /// Fast path: the element's children are now a single plain text string
     /// (avoids `html5ever`, `restyle_subtree`, and `document_rerendered`).
     Text { flid: u32, text: String },
+    /// Update `<html>` (`document.documentElement`) attributes in place (e.g.
+    /// toggling `data-theme` or `.dark` without tearing down `<body>`).
+    RootAttributes { attrs: Vec<(String, String)> },
 }
 
 pub trait EventHandler {

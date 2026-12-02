@@ -308,6 +308,23 @@ impl JsEventBridge {
         js_state: Option<ScriptState>,
         page_url: &str,
     ) -> Self {
+        let mut fetch_scope = crate::async_fetch::take_last_scope();
+        if fetch_scope == 0 {
+            fetch_scope = crate::async_fetch::new_scope();
+        }
+        crate::frame_bus::register_top(fetch_scope, page_url);
+        Self::new_inner(flid_map, event_map_json, js_state, page_url, fetch_scope, false, 0)
+    }
+
+    fn new_inner(
+        flid_map: HashMap<u32, usize>,
+        event_map_json: &str,
+        js_state: Option<ScriptState>,
+        page_url: &str,
+        fetch_scope: u64,
+        is_subdocument: bool,
+        iframe_depth: u8,
+    ) -> Self {
         let (flid_event_types, doc_event_types) = parse_flid_event_map(event_map_json);
         let handler_map = remap_event_map(&flid_map, &flid_event_types);
         // Build reverse map: blitz_node_id -> JS flid
@@ -350,11 +367,11 @@ impl JsEventBridge {
             doc_event_types,
             iframes_dirty: true,
             iframe_flids: HashSet::new(),
-            is_subdocument: false,
-            iframe_depth: 0,
+            is_subdocument,
+            iframe_depth,
             head_version_seen: -1.0,
             head_extras_seen: HashSet::new(),
-            fetch_scope: crate::async_fetch::take_last_scope(),
+            fetch_scope,
             dirty_text_inputs: HashSet::new(),
             pending_pointer_lock: None,
             progressive: None,
@@ -374,8 +391,8 @@ impl JsEventBridge {
         fetch_scope: u64,
         has_scripts: bool,
     ) -> Self {
-        let mut bridge = Self::new(flid_map, "{}", None, page_url);
-        bridge.fetch_scope = fetch_scope;
+        crate::frame_bus::register_top(fetch_scope, page_url);
+        let mut bridge = Self::new_inner(flid_map, "{}", None, page_url, fetch_scope, false, 0);
         bridge.live_dom = false;
         bridge.progressive = Some(if has_scripts {
             ProgressiveJs::Waiting { tab_id, nav_gen }
@@ -398,12 +415,23 @@ impl JsEventBridge {
         event_map_json: &str,
         js_state: Option<ScriptState>,
         iframe_url: &str,
+        fetch_scope: u64,
         iframe_depth: u8,
     ) -> Self {
-        let mut bridge = Self::new(flid_map, event_map_json, js_state, iframe_url);
-        bridge.is_subdocument = true;
-        bridge.iframe_depth = iframe_depth;
-        bridge
+        Self::new_inner(
+            flid_map,
+            event_map_json,
+            js_state,
+            iframe_url,
+            fetch_scope,
+            true,
+            iframe_depth,
+        )
+    }
+
+    /// Return this document's unique scope identifier (for iframe/fetch routing).
+    pub fn fetch_scope(&self) -> u64 {
+        self.fetch_scope
     }
 
     /// Number of blitz-dom nodes that have at least one JS event handler.
@@ -537,6 +565,17 @@ impl JsEventBridge {
                     Some("t") => {
                         let text = op[2].as_str().unwrap_or("").to_string();
                         self.pending_patches.push(zipp_dom::DomPatch::Text { flid, text });
+                    }
+                    Some("r") => {
+                        let attrs = op[2]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|pair| {
+                                Some((pair[0].as_str()?.to_string(), pair[1].as_str()?.to_string()))
+                            })
+                            .collect();
+                        self.pending_patches.push(zipp_dom::DomPatch::RootAttributes { attrs });
                     }
                     _ => {}
                 }
@@ -1557,6 +1596,7 @@ impl Drop for JsEventBridge {
     fn drop(&mut self) {
         self.video_players.clear();
         drop_pending_video_ops_for(self.fetch_scope);
+        crate::frame_bus::drop_scope(self.fetch_scope);
         crate::async_fetch::drop_scope(self.fetch_scope);
         crate::audio::drop_scope(self.fetch_scope);
         crate::canvas2d::drop_scope(self.fetch_scope);
@@ -2261,6 +2301,41 @@ impl EventHandler for JsEventBridge {
             if fetched > 0 {
                 self.run_due_work();
             }
+            // Deliver queued `<iframe>` `load` events and cross-document `postMessage`s
+            // (parent <-> mounted iframe sub-documents).
+            let iframe_loads = crate::frame_bus::take_iframe_loads(self.fetch_scope);
+            let frame_msgs = crate::frame_bus::take_messages(self.fetch_scope);
+            if !iframe_loads.is_empty() || !frame_msgs.is_empty() {
+                if let Some(state) = self.js_state.as_mut() {
+                    for flid in iframe_loads {
+                        if let Err(e) = state.call_global(
+                            "__zippDispatchIframeLoad",
+                            &[JsValue::Number(f64::from(flid))],
+                        ) {
+                            crate::blog!("[IFRAME] dispatching load on flid {flid} failed: {e}");
+                        }
+                        state.run_microtasks();
+                    }
+                    for msg in frame_msgs {
+                        let (src_kind, src_flid) = match msg.source {
+                            crate::frame_bus::FrameSource::Child(flid) => ("child", f64::from(flid)),
+                            crate::frame_bus::FrameSource::Parent => ("parent", 0.0),
+                            crate::frame_bus::FrameSource::Unknown => ("unknown", 0.0),
+                        };
+                        let args = [
+                            JsValue::String(src_kind.into()),
+                            JsValue::Number(src_flid),
+                            JsValue::String(msg.sender_origin),
+                            JsValue::String(msg.payload),
+                        ];
+                        if let Err(e) = state.call_global("__zippFrameDeliver", &args) {
+                            crate::blog!("[IFRAME] postMessage delivery failed: {e}");
+                        }
+                        state.run_microtasks();
+                    }
+                }
+                self.run_due_work();
+            }
             // The viewport changed size (the screen's new mode, a resized
             // window): the script's innerWidth and innerHeight follow, and it
             // hears `resize`.
@@ -2437,14 +2512,18 @@ impl EventHandler for JsEventBridge {
         self.sync_location_url(doc);
         if self.iframes_dirty {
             self.iframes_dirty = false;
-            crate::sync_iframes(doc, &self.page_url, self.iframe_depth);
+            crate::sync_iframes(doc, &self.page_url, self.fetch_scope, self.iframe_depth);
             self.refresh_iframe_flids(doc);
         }
         let video_due = self.sync_videos(doc, now);
         let fetch_due = crate::async_fetch::has_pending(self.fetch_scope)
             .then(|| now + std::time::Duration::from_millis(30));
+        let frame_due = crate::frame_bus::has_pending(self.fetch_scope).then_some(now);
         if self.is_subdocument {
-            return [self.next_timer, video_due, fetch_due].into_iter().flatten().min();
+            return [self.next_timer, video_due, fetch_due, frame_due]
+                .into_iter()
+                .flatten()
+                .min();
         }
         crate::apply_window_requests(doc);
         self.refresh_tabbar(doc);
@@ -2463,6 +2542,7 @@ impl EventHandler for JsEventBridge {
             console_due,
             video_due,
             fetch_due,
+            frame_due,
             self.console_copied_until,
         ]
         .into_iter()
@@ -2490,7 +2570,7 @@ impl EventHandler for JsEventBridge {
                             k.eq_ignore_ascii_case("src") || k.eq_ignore_ascii_case("srcdoc")
                         })
                 }
-                zipp_dom::DomPatch::Text { .. } => false,
+                zipp_dom::DomPatch::Text { .. } | zipp_dom::DomPatch::RootAttributes { .. } => false,
             })
         {
             self.iframes_dirty = true;
@@ -2597,7 +2677,7 @@ impl EventHandler for JsEventBridge {
         self.sync_head_extras(doc);
         self.sync_location_url(doc);
         self.iframes_dirty = false;
-        crate::sync_iframes(doc, &self.page_url, self.iframe_depth);
+        crate::sync_iframes(doc, &self.page_url, self.fetch_scope, self.iframe_depth);
         self.refresh_iframe_flids(doc);
         if let Some(state) = self.js_state.as_mut() {
             let _layout = LayoutScope::enter(doc, &self.flid_to_dom, &self.page_url, self.fetch_scope, self.is_subdocument);

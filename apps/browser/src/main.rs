@@ -51,6 +51,7 @@ macro_rules! blog {
 pub(crate) use blog;
 mod esm;
 mod event_bridge;
+mod frame_bus;
 mod js_opt;
 mod seed;
 mod site_storage;
@@ -1049,8 +1050,8 @@ fn main() {
         ..Default::default()
     };
     let mut doc = build_document(&final_html, config);
-    attach_event_bridge(&mut doc, event_map_json, js_state, &url);
-    sync_iframes(doc.as_mut(), &url, 0);
+    let top_scope = attach_event_bridge(&mut doc, event_map_json, js_state, &url);
+    sync_iframes(doc.as_mut(), &url, top_scope, 0);
     focus_newtab_address_bar(&mut doc, &url);
 
     // Pre-render linked pages in background for instant navigation (skip for local kiosk/app shells).
@@ -1095,14 +1096,14 @@ fn main() {
                 prog.has_scripts,
             );
             doc.set_event_handler(Box::new(bridge));
-            sync_iframes(doc.as_mut(), &url, 0);
+            sync_iframes(doc.as_mut(), &url, prog.fetch_scope, 0);
             focus_newtab_address_bar(&mut doc, &url);
             return Box::new(doc);
         }
         let (final_html, event_map_json, js_state) = render_page(&url, &html, viewport, None);
         let mut doc = build_document(&final_html, config);
-        attach_event_bridge(&mut doc, event_map_json, js_state, &url);
-        sync_iframes(doc.as_mut(), &url, 0);
+        let top_scope = attach_event_bridge(&mut doc, event_map_json, js_state, &url);
+        sync_iframes(doc.as_mut(), &url, top_scope, 0);
         focus_newtab_address_bar(&mut doc, &url);
         Box::new(doc)
     }));
@@ -1956,9 +1957,14 @@ function __getHtmlAttrList() {
         var el = doc.documentElement;
         if (!el) return '';
         var out = ['class\u001f' + String(el.className || '')];
-        for (var k in el.attributes) {
-            if (k === 'class' || k === 'style') continue;
-            out.push(k + '\u001f' + String(el.attributes[k]));
+        var raw = el._attributes;
+        if (raw) {
+            var keys = Object.keys(raw).sort();
+            for (var i = 0; i < keys.length; i++) {
+                var k = keys[i];
+                if (k === 'class' || k === 'style') continue;
+                out.push(k + '\u001f' + String(raw[k]));
+            }
         }
         return out.join('\u001e');
     } catch (e) { return ''; }
@@ -1973,9 +1979,14 @@ function __getHtmlClass() {
         // Themes are marked with a class OR an attribute (`data-theme`,
         // `data-mode`, `color-scheme`); carry whatever is actually there rather
         // than guessing which convention this page uses.
-        for (var k in el.attributes) {
-            if (k === 'class' || k === 'style') continue;
-            out.push(k + '="' + String(el.attributes[k]).replace(/"/g, '&quot;') + '"');
+        var raw = el._attributes;
+        if (raw) {
+            var keys = Object.keys(raw).sort();
+            for (var i = 0; i < keys.length; i++) {
+                var k = keys[i];
+                if (k === 'class' || k === 'style') continue;
+                out.push(k + '="' + String(raw[k]).replace(/"/g, '&quot;') + '"');
+            }
         }
         return out.join(' ');
     } catch (e) { return ''; }
@@ -3770,6 +3781,21 @@ fn browser_host_call(kind: &str, args: &[String]) -> Result<String, String> {
             }
             Ok(String::new())
         }
+        // Cross-document `postMessage` between parent documents and mounted `<iframe>` sub-documents.
+        "frame_post_message" => {
+            let target = args.first().map(String::as_str).unwrap_or_default();
+            let target_origin = args.get(1).map(String::as_str).unwrap_or("*");
+            let payload = args.get(2).cloned().unwrap_or_default();
+            let expect_subdoc = args.get(3).map(String::as_str) == Some("1");
+            let handled = frame_bus::post_message(
+                async_fetch::current_scope(),
+                target,
+                target_origin,
+                payload,
+                expect_subdoc,
+            );
+            Ok(if handled { "1".into() } else { "0".into() })
+        }
         // `window.open(url, target)` when opening a new tab (requires a recent user gesture).
         "open_tab" => {
             let raw = args.first().cloned().unwrap_or_default();
@@ -5255,7 +5281,7 @@ fn attach_event_bridge(
     event_map_json: Option<String>,
     js_state: Option<ScriptState>,
     url: &str,
-) {
+) -> u64 {
     // A page without script gets a bridge too: it is what runs the console.
     let emap_json = event_map_json.unwrap_or_else(|| "{}".to_string());
     let flid_map = event_bridge::build_flid_map(doc.as_ref());
@@ -5263,6 +5289,7 @@ fn attach_event_bridge(
         crate::blog!("[EVENT-BRIDGE] Mapped {} nodes with data-flid attributes", flid_map.len());
     }
     let bridge = event_bridge::JsEventBridge::new(flid_map, &emap_json, js_state, url);
+    let scope = bridge.fetch_scope();
     crate::blog!(
         "[EVENT-BRIDGE] Bridge created with {} handler entries (live JS: {})",
         bridge.handler_count(),
@@ -5272,6 +5299,7 @@ fn attach_event_bridge(
     // the console's controls, whether or not the page listens for anything.
     doc.set_event_handler(Box::new(bridge));
     crate::blog!("[EVENT-BRIDGE] Event handler installed on document");
+    scope
 }
 
 // ---------------------------------------------------------------------------
@@ -5647,15 +5675,17 @@ fn screenshot(url: &str, out_path: &str, width: u32, height: u32) -> bool {
     // Without it `--screenshot` has no event handler at all, so a simulated
     // click silently does nothing — which is exactly how a broken click path
     // could look "verified" while the real window stayed dead.
+    let mut top_scope = 0u64;
     if let Some(ref emap) = event_map {
         let flid_map = event_bridge::build_flid_map(doc.as_ref());
         let bridge =
             event_bridge::JsEventBridge::new(flid_map, emap, js_state.take(), url);
+        top_scope = bridge.fetch_scope();
         if bridge.handler_count() > 0 || bridge.has_js_state() {
             doc.set_event_handler(Box::new(bridge));
         }
     }
-    sync_iframes(doc.as_mut(), url, 0);
+    sync_iframes(doc.as_mut(), url, top_scope, 0);
     let parse_ms = t_parse.elapsed().as_millis();
 
     // Let linked stylesheets, webfonts and images arrive before layout.
@@ -5734,9 +5764,10 @@ fn screenshot(url: &str, out_path: &str, width: u32, height: u32) -> bool {
             let anim = doc.animation_frame();
             let net_busy = doc.poll(None) || !net_provider.is_empty();
             if doc.as_ref().is_layout_stale() || doc.as_ref().needs_style_resolve() {
-                doc.as_mut().resolve(ANIMATION_SETTLE_SECS * 1.5);
+                doc.as_mut()
+                    .resolve(ANIMATION_SETTLE_SECS + t_w.elapsed().as_secs_f64());
             }
-            if worker::has_active() || net_busy {
+            if worker::has_active() || net_busy || frame_bus::has_any_pending() {
                 quiet = 0;
             } else if anim {
                 // Allow finite rAF animations (e.g. 1.1s count-ups) to settle,
@@ -5758,12 +5789,13 @@ fn screenshot(url: &str, out_path: &str, width: u32, height: u32) -> bool {
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        for _ in 0..3 {
+        let final_t = ANIMATION_SETTLE_SECS + t_w.elapsed().as_secs_f64();
+        for step in 0..3 {
             let _ = doc.run_tasks();
             let _ = doc.animation_frame();
             let _ = doc.poll(None);
             if doc.as_ref().is_layout_stale() || doc.as_ref().needs_style_resolve() {
-                doc.as_mut().resolve(ANIMATION_SETTLE_SECS * 2.0);
+                doc.as_mut().resolve(final_t + (step as f64 + 1.0) * 1.5);
             }
         }
     }
@@ -6032,6 +6064,14 @@ fn screenshot(url: &str, out_path: &str, width: u32, height: u32) -> bool {
     // (right style, wrong box).
     if std::env::var_os("ZIPP_DUMP_TREE").is_some() {
         doc.as_ref().print_taffy_tree();
+        if let Ok(iframes) = doc.as_ref().query_selector_all("iframe") {
+            for id in iframes {
+                if let Some(sub) = doc.as_ref().get_node(id).and_then(|n| n.subdoc()) {
+                    eprintln!("=== SUBDOCUMENT (iframe NodeId({id})) ===");
+                    sub.inner().print_taffy_tree();
+                }
+            }
+        }
     }
 
     let t_paint = std::time::Instant::now();
@@ -6078,6 +6118,15 @@ fn run_zipp_js(
     page_url: &str,
     viewport: (u32, u32),
 ) -> Option<(String, String, ScriptState)> {
+    run_zipp_js_with_scope(html, page_url, viewport, None)
+}
+
+fn run_zipp_js_with_scope(
+    html: &str,
+    page_url: &str,
+    viewport: (u32, u32),
+    preallocated_scope: Option<u64>,
+) -> Option<(String, String, ScriptState)> {
     // Grow the stack here rather than at each call site. JS recursion itself is
     // safe — zipp-vm keeps JS frames in an explicit Vec, not the native stack —
     // but PARSING and COMPILING a bundle is recursive over the AST on the native
@@ -6085,7 +6134,7 @@ fn run_zipp_js(
     // default thread stack. The prerender worker used to skip this and crashed
     // the process a few pages in.
     stacker::maybe_grow(64 * 1024 * 1024, 64 * 1024 * 1024, || {
-        run_zipp_js_inner(html, page_url, viewport)
+        run_zipp_js_inner(html, page_url, viewport, preallocated_scope)
     })
 }
 
@@ -6364,6 +6413,15 @@ fn build_shim_prog(html: &str, page_url: &str, viewport: (u32, u32)) -> String {
     }
     if is_mobile_view() {
         shim_prog.push_str("\nif (typeof __zippSetMobileMode === \"function\") __zippSetMobileMode(true);\n");
+    }
+    let rel = frame_bus::frame_relation(async_fetch::current_scope());
+    if rel.has_parent || !rel.referrer.is_empty() {
+        shim_prog.push_str(&format!(
+            "\nif (typeof __zippSetFrameContext === \"function\") __zippSetFrameContext({}, {}, \"{}\");\n",
+            if rel.has_parent { "true" } else { "false" },
+            if rel.parent_is_top { "true" } else { "false" },
+            js_quoted(&rel.referrer),
+        ));
     }
     shim_prog
 }
@@ -6771,9 +6829,17 @@ fn run_zipp_js_inner(
     html: &str,
     page_url: &str,
     viewport: (u32, u32),
+    preallocated_scope: Option<u64>,
 ) -> Option<(String, String, ScriptState)> {
     let _page_guard = ThreadPageGuard::enter(page_url);
-    let fetch_scope = async_fetch::new_scope();
+    let fetch_scope = match preallocated_scope {
+        Some(scope) => scope,
+        None => {
+            let s = async_fetch::new_scope();
+            frame_bus::register_top(s, page_url);
+            s
+        }
+    };
     let _fetch_guard = async_fetch::ScopeGuard::enter(fetch_scope);
     let plan = extract_script_plan(html, page_url)?;
     let base_url = plan.base_url;
@@ -8312,6 +8378,109 @@ fn clear_failed_iframes() {
     }
 }
 
+/// Match a single CSP3 `frame-ancestors` source expression against an ancestor URL.
+///
+/// Supports `'none'`, `'self'`, `*`, scheme-sources (`https:`), and host-sources
+/// including scheme + wildcard subdomain (`https://*.yahoo.com`), wildcard ports
+/// (`https://*.yahoo.com:*`), explicit ports, and optional path prefixes.
+fn csp_frame_ancestor_matches(src: &str, anc: &url::Url, frame_url: &url::Url) -> bool {
+    let s = src.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("'none'") {
+        return false;
+    }
+    if s == "*" {
+        return matches!(anc.scheme(), "http" | "https");
+    }
+    if s.eq_ignore_ascii_case("'self'") {
+        return anc.origin() == frame_url.origin();
+    }
+    if let Some(scheme_only) = s.strip_suffix(':')
+        && !scheme_only.contains('/')
+    {
+        return anc.scheme().eq_ignore_ascii_case(scheme_only);
+    }
+
+    let (req_scheme, rest) = match s.split_once("://") {
+        Some((sc, r)) => (Some(sc), r),
+        None => (None, s),
+    };
+    if let Some(sc) = req_scheme {
+        let anc_sc = anc.scheme();
+        let scheme_ok = anc_sc.eq_ignore_ascii_case(sc)
+            || (sc.eq_ignore_ascii_case("http") && anc_sc.eq_ignore_ascii_case("https"));
+        if !scheme_ok {
+            return false;
+        }
+    } else if !matches!(anc.scheme(), "http" | "https") {
+        return false;
+    }
+
+    let (authority, req_path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], Some(&rest[idx..])),
+        None => (rest, None),
+    };
+    if authority.is_empty() {
+        return false;
+    }
+
+    // Split optional `:port` (preserving IPv6 literals like `[::1]:8080`).
+    let (host_pat, port_pat) = if let Some(bracket_end) = authority.rfind(']') {
+        let host = &authority[..=bracket_end];
+        let after = &authority[bracket_end + 1..];
+        if let Some(p) = after.strip_prefix(':') {
+            (host, Some(p))
+        } else {
+            (host, None)
+        }
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        (h, Some(p))
+    } else {
+        (authority, None)
+    };
+
+    let Some(anc_host) = anc.host_str() else {
+        return false;
+    };
+    let hl = anc_host.to_ascii_lowercase();
+    let host_ok = if host_pat == "*" {
+        true
+    } else if let Some(suffix) = host_pat.strip_prefix("*.") {
+        let pl = suffix.to_ascii_lowercase();
+        !pl.is_empty() && hl.ends_with(&format!(".{pl}"))
+    } else {
+        hl == host_pat.to_ascii_lowercase()
+    };
+    if !host_ok {
+        return false;
+    }
+
+    let port_ok = match port_pat {
+        Some("*") => true,
+        Some(p) => p
+            .parse::<u16>()
+            .ok()
+            .is_some_and(|want| anc.port_or_known_default() == Some(want)),
+        None => anc.port().is_none(),
+    };
+    if !port_ok {
+        return false;
+    }
+
+    if let Some(p) = req_path
+        && p != "/"
+    {
+        if p.ends_with('/') {
+            if !anc.path().starts_with(p) {
+                return false;
+            }
+        } else if anc.path() != p {
+            return false;
+        }
+    }
+
+    true
+}
+
 /// Enforce `X-Frame-Options` and CSP `frame-ancestors` against EVERY ancestor
 /// in the browsing-context chain (prevents nested-iframe `evil -> bank -> bank`
 /// clickjacking bypasses).
@@ -8334,28 +8503,9 @@ fn iframe_framing_allowed(
             saw_frame_ancestors = true;
             let sources: Vec<&str> = parts.collect();
             let ancestor_matches = |anc: &url::Url| -> bool {
-                sources.iter().any(|src| {
-                    let s = src.trim();
-                    if s.eq_ignore_ascii_case("'none'") {
-                        false
-                    } else if s == "*" {
-                        matches!(anc.scheme(), "http" | "https")
-                    } else if s.eq_ignore_ascii_case("'self'") {
-                        anc.origin() == frame_url.origin()
-                    } else if s.ends_with(':') {
-                        format!("{}:", anc.scheme()).eq_ignore_ascii_case(s)
-                    } else if let Ok(src_url) = url::Url::parse(s) {
-                        anc.origin() == src_url.origin()
-                    } else if let Some(host_pat) = s.strip_prefix("*.") {
-                        anc.host_str().is_some_and(|h| {
-                            let hl = h.to_ascii_lowercase();
-                            let pl = host_pat.to_ascii_lowercase();
-                            hl == pl || hl.ends_with(&format!(".{pl}"))
-                        })
-                    } else {
-                        anc.host_str().is_some_and(|h| h.eq_ignore_ascii_case(s))
-                    }
-                })
+                sources
+                    .iter()
+                    .any(|src| csp_frame_ancestor_matches(src, anc, frame_url))
             };
             let allowed = !ancestors.is_empty() && ancestors.iter().all(ancestor_matches);
             if !allowed {
@@ -8551,9 +8701,12 @@ fn build_iframe_document(
     ancestor_urls: &[String],
     html: &str,
     iframe_size: (u32, u32),
+    parent_scope: u64,
+    iframe_flid: u32,
     depth: u8,
     allow_scripts: bool,
     allow_same_origin: bool,
+    no_referrer: bool,
 ) -> HtmlDocument {
     use zipp_dom::traits_src::shell::Viewport;
 
@@ -8566,6 +8719,15 @@ fn build_iframe_document(
     let _iframe_guard = devtools::IframeScope::enter();
     let saved_import_map = IMPORT_MAP.with(|m| m.borrow().clone());
 
+    let child_scope = async_fetch::new_scope();
+    let referrer = ancestor_urls
+        .last()
+        .and_then(|p| url::Url::parse(p).ok())
+        .zip(url::Url::parse(iframe_url).ok())
+        .and_then(|(from, to)| compute_referer(&from, &to, no_referrer))
+        .unwrap_or_default();
+    frame_bus::register_child(parent_scope, iframe_flid, child_scope, origin_url, referrer);
+
     devtools::record_script(
         devtools::ScriptKind::Iframe,
         iframe_url,
@@ -8574,7 +8736,7 @@ fn build_iframe_document(
     );
 
     let (rendered, event_map_json, js_state) = if allow_scripts && has_script_tag(html) {
-        match run_zipp_js(html, iframe_url, iframe_size) {
+        match run_zipp_js_with_scope(html, iframe_url, iframe_size, Some(child_scope)) {
             Some((r, emap, state)) => (r, Some(emap), Some(state)),
             None => (html.to_string(), None, None),
         }
@@ -8618,8 +8780,7 @@ fn build_iframe_document(
     };
 
     let mut sub_doc = HtmlDocument::from_html(&out, config);
-    let iframe_scope = async_fetch::peek_last_scope();
-    apply_canvas_frames_for(&mut sub_doc, iframe_scope);
+    apply_canvas_frames_for(&mut sub_doc, child_scope);
 
     let emap_json = event_map_json.unwrap_or_else(|| "{}".to_string());
     let flid_map = event_bridge::build_flid_map(sub_doc.as_ref());
@@ -8628,12 +8789,13 @@ fn build_iframe_document(
         &emap_json,
         js_state,
         origin_url,
+        child_scope,
         depth + 1,
     );
     sub_doc.set_event_handler(Box::new(bridge));
     let mut child_ancestors = ancestor_urls.to_vec();
     child_ancestors.push(iframe_url.to_string());
-    sync_iframes_with_ancestors(sub_doc.as_mut(), &child_ancestors, depth + 1);
+    sync_iframes_with_ancestors(sub_doc.as_mut(), &child_ancestors, child_scope, depth + 1);
     sub_doc.as_mut().resolve(0.0);
     sub_doc
 }
@@ -8644,7 +8806,12 @@ fn build_iframe_document(
 /// `run_tasks`): already-mounted iframes whose `src`/`srcdoc` matches are
 /// skipped in O(1), while newly-added or `src`-changed iframes (e.g. clicking
 /// "Reset" on a live sandbox demo) are fetched and mounted immediately.
-pub(crate) fn sync_iframes(doc: &mut BaseDocument, parent_url: &str, depth: u8) -> bool {
+pub(crate) fn sync_iframes(
+    doc: &mut BaseDocument,
+    parent_url: &str,
+    parent_scope: u64,
+    depth: u8,
+) -> bool {
     let mut ancestors = Vec::with_capacity(2);
     if depth > 0 {
         let top = CURRENT_URL
@@ -8656,12 +8823,13 @@ pub(crate) fn sync_iframes(doc: &mut BaseDocument, parent_url: &str, depth: u8) 
         }
     }
     ancestors.push(parent_url.to_string());
-    sync_iframes_with_ancestors(doc, &ancestors, depth)
+    sync_iframes_with_ancestors(doc, &ancestors, parent_scope, depth)
 }
 
 pub(crate) fn sync_iframes_with_ancestors(
     doc: &mut BaseDocument,
     ancestor_urls: &[String],
+    parent_scope: u64,
     depth: u8,
 ) -> bool {
     const MAX_IFRAME_DEPTH: u8 = 2;
@@ -8778,6 +8946,12 @@ pub(crate) fn sync_iframes_with_ancestors(
             },
         };
 
+        let flid_attr = zipp_dom::LocalName::from("data-flid");
+        let iframe_flid = el
+            .attr(flid_attr)
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+
         // Pass post-redirect `final_iframe_url` so redirected iframes NEVER inherit
         // the pre-redirect origin (prevents open-redirect UXSS / origin spoofing).
         let sub_doc = build_iframe_document(
@@ -8786,9 +8960,12 @@ pub(crate) fn sync_iframes_with_ancestors(
             ancestor_urls,
             &html,
             (iframe_w, iframe_h),
+            parent_scope,
+            iframe_flid,
             depth,
             allow_scripts,
             allow_same_origin,
+            no_referrer,
         );
         if let Some(el_mut) = doc.get_node_mut(iframe_id).and_then(|n| n.element_data_mut()) {
             el_mut.attrs.set(
@@ -8801,6 +8978,9 @@ pub(crate) fn sync_iframes_with_ancestors(
             );
         }
         doc.set_sub_document(iframe_id, Box::new(sub_doc));
+        if iframe_flid != 0 {
+            frame_bus::queue_iframe_load(parent_scope, iframe_flid);
+        }
         mounted_any = true;
     }
 
@@ -10529,6 +10709,23 @@ mod tests {
         assert!(iframe_framing_allowed(&h_csp, &frame_u, std::slice::from_ref(&same_p)).is_ok());
         assert!(iframe_framing_allowed(&h_csp, &frame_u, std::slice::from_ref(&evil_p)).is_err());
         assert!(iframe_framing_allowed(&h_csp, &frame_u, &[evil_p.clone(), same_p.clone()]).is_err());
+
+        // Wildcard scheme+subdomain CSP3 `frame-ancestors https://*.yahoo.com`
+        let mut h_wild = reqwest::header::HeaderMap::new();
+        h_wild.insert(
+            "content-security-policy",
+            reqwest::header::HeaderValue::from_static("frame-ancestors https://*.yahoo.com https://*.ouryahoo.com"),
+        );
+        let yahoo_www = url::Url::parse("https://www.yahoo.com/games/play/circuits/").unwrap();
+        let yahoo_sub = url::Url::parse("https://au.games.yahoo.com/").unwrap();
+        let yahoo_http = url::Url::parse("http://www.yahoo.com/").unwrap();
+        let yahoo_lookalike = url::Url::parse("https://evilyahoo.com/").unwrap();
+        let yahoo_apex = url::Url::parse("https://yahoo.com/").unwrap();
+        assert!(iframe_framing_allowed(&h_wild, &frame_u, std::slice::from_ref(&yahoo_www)).is_ok());
+        assert!(iframe_framing_allowed(&h_wild, &frame_u, std::slice::from_ref(&yahoo_sub)).is_ok());
+        assert!(iframe_framing_allowed(&h_wild, &frame_u, std::slice::from_ref(&yahoo_http)).is_err());
+        assert!(iframe_framing_allowed(&h_wild, &frame_u, std::slice::from_ref(&yahoo_lookalike)).is_err());
+        assert!(iframe_framing_allowed(&h_wild, &frame_u, std::slice::from_ref(&yahoo_apex)).is_err());
 
         let _ = fetch(&format!("{base}/done"));
         let _ = handle.join();

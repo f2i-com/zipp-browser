@@ -700,23 +700,50 @@ fn reparent_out_of_flow_children(
     let mut seen_inflow = false;
 
     for child_id in children {
+        // If a previous sibling's subtree already re-adopted `child_id` into
+        // `out_children` during this pass (e.g. after a partial rebuild of its
+        // DOM parent), skip the stale duplicate entry.
+        if out_children.contains(&child_id) {
+            continue;
+        }
+
         // Depth first: anything the child could not contain surfaces here.
         let (from_child_abs, from_child_fixed) =
             reparent_out_of_flow_children(doc, child_id, root_element_id);
 
-        let child_pos = doc.nodes[child_id]
+        let (child_pos, child_is_lifted) = doc.nodes[child_id]
             .primary_styles()
-            .map(|s| s.clone_position())
-            .unwrap_or(Position::Static);
+            .map(|s| {
+                let pos = s.clone_position();
+                let eff = s.get_effects();
+                let box_s = s.get_box();
+                let lifted = !matches!(pos, Position::Static)
+                    || crate::stylo_to_kurbo::has_2d_transform(box_s)
+                    || eff.opacity < 1.0
+                    || !eff.filter.0.is_empty()
+                    || !eff.backdrop_filter.0.is_empty()
+                    || eff.mix_blend_mode != style::computed_values::mix_blend_mode::T::Normal
+                    || box_s.isolation == style::computed_values::isolation::T::Isolate;
+                (pos, lifted)
+            })
+            .unwrap_or((Position::Static, false));
 
-        // Adopt escaping out-of-flow descendants that appeared before any
-        // in-flow content of `child_id` right BEFORE `child_id` so Taffy
-        // computes their `top: auto` static position at `child_id`'s top edge.
+        // Only place escaping out-of-flow descendants BEFORE `child_id` (so
+        // Taffy computes their `top: auto` static position at `child_id`'s top
+        // edge) when `child_id` is an un-lifted in-flow static box (bucket 0).
+        // When `child_id` is itself positioned or lifted (e.g. a `position: fixed`
+        // `#root` wrapping a nested `position: fixed` `.canvas-container`), its
+        // descendants MUST always follow `child_id` so the ancestor never paints
+        // over its own descendants.
+        let allow_before = !child_is_lifted;
+
         let mut after_abs = Vec::new();
+        let mut defer_escaping_abs = Vec::new();
         if is_abs_containing_block {
             for esc in from_child_abs {
+                out_children.retain(|&id| id != esc.id);
                 doc.nodes[esc.id].layout_parent.set(Some(node_id));
-                if esc.before_inflow {
+                if allow_before && esc.before_inflow {
                     out_children.push(esc.id);
                 } else {
                     after_abs.push(esc.id);
@@ -724,18 +751,25 @@ fn reparent_out_of_flow_children(
             }
         } else {
             for esc in from_child_abs {
-                escaping_abs.push(EscapingBox {
+                let item = EscapingBox {
                     id: esc.id,
-                    before_inflow: !seen_inflow && esc.before_inflow,
-                });
+                    before_inflow: allow_before && !seen_inflow && esc.before_inflow,
+                };
+                if allow_before {
+                    escaping_abs.push(item);
+                } else {
+                    defer_escaping_abs.push(item);
+                }
             }
         }
 
         let mut after_fixed = Vec::new();
+        let mut defer_escaping_fixed = Vec::new();
         if is_fixed_containing_block {
             for esc in from_child_fixed {
+                out_children.retain(|&id| id != esc.id);
                 doc.nodes[esc.id].layout_parent.set(Some(node_id));
-                if esc.before_inflow {
+                if allow_before && esc.before_inflow {
                     out_children.push(esc.id);
                 } else {
                     after_fixed.push(esc.id);
@@ -743,10 +777,15 @@ fn reparent_out_of_flow_children(
             }
         } else {
             for esc in from_child_fixed {
-                escaping_fixed.push(EscapingBox {
+                let item = EscapingBox {
                     id: esc.id,
-                    before_inflow: !seen_inflow && esc.before_inflow,
-                });
+                    before_inflow: allow_before && !seen_inflow && esc.before_inflow,
+                };
+                if allow_before {
+                    escaping_fixed.push(item);
+                } else {
+                    defer_escaping_fixed.push(item);
+                }
             }
         }
 
@@ -779,6 +818,8 @@ fn reparent_out_of_flow_children(
             }
         }
 
+        escaping_abs.extend(defer_escaping_abs);
+        escaping_fixed.extend(defer_escaping_fixed);
         out_children.extend(after_abs);
         out_children.extend(after_fixed);
     }

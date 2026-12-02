@@ -2228,4 +2228,58 @@ mod tests {
             "open <details open> must show .menu-panel, got {open_display:?}"
         );
     }
+
+    #[test]
+    fn nested_fixed_descendant_paints_after_fixed_ancestor_without_duplicates() {
+        let html = r#"<!doctype html><html><head><style>
+            #root { position: fixed; top: 0; left: 0; width: 100vw; height: 100vh; background: #f5f7fa; }
+            .wrap { position: relative; width: 100%; height: 100%; }
+            .screen { position: absolute; inset: 0; }
+            .screen.hidden { opacity: 0; }
+            .canvas-container { position: fixed; top: 0; left: 0; width: 100vw; height: 100vh; }
+        </style></head><body>
+            <div id="root">
+                <div class="wrap">
+                    <div id="app" class="screen hidden">
+                        <div id="canvas-wrap" class="canvas-container"></div>
+                    </div>
+                </div>
+            </div>
+        </body></html>"#;
+        let mut doc = HtmlDocument::from_html(html, DocumentConfig::default());
+        doc.set_viewport(Viewport::new(960, 615, 1.0, Default::default()));
+        doc.resolve(0.0);
+
+        let root_el = doc.root_element().id;
+        let root_div = doc.get_element_by_id("root").expect("#root");
+        let canvas_wrap = doc.get_element_by_id("canvas-wrap").expect("#canvas-wrap");
+        let app_div = doc.get_element_by_id("app").expect("#app");
+
+        let assert_order = |doc: &HtmlDocument, label: &str| {
+            let paint = doc.nodes[root_el]
+                .paint_children
+                .borrow()
+                .clone()
+                .expect("html paint_children");
+            let root_pos = paint.iter().position(|&id| id == root_div).expect("root in paint_children");
+            let canvas_pos = paint.iter().position(|&id| id == canvas_wrap).expect("canvas-wrap in paint_children");
+            let canvas_count = paint.iter().filter(|&&id| id == canvas_wrap).count();
+            assert_eq!(canvas_count, 1, "{label}: nested fixed child must not be duplicated ({paint:?})");
+            assert!(
+                root_pos < canvas_pos,
+                "{label}: fixed ancestor (#root @ {root_pos}) must paint before nested fixed descendant (.canvas-container @ {canvas_pos}): {paint:?}"
+            );
+        };
+
+        assert_order(&doc, "initial");
+
+        // Trigger an incremental rebuild on the intermediate wrapper (like React switching screen opacity).
+        doc.mutate().set_attribute(
+            app_div,
+            markup5ever::QualName::new(None, markup5ever::ns!(), markup5ever::local_name!("class")),
+            "screen",
+        );
+        doc.resolve(1.0);
+        assert_order(&doc, "after incremental class update");
+    }
 }

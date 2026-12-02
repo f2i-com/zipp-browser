@@ -54,6 +54,49 @@ if (typeof Object.defineProperties === "undefined") {
         return obj;
     };
 }
+// Work around zipp-vm stopping property lookup on a function's `[[Prototype]]`
+// at native constructors (e.g. `Object.setPrototypeOf(Sub, Map)` hiding
+// `Function.prototype.call/apply/bind`, which Closure Compiler / GPT rely on).
+// Becomes a no-op automatically once the VM walks past native functions.
+(function () {
+    function __patchFnProtoChain(target, proto) {
+        if (
+            typeof target === "function"
+            && typeof proto === "function"
+            && typeof target.call !== "function"
+            && (typeof Object.isExtensible !== "function" || Object.isExtensible(target))
+        ) {
+            var fp = Function.prototype;
+            var fns = ["call", "apply", "bind", "toString"];
+            for (var i = 0; i < fns.length; i++) {
+                var k = fns[i];
+                if (typeof target[k] !== "function" && typeof fp[k] === "function") {
+                    try {
+                        Object.defineProperty(target, k, {
+                            value: fp[k], writable: true, enumerable: false, configurable: true
+                        });
+                    } catch (e) {}
+                }
+            }
+        }
+    }
+    if (typeof Object.setPrototypeOf === "function") {
+        var __origSetProto = Object.setPrototypeOf;
+        Object.setPrototypeOf = function (target, proto) {
+            var res = __origSetProto.call(Object, target, proto);
+            __patchFnProtoChain(target, proto);
+            return res;
+        };
+    }
+    if (typeof Reflect !== "undefined" && typeof Reflect.setPrototypeOf === "function") {
+        var __origReflectSetProto = Reflect.setPrototypeOf;
+        Reflect.setPrototypeOf = function (target, proto) {
+            var ok = __origReflectSetProto.call(Reflect, target, proto);
+            if (ok) __patchFnProtoChain(target, proto);
+            return ok;
+        };
+    }
+})();
 if (typeof Object.assign === "undefined") {
     Object.assign = function(target) {
         for (var i = 1; i < arguments.length; i++) {
@@ -728,9 +771,27 @@ function __maybeRunDynamicScript(node) {
     if (!__zippSeeded || !node || node.nodeType !== 1 || node.tagName !== "SCRIPT") return;
     if (!node.isConnected || node._zippExecuted) return;
     var typeAttr = node.getAttribute("type");
-    if (!__isClassicJsMime(typeAttr)) return;
+    var isModule = String(typeAttr || "").trim().toLowerCase() === "module";
+    if (!isModule && !__isClassicJsMime(typeAttr)) return;
     node._zippExecuted = true;
     var src = node.getAttribute("src");
+    if (isModule) {
+        if (!src) return;
+        var modUrl = __zippAbsoluteUrl(src);
+        __zippMicrotask(function () {
+            if (typeof __zippImportModule !== "function") {
+                try { node.dispatchEvent(new Event("error")); } catch (e) {}
+                return;
+            }
+            __zippImportModule(modUrl).then(function () {
+                try { node.dispatchEvent(new Event("load")); } catch (e) {}
+            }).catch(function (e) {
+                console.error("Uncaught (in dynamic module " + modUrl + ") " + ((e && (e.stack || e.message)) || e));
+                try { node.dispatchEvent(new Event("error")); } catch (e2) {}
+            });
+        });
+        return;
+    }
     if (src) {
         var url = __zippAbsoluteUrl(src);
         __zippMicrotask(function () {
@@ -945,10 +1006,37 @@ function __collectionNamedItem(name) {
     }
     return null;
 }
+function NodeList() {}
+NodeList.prototype = Object.create(Array.prototype);
+NodeList.prototype.constructor = NodeList;
+NodeList.prototype.item = __collectionItem;
+NodeList.prototype.forEach = Array.prototype.forEach;
+NodeList.prototype.entries = Array.prototype.entries;
+NodeList.prototype.keys = Array.prototype.keys;
+NodeList.prototype.values = Array.prototype.values;
+if (typeof Symbol !== "undefined" && Symbol.toStringTag) {
+    Object.defineProperty(NodeList.prototype, Symbol.toStringTag, { value: "NodeList", configurable: true });
+}
+function HTMLCollection() {}
+HTMLCollection.prototype = Object.create(Array.prototype);
+HTMLCollection.prototype.constructor = HTMLCollection;
+HTMLCollection.prototype.item = __collectionItem;
+HTMLCollection.prototype.namedItem = __collectionNamedItem;
+if (typeof Symbol !== "undefined" && Symbol.toStringTag) {
+    Object.defineProperty(HTMLCollection.prototype, Symbol.toStringTag, { value: "HTMLCollection", configurable: true });
+}
+function __asNodeList(arr) {
+    try { Object.setPrototypeOf(arr, NodeList.prototype); } catch (e) {
+        if (!arr.item) Object.defineProperty(arr, "item", { value: __collectionItem, configurable: true, writable: true });
+    }
+    return arr;
+}
 function __asCollection(arr) {
-    if (!arr.item) {
-        Object.defineProperty(arr, "item", { value: __collectionItem, configurable: true, writable: true });
-        Object.defineProperty(arr, "namedItem", { value: __collectionNamedItem, configurable: true, writable: true });
+    try { Object.setPrototypeOf(arr, HTMLCollection.prototype); } catch (e) {
+        if (!arr.item) {
+            Object.defineProperty(arr, "item", { value: __collectionItem, configurable: true, writable: true });
+            Object.defineProperty(arr, "namedItem", { value: __collectionNamedItem, configurable: true, writable: true });
+        }
     }
     return arr;
 }
@@ -968,7 +1056,7 @@ var DOMNode = class DOMNode extends EventTarget {
         if (nodeType === 1) { __nodesById[this.__zid] = this; __nodeCount++; }
         this.nodeType = nodeType;
         this.nodeName = nodeName || "";
-        this._childNodes = __asCollection([]);
+        this._childNodes = [];
         this._parentNode = null;
         this._prevSibling = null;
         this._nextSibling = null;
@@ -984,7 +1072,14 @@ var DOMNode = class DOMNode extends EventTarget {
         }
         return -1;
     }
-    get childNodes() { return this._childNodes; }
+    get childNodes() {
+        var kids = this._childNodes;
+        if (!kids._isNL) {
+            __asNodeList(kids);
+            Object.defineProperty(kids, "_isNL", { value: true, enumerable: false, configurable: true });
+        }
+        return kids;
+    }
     get parentNode() { return this._parentNode; }
     get textContent() {
         var t = "", kids = this._childNodes;
@@ -1270,30 +1365,44 @@ function __attrNames(map) {
     if (map.__el) return __elAttrNames(map.__el);
     return Object.keys(map);
 }
+function Attr() {}
+Attr.prototype = Object.create(DOMNode.prototype);
+Attr.prototype.constructor = Attr;
+if (typeof Symbol !== "undefined" && Symbol.toStringTag) {
+    Object.defineProperty(Attr.prototype, Symbol.toStringTag, { value: "Attr", configurable: true });
+}
+function __attrGetValue() {
+    if (this && this.ownerElement) {
+        var cur = __rawGetAttribute(this.ownerElement, this.name);
+        if (cur !== null) { this._cachedVal = cur; return cur; }
+    }
+    return this && this._cachedVal != null ? this._cachedVal : "";
+}
+function __attrSetValue(v) {
+    v = String(v);
+    if (!this) return;
+    this._cachedVal = v;
+    if (this.ownerElement) this.ownerElement.setAttribute(this.name, v);
+    else if (this._rawMap && !this._rawMap.__el) this._rawMap[this.name] = v;
+}
+Object.defineProperty(Attr.prototype, "value", { configurable: true, enumerable: true, get: __attrGetValue, set: __attrSetValue });
+Object.defineProperty(Attr.prototype, "nodeValue", { configurable: true, enumerable: true, get: __attrGetValue, set: __attrSetValue });
+Object.defineProperty(Attr.prototype, "textContent", { configurable: true, enumerable: true, get: __attrGetValue, set: __attrSetValue });
+
 function __attrNode(map, name) {
     var el = map && map.__el;
     var cached = el ? __rawGetAttribute(el, name) : (map && name in map ? map[name] : "");
-    var node = {
-        name: name, localName: name, nodeName: name,
-        namespaceURI: null, prefix: null, ownerElement: el || null,
-        specified: true, nodeType: 2
-    };
-    var getV = function () {
-        if (node.ownerElement) {
-            var cur = __rawGetAttribute(node.ownerElement, name);
-            if (cur !== null) { cached = cur; return cur; }
-        }
-        return cached == null ? "" : cached;
-    };
-    var setV = function (v) {
-        v = String(v);
-        cached = v;
-        if (node.ownerElement) node.ownerElement.setAttribute(name, v);
-        else if (map && !el) map[name] = v;
-    };
-    Object.defineProperty(node, "value", { configurable: true, enumerable: true, get: getV, set: setV });
-    Object.defineProperty(node, "nodeValue", { configurable: true, enumerable: true, get: getV, set: setV });
-    Object.defineProperty(node, "textContent", { configurable: true, enumerable: true, get: getV, set: setV });
+    var node = Object.create(Attr.prototype);
+    node.name = name;
+    node.localName = name;
+    node.nodeName = name;
+    node.namespaceURI = null;
+    node.prefix = null;
+    node.ownerElement = el || null;
+    node.specified = true;
+    node.nodeType = 2;
+    Object.defineProperty(node, "_cachedVal", { value: cached == null ? "" : cached, writable: true, enumerable: false, configurable: true });
+    Object.defineProperty(node, "_rawMap", { value: map || null, writable: true, enumerable: false, configurable: true });
     return node;
 }
 var __attrMapProto = Object.create(Object.prototype, {
@@ -1322,6 +1431,12 @@ var __attrMapProto = Object.create(Object.prototype, {
     } },
     setNamedItemNS: { value: function (a) { return this.setNamedItem(a); } },
 });
+function NamedNodeMap() {}
+NamedNodeMap.prototype = __attrMapProto;
+Object.defineProperty(__attrMapProto, "constructor", { value: NamedNodeMap, writable: true, configurable: true, enumerable: false });
+if (typeof Symbol !== "undefined" && Symbol.toStringTag) {
+    Object.defineProperty(__attrMapProto, Symbol.toStringTag, { value: "NamedNodeMap", configurable: true });
+}
 Object.defineProperty(__attrMapProto, Symbol.iterator, {
     value: function () { var self = this; return __elAttrNames(this.__el).map(function (n) { return __attrNode(self, n); })[Symbol.iterator](); }
 });
@@ -2149,39 +2264,46 @@ Object.keys(DOMNode).forEach(function (k) { if (/_NODE$|^DOCUMENT_POSITION_/.tes
 // `'oninput' in document` whether the input event exists, took this for a
 // browser without one and ran old Internet Explorer's code (`attachEvent`)
 // instead, so typing into a React form changed nothing.
-("abort animationend animationiteration animationstart auxclick beforeinput blur cancel canplay " +
+var __globalEventHandlerTypes = ("abort animationend animationiteration animationstart auxclick beforeinput blur cancel canplay " +
  "canplaythrough change click close contextmenu copy cut dblclick drag dragend dragenter dragleave " +
  "dragover dragstart drop ended error focus focusin focusout fullscreenchange gotpointercapture input invalid keydown " +
  "keypress keyup load loadeddata loadedmetadata lostpointercapture mousedown mouseenter mouseleave mousemove mouseout " +
  "mouseover mouseup paste pause play playing pointercancel pointerdown pointerenter pointerleave pointerlockchange " +
  "pointerlockerror pointermove pointerout pointerover pointerup readystatechange reset resize scroll select " +
  "selectionchange selectstart submit timeupdate toggle touchcancel touchend touchmove touchstart " +
- "transitionend visibilitychange volumechange wheel").split(" ").forEach(function (type) {
-    var key = "__on" + type;
-    Object.defineProperty(DOMNode.prototype, "on" + type, {
-        configurable: true,
-        get: function () { var h = this[key]; return h ? h.fn : null; },
-        set: function (fn) {
-            var old = this[key];
-            if (old) {
-                this.removeEventListener(type, old.listener);
-                this[key] = null;
-                if (this._onHandlers) delete this._onHandlers[type];
-            }
-            if (typeof fn !== "function") return;
-            var node = this;
-            var entry = { fn: fn, listener: function (ev) {
-                var r = entry.fn.call(node, ev);
-                if (r === false && ev && typeof ev.preventDefault === "function") ev.preventDefault();
-                return r;
-            } };
-            Object.defineProperty(this, key, { value: entry, writable: true, configurable: true, enumerable: false });
-            if (!this._onHandlers) this._onHandlers = Object.create(null);
-            this._onHandlers[type] = entry;
-            this.addEventListener(type, entry.listener);
-        }
-    });
-});
+ "transitionend visibilitychange volumechange wheel").split(" ");
+function __defineEventHandlers(proto) {
+    for (var i = 0; i < __globalEventHandlerTypes.length; i++) {
+        (function (type) {
+            var key = "__on" + type;
+            Object.defineProperty(proto, "on" + type, {
+                configurable: true,
+                enumerable: true,
+                get: function () { var h = this[key]; return h ? h.fn : null; },
+                set: function (fn) {
+                    var old = this[key];
+                    if (old) {
+                        this.removeEventListener(type, old.listener);
+                        this[key] = null;
+                        if (this._onHandlers) delete this._onHandlers[type];
+                    }
+                    if (typeof fn !== "function") return;
+                    var node = this;
+                    var entry = { fn: fn, listener: function (ev) {
+                        var r = entry.fn.call(node, ev);
+                        if (r === false && ev && typeof ev.preventDefault === "function") ev.preventDefault();
+                        return r;
+                    } };
+                    Object.defineProperty(this, key, { value: entry, writable: true, configurable: true, enumerable: false });
+                    if (!this._onHandlers) this._onHandlers = Object.create(null);
+                    this._onHandlers[type] = entry;
+                    this.addEventListener(type, entry.listener);
+                }
+            });
+        })(__globalEventHandlerTypes[i]);
+    }
+}
+__defineEventHandlers(DOMNode.prototype);
 
 // Element subclasses that libraries name in `instanceof` checks. They need to
 // exist as CONSTRUCTORS even though nothing here ever constructs one: React
@@ -2233,6 +2355,10 @@ var HTMLElement = class HTMLElement extends Element {
         this.dispatchEvent(ev);
     }
 };
+// Per HTML Living Standard, GlobalEventHandlers (`onerror`, `onload`, `onclick`, ...)
+// also live directly on `HTMLElement.prototype` (so `Object.getOwnPropertyDescriptor(
+// HTMLElement.prototype, "onerror")` returns a real getter/setter descriptor).
+__defineEventHandlers(HTMLElement.prototype);
 var HTMLAnchorElement = class HTMLAnchorElement extends HTMLElement {};
 var HTMLAreaElement = class HTMLAreaElement extends HTMLElement {};
 var TimeRanges = class TimeRanges {
@@ -2423,35 +2549,160 @@ var HTMLHRElement = class HTMLHRElement extends HTMLElement {};
 var HTMLHeadElement = class HTMLHeadElement extends HTMLElement {};
 var HTMLHeadingElement = class HTMLHeadingElement extends HTMLElement {};
 var HTMLHtmlElement = class HTMLHtmlElement extends HTMLElement {};
+function __zippPostEncode(data) {
+    try {
+        var c = (typeof window !== "undefined" && window.__zippClone) || (typeof globalThis !== "undefined" && globalThis.__zippClone);
+        if (c && typeof c.encode === "function") return "z:" + c.encode(data);
+    } catch (e) {}
+    try { return "j:" + JSON.stringify(data === undefined ? null : data); } catch (e2) { return "j:null"; }
+}
+function __zippPostDecode(raw) {
+    if (typeof raw !== "string") return raw;
+    if (raw.indexOf("z:") === 0) {
+        try {
+            var c = (typeof window !== "undefined" && window.__zippClone) || (typeof globalThis !== "undefined" && globalThis.__zippClone);
+            if (c && typeof c.decode === "function") return c.decode(raw.slice(2));
+        } catch (e) {}
+    }
+    var body = raw.indexOf("j:") === 0 ? raw.slice(2) : raw;
+    try { return JSON.parse(body); } catch (e2) { return body; }
+}
+function __zippNormalizeTargetOrigin(arg) {
+    if (arg && typeof arg === "object") {
+        if (arg.targetOrigin == null) return "/";
+        return String(arg.targetOrigin);
+    }
+    if (arg == null) return "*";
+    return String(arg);
+}
+function __zippOriginMatchesSelf(targetOrigin) {
+    var t = String(targetOrigin == null ? "*" : targetOrigin).trim();
+    if (t === "*" || t === "/") return true;
+    if (typeof loc === "undefined" || loc.origin === "null") return false;
+    if (t === loc.origin) return true;
+    try { return new URL(t).origin === loc.origin; } catch (e) { return false; }
+}
+function __zippMakeRemoteWindowProxy(targetKey) {
+    var proxy = {
+        get closed() { return false; },
+        get length() { return 0; },
+        postMessage: function (data, targetOrigin) {
+            var origin = __zippNormalizeTargetOrigin(targetOrigin);
+            if (typeof __zippHostCall === "function") {
+                try {
+                    __zippHostCall("frame_post_message", targetKey, origin, __zippPostEncode(data), "1");
+                } catch (e) {}
+            }
+        },
+        focus: function () {},
+        blur: function () {},
+        close: function () {}
+    };
+    proxy.window = proxy;
+    proxy.self = proxy;
+    proxy.frames = proxy;
+    proxy.parent = proxy;
+    proxy.top = proxy;
+    return proxy;
+}
 var HTMLIFrameElement = class HTMLIFrameElement extends HTMLElement {
-    _ensureContentDoc() {
-        if (!this.isConnected) return null;
+    _isBlankOrLocal() {
         var src = (this.getAttribute("src") || "").trim();
         var srcdoc = this.getAttribute("srcdoc");
-        var isBlankOrLocal = !src || src === "about:blank" || src.toLowerCase().indexOf("javascript:") === 0 || srcdoc !== null;
-        if (!isBlankOrLocal) return null;
-        if (!this._contentDocument && typeof __createDetachedDocument === "function") {
+        return !src || src === "about:blank" || src.toLowerCase().indexOf("javascript:") === 0 || srcdoc !== null;
+    }
+    _expectsSubdoc() {
+        var src = (this.getAttribute("src") || "").trim();
+        var srcdoc = this.getAttribute("srcdoc");
+        if (srcdoc !== null) return true;
+        return !!src && src !== "about:blank" && src.toLowerCase().indexOf("javascript:") !== 0;
+    }
+    _ensureContentWindow() {
+        if (!this.isConnected) return null;
+        var self = this;
+        var isLocal = this._isBlankOrLocal();
+        if (isLocal && !this._contentDocument && typeof __createDetachedDocument === "function") {
             var d = __createDetachedDocument("text/html", true);
+            var srcdoc = this.getAttribute("srcdoc");
             if (srcdoc) {
                 try { d.body.innerHTML = String(srcdoc); } catch (e) {}
             }
-            var frameWin = Object.create(window);
+            this._contentDocument = d;
+        }
+        if (!this._contentWindow) {
+            var frameWin = isLocal ? Object.create(window) : {};
             try {
-                Object.defineProperty(frameWin, "document", { value: d, configurable: true, enumerable: true });
-                Object.defineProperty(frameWin, "parent", { value: window, configurable: true, enumerable: true });
-                Object.defineProperty(frameWin, "top", { value: window.top || window, configurable: true, enumerable: true });
-                Object.defineProperty(frameWin, "frameElement", { value: this, configurable: true, enumerable: true });
+                Object.defineProperty(frameWin, "document", {
+                    get: function () { return self.contentDocument; },
+                    configurable: true, enumerable: true
+                });
+                Object.defineProperty(frameWin, "closed", {
+                    get: function () { return !self.isConnected; },
+                    configurable: true, enumerable: true
+                });
+                Object.defineProperty(frameWin, "parent", {
+                    get: function () { return window; },
+                    configurable: true, enumerable: true
+                });
+                Object.defineProperty(frameWin, "top", {
+                    get: function () { return window.top || window; },
+                    configurable: true, enumerable: true
+                });
+                Object.defineProperty(frameWin, "frameElement", {
+                    get: function () { return self._isBlankOrLocal() ? self : null; },
+                    configurable: true, enumerable: true
+                });
                 Object.defineProperty(frameWin, "self", { value: frameWin, configurable: true, enumerable: true });
                 Object.defineProperty(frameWin, "window", { value: frameWin, configurable: true, enumerable: true });
+                Object.defineProperty(frameWin, "frames", { value: frameWin, configurable: true, enumerable: true });
+                Object.defineProperty(frameWin, "length", { value: 0, configurable: true, enumerable: true });
+                Object.defineProperty(frameWin, "focus", { value: function () {}, configurable: true, enumerable: true });
+                Object.defineProperty(frameWin, "blur", { value: function () {}, configurable: true, enumerable: true });
+                Object.defineProperty(frameWin, "close", { value: function () {}, configurable: true, enumerable: true });
+                Object.defineProperty(frameWin, "postMessage", {
+                    value: function (data, targetOrigin) {
+                        var origin = __zippNormalizeTargetOrigin(targetOrigin);
+                        var expect = self._expectsSubdoc() ? "1" : "0";
+                        if (typeof __zippHostCall === "function") {
+                            try {
+                                var handled = __zippHostCall(
+                                    "frame_post_message",
+                                    "child:" + String(self.__zid),
+                                    origin,
+                                    __zippPostEncode(data),
+                                    expect
+                                );
+                                if (handled === "1") return;
+                            } catch (e) {}
+                        }
+                        if (!self._isBlankOrLocal()) return;
+                        if (!__zippOriginMatchesSelf(origin)) return;
+                        var cloned = __zippPostDecode(__zippPostEncode(data));
+                        setTimeout(function () {
+                            var ev = new MessageEvent("message", { data: cloned, origin: loc.origin, source: window });
+                            if (typeof frameWin.dispatchEvent === "function") {
+                                frameWin.dispatchEvent(ev);
+                            } else {
+                                window.dispatchEvent(ev);
+                            }
+                        }, 0);
+                    },
+                    configurable: true, enumerable: true
+                });
             } catch (e) {}
-            d.defaultView = frameWin;
-            this._contentDocument = d;
             this._contentWindow = frameWin;
         }
+        if (this._contentDocument && !this._contentDocument.defaultView) {
+            this._contentDocument.defaultView = this._contentWindow;
+        }
+        return this._contentWindow;
+    }
+    get contentDocument() {
+        if (!this.isConnected || !this._isBlankOrLocal()) return null;
+        this._ensureContentWindow();
         return this._contentDocument || null;
     }
-    get contentDocument() { return this._ensureContentDoc(); }
-    get contentWindow() { this._ensureContentDoc(); return this._contentWindow || null; }
+    get contentWindow() { return this._ensureContentWindow(); }
 };
 var HTMLImageElement = class HTMLImageElement extends HTMLElement {};
 var HTMLInputElement = class HTMLInputElement extends HTMLElement {};
@@ -5297,13 +5548,7 @@ function _qs(root, sel, all) {
     }
     w(root);
     if (!all) return r[0] || null;
-    // NodeList-like: add forEach, item, entries, keys, values
-    r.forEach = r.forEach || Array.prototype.forEach;
-    r.item = function(i) { return r[i]||null; };
-    r.entries = function() { return Array.prototype.entries.call(r); };
-    r.keys = function() { return Array.prototype.keys.call(r); };
-    r.values = function() { return Array.prototype.values.call(r); };
-    return r;
+    return __asNodeList(r);
 }
 
 function __sn(node) {
@@ -5547,8 +5792,8 @@ var Document = class Document extends DOMNode {
     getElementsByName(name) {
         name = String(name);
         var r = [];
-        (function w(n) { for (var i = 0; i < n.childNodes.length; i++) { var c = n.childNodes[i]; if (c.nodeType === 1) { if (c.getAttribute("name") === name) r.push(c); w(c); } } })(this);
-        return __asCollection(r);
+        (function w(n) { for (var i = 0; i < n._childNodes.length; i++) { var c = n._childNodes[i]; if (c.nodeType === 1) { if (c.getAttribute("name") === name) r.push(c); w(c); } } })(this);
+        return __asNodeList(r);
     }
     getElementsByTagName(t) {
         var root = this.documentElement;
@@ -6245,6 +6490,12 @@ var DOMRectReadOnly = class DOMRectReadOnly {
     static fromRect(r) { r = r || {}; return new this(r.x, r.y, r.width, r.height); }
 };
 var DOMRect = class DOMRect extends DOMRectReadOnly {};
+var DOMPointReadOnly = class DOMPointReadOnly {
+    constructor(x, y, z, w) { this.x = +x || 0; this.y = +y || 0; this.z = +z || 0; this.w = w === undefined ? 1 : (+w || 0); }
+    static fromPoint(p) { return p ? new this(p.x, p.y, p.z, p.w) : new this(); }
+    toJSON() { return { x: this.x, y: this.y, z: this.z, w: this.w }; }
+};
+var DOMPoint = class DOMPoint extends DOMPointReadOnly {};
 
 // [a, b, c, d, e, f] times [a, b, c, d, e, f]: `m` then `n`, as CSS lists them.
 function __matrixTimes(m, n) {
@@ -6885,6 +7136,23 @@ var performance = {
     toJSON: function () { return { timeOrigin: __perfOrigin }; },
     addEventListener: function () {}, removeEventListener: function () {},
 };
+function Plugin() {}
+function PluginArray() {}
+PluginArray.prototype = Object.create(Array.prototype);
+PluginArray.prototype.constructor = PluginArray;
+PluginArray.prototype.item = __collectionItem;
+PluginArray.prototype.namedItem = function () { return null; };
+PluginArray.prototype.refresh = function () {};
+function MimeType() {}
+function MimeTypeArray() {}
+MimeTypeArray.prototype = Object.create(Array.prototype);
+MimeTypeArray.prototype.constructor = MimeTypeArray;
+MimeTypeArray.prototype.item = __collectionItem;
+MimeTypeArray.prototype.namedItem = function () { return null; };
+var __navPlugins = [];
+try { Object.setPrototypeOf(__navPlugins, PluginArray.prototype); } catch (e) {}
+var __navMimeTypes = [];
+try { Object.setPrototypeOf(__navMimeTypes, MimeTypeArray.prototype); } catch (e) {}
 var navigator = {
     // The one the browser's requests carry (main.rs `USER_AGENT`): a page
     // sniffing it in script should come to the same answer as its server.
@@ -6896,6 +7164,7 @@ var navigator = {
     language:"en-US", languages:["en-US","en"],
     platform:"Win32", vendor:"", onLine:true,
     cookieEnabled:true, hardwareConcurrency:4, maxTouchPoints:0,
+    plugins:__navPlugins, mimeTypes:__navMimeTypes, pdfViewerEnabled:false,
     storage:{
         estimate:function(){ return Promise.resolve({ quota: 1073741824, usage: 0, usageDetails: {} }); },
         persisted:function(){ return Promise.resolve(false); },
@@ -7836,15 +8105,39 @@ function __zippTakeFetchBodyBytes(bodyId, fallbackText) {
 
 // XMLHttpRequest supporting async & sync modes, EventTarget multi-listeners,
 // FormData/URLSearchParams/Blob/ArrayBuffer bodies, responseURL, and safe JSON.
-var XMLHttpRequest = class XMLHttpRequest extends EventTarget {
+var XMLHttpRequestEventTarget = class XMLHttpRequestEventTarget extends EventTarget {
     constructor() {
         super();
-        this.readyState = 0;
-        this.status = 0;
-        this.statusText = "";
-        this.responseURL = "";
-        this.responseText = "";
-        this.response = "";
+        this._onload = null;
+        this._onerror = null;
+        this._onabort = null;
+        this._onprogress = null;
+        this._ontimeout = null;
+        this._onloadstart = null;
+        this._onloadend = null;
+    }
+};
+["loadstart", "progress", "abort", "error", "load", "timeout", "loadend"].forEach(function (evName) {
+    var prop = "on" + evName;
+    var store = "_" + prop;
+    Object.defineProperty(XMLHttpRequestEventTarget.prototype, prop, {
+        configurable: true,
+        enumerable: true,
+        get: function () { return this[store] !== undefined ? this[store] : null; },
+        set: function (v) { this[store] = typeof v === "function" ? v : null; }
+    });
+});
+var XMLHttpRequestUpload = class XMLHttpRequestUpload extends XMLHttpRequestEventTarget {};
+var XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarget {
+    constructor() {
+        super();
+        this._readyState = 0;
+        this._status = 0;
+        this._statusText = "";
+        this._responseURL = "";
+        this._responseText = "";
+        this._response = "";
+        this._onreadystatechange = null;
         this.responseType = "";
         this._headers = {};
         this._respHeaders = {};
@@ -7853,23 +8146,30 @@ var XMLHttpRequest = class XMLHttpRequest extends EventTarget {
         this._async = true;
         this._aborted = false;
         this.__et = {};
-        this.onreadystatechange = null;
-        this.onload = null;
-        this.onerror = null;
-        this.onabort = null;
-        this.onprogress = null;
-        this.ontimeout = null;
-        this.onloadstart = null;
-        this.onloadend = null;
         this.withCredentials = false;
         this.timeout = 0;
-        this.upload = new EventTarget();
+        this.upload = new XMLHttpRequestUpload();
     }
     _emit(type, ev) {
         ev = ev || new ProgressEvent(type);
         this.dispatchEvent(ev);
     }
 };
+["readyState", "status", "statusText", "responseURL", "responseText", "response"].forEach(function (prop) {
+    var store = "_" + prop;
+    Object.defineProperty(XMLHttpRequest.prototype, prop, {
+        configurable: true,
+        enumerable: true,
+        get: function () { return this[store]; },
+        set: function (v) { this[store] = v; }
+    });
+});
+Object.defineProperty(XMLHttpRequest.prototype, "onreadystatechange", {
+    configurable: true,
+    enumerable: true,
+    get: function () { return this._onreadystatechange !== undefined ? this._onreadystatechange : null; },
+    set: function (v) { this._onreadystatechange = typeof v === "function" ? v : null; }
+});
 XMLHttpRequest.prototype.open = function(method, url, isAsync) {
     this._method = String(method || "GET").toUpperCase();
     this._url = String(url || "");
@@ -9387,7 +9687,8 @@ var window = {
     },
     close:function(){},
     postMessage:function(data, targetOrigin){
-        if (targetOrigin && targetOrigin !== "*" && targetOrigin !== loc.origin && loc.origin !== "null") return;
+        var origin = __zippNormalizeTargetOrigin(targetOrigin);
+        if (!__zippOriginMatchesSelf(origin)) return;
         setTimeout(function() {
             var ev = new MessageEvent("message", { data: data, origin: loc.origin, source: window });
             window.dispatchEvent(ev);
@@ -9609,6 +9910,53 @@ Object.defineProperty(Document.prototype, "location", {
     window = g;
 })();
 window.window = window; window.self = window; window.top = window; window.parent = window; window.frames = window;
+function __zippSetFrameContext(hasParent, parentIsTop, referrer) {
+    if (referrer) {
+        try { doc.referrer = String(referrer); } catch (e) {}
+    }
+    if (!hasParent) return;
+    var p = __zippMakeRemoteWindowProxy("parent");
+    if (parentIsTop) {
+        p.parent = p;
+        p.top = p;
+        window.parent = p;
+        window.top = p;
+    } else {
+        var t = __zippMakeRemoteWindowProxy("top");
+        p.parent = t;
+        p.top = t;
+        t.parent = t;
+        t.top = t;
+        window.parent = p;
+        window.top = t;
+    }
+}
+function __zippDispatchIframeLoad(flid) {
+    var el = __nodesById[flid];
+    if (!el || !el.isConnected) return false;
+    var ev = new Event("load", { bubbles: false, cancelable: false });
+    el.dispatchEvent(ev);
+    return true;
+}
+function __zippFrameDeliver(sourceKind, sourceFlid, senderOrigin, payload) {
+    var data = __zippPostDecode(payload);
+    var src = null;
+    if (sourceKind === "child") {
+        var ifr = __nodesById[sourceFlid];
+        if (ifr) src = ifr.contentWindow;
+    } else if (sourceKind === "parent") {
+        src = window.parent;
+    } else if (sourceKind === "top") {
+        src = window.top;
+    }
+    var ev = new MessageEvent("message", {
+        data: data,
+        origin: String(senderOrigin || "null"),
+        source: src
+    });
+    window.dispatchEvent(ev);
+    return true;
+}
 // The DOM's interfaces, on the window as in a browser (`window.HTMLElement`).
 // Use a plain-object prototype chain (`Object.create(EventTarget.prototype)`)
 // rather than an ES6 `class` prototype so `globalThis` property lookup and
@@ -9649,7 +9997,26 @@ if (typeof window.addEventListener !== "function") {
     window.removeEventListener = Window.prototype.removeEventListener;
     window.dispatchEvent = Window.prototype.dispatchEvent;
 }
+var CSSStyleDeclaration = __CSSRuleStyle;
+try { Object.setPrototypeOf(__styleProto, __CSSRuleStyle.prototype); } catch (e) {}
+function StyleSheet() {}
+function StyleSheetList() {}
+StyleSheetList.prototype = Object.create(Array.prototype);
+StyleSheetList.prototype.constructor = StyleSheetList;
+StyleSheetList.prototype.item = __collectionItem;
+function MediaList() {}
+function CSSRuleList() {}
+CSSRuleList.prototype = Object.create(Array.prototype);
+CSSRuleList.prototype.constructor = CSSRuleList;
+CSSRuleList.prototype.item = __collectionItem;
+function DOMStringMap() {}
 var __domInterfaces = { Window: Window, EventTarget: EventTarget, Node: DOMNode, Element: Element, CharacterData: CharacterData, Text: Text, CDATASection: CDATASection, Comment: Comment, ProcessingInstruction: ProcessingInstruction, DocumentType: DocumentType, Document: Document, HTMLDocument: Document, DOMImplementation: DOMImplementation, DOMTokenList: ClassList, DOMParser: DOMParser, XMLSerializer: XMLSerializer, XPathResult: XPathResult, AbortSignal: AbortSignal,
+    NodeList: NodeList, HTMLCollection: HTMLCollection, NamedNodeMap: NamedNodeMap, Attr: Attr, DOMStringMap: DOMStringMap,
+    Plugin: Plugin, PluginArray: PluginArray, MimeType: MimeType, MimeTypeArray: MimeTypeArray,
+    XMLHttpRequestEventTarget: XMLHttpRequestEventTarget, XMLHttpRequestUpload: XMLHttpRequestUpload,
+    CSSStyleDeclaration: CSSStyleDeclaration, CSSStyleSheet: CSSStyleSheet, StyleSheet: StyleSheet, StyleSheetList: StyleSheetList, MediaList: MediaList,
+    CSSRule: CSSRule, CSSRuleList: CSSRuleList, CSSStyleRule: CSSStyleRule, CSSMediaRule: CSSMediaRule, CSSSupportsRule: CSSSupportsRule, CSSKeyframesRule: CSSKeyframesRule, CSSKeyframeRule: CSSKeyframeRule,
+    DOMRect: DOMRect, DOMRectReadOnly: DOMRectReadOnly, DOMMatrix: DOMMatrix, DOMMatrixReadOnly: DOMMatrixReadOnly, DOMPoint: DOMPoint, DOMPointReadOnly: DOMPointReadOnly,
     AbortController: AbortController, BroadcastChannel: BroadcastChannel, CustomElementRegistry: CustomElementRegistry,
     customElements: customElements, SVGElement: SVGElement, ShadowRoot: ShadowRoot, ElementInternals: ElementInternals,
     CustomStateSet: CustomStateSet, TimeRanges: TimeRanges, MediaError: MediaError, TextTrackList: TextTrackList, TextTrack: TextTrack, FontFace: FontFace, FontFaceSet: FontFaceSet, Animation: Animation, KeyframeEffect: KeyframeEffect, DocumentTimeline: DocumentTimeline, CSS: CSS, PerformanceObserver: PerformanceObserver, HTMLElement: HTMLElement, HTMLAnchorElement: HTMLAnchorElement, HTMLAreaElement: HTMLAreaElement, HTMLMediaElement: HTMLMediaElement, HTMLAudioElement: HTMLAudioElement, HTMLVideoElement: HTMLVideoElement, HTMLBRElement: HTMLBRElement, HTMLBaseElement: HTMLBaseElement, HTMLBodyElement: HTMLBodyElement, HTMLButtonElement: HTMLButtonElement, HTMLCanvasElement: HTMLCanvasElement, HTMLDListElement: HTMLDListElement, HTMLDataElement: HTMLDataElement, HTMLDataListElement: HTMLDataListElement, HTMLDetailsElement: HTMLDetailsElement, HTMLDivElement: HTMLDivElement, HTMLEmbedElement: HTMLEmbedElement, HTMLFieldSetElement: HTMLFieldSetElement, HTMLHRElement: HTMLHRElement, HTMLHeadElement: HTMLHeadElement, HTMLHeadingElement: HTMLHeadingElement, HTMLHtmlElement: HTMLHtmlElement, HTMLIFrameElement: HTMLIFrameElement, HTMLImageElement: HTMLImageElement, HTMLInputElement: HTMLInputElement, HTMLLIElement: HTMLLIElement, HTMLLabelElement: HTMLLabelElement, HTMLLegendElement: HTMLLegendElement, HTMLLinkElement: HTMLLinkElement, HTMLMapElement: HTMLMapElement, HTMLMenuElement: HTMLMenuElement, HTMLMetaElement: HTMLMetaElement, HTMLMeterElement: HTMLMeterElement, HTMLModElement: HTMLModElement, HTMLOListElement: HTMLOListElement, HTMLObjectElement: HTMLObjectElement, HTMLOptGroupElement: HTMLOptGroupElement, HTMLOptionElement: HTMLOptionElement, HTMLOutputElement: HTMLOutputElement, HTMLParagraphElement: HTMLParagraphElement, HTMLPictureElement: HTMLPictureElement, HTMLPreElement: HTMLPreElement, HTMLProgressElement: HTMLProgressElement, HTMLQuoteElement: HTMLQuoteElement, HTMLScriptElement: HTMLScriptElement, HTMLSelectElement: HTMLSelectElement, HTMLSlotElement: HTMLSlotElement, HTMLSourceElement: HTMLSourceElement, HTMLSpanElement: HTMLSpanElement, HTMLStyleElement: HTMLStyleElement, HTMLTableCaptionElement: HTMLTableCaptionElement, HTMLTableCellElement: HTMLTableCellElement, HTMLTableColElement: HTMLTableColElement, HTMLTableElement: HTMLTableElement, HTMLTableRowElement: HTMLTableRowElement, HTMLTableSectionElement: HTMLTableSectionElement, HTMLTemplateElement: HTMLTemplateElement, HTMLTextAreaElement: HTMLTextAreaElement, HTMLTimeElement: HTMLTimeElement, HTMLTitleElement: HTMLTitleElement, HTMLTrackElement: HTMLTrackElement, HTMLUListElement: HTMLUListElement, HTMLUnknownElement: HTMLUnknownElement, HTMLDialogElement: HTMLDialogElement, HTMLFormElement: HTMLFormElement };
@@ -11031,20 +11398,38 @@ function __patchNode(node, ops, slotCtx, useZss, ancFlags, isHoistedStyle) {
     return true;
 }
 
+function __htmlAttrPairs() {
+    var el = doc.documentElement;
+    if (!el) return [];
+    var out = [["class", String(el.className || "")]];
+    var raw = el._attributes;
+    if (raw) {
+        var keys = Object.keys(raw).sort();
+        for (var i = 0; i < keys.length; i++) {
+            var k = keys[i];
+            if (k === "class" || k === "style") continue;
+            out.push([k, String(raw[k])]);
+        }
+    }
+    return out;
+}
+
 // What to draw: null for nothing, a JSON list of patches
 // (["a", flid, [[name, value], ...]] an element's attributes, ["k", flid,
-// html] its children), or the whole body's markup the first time, or when
-// the body's own attributes or children changed.
+// html] its children, ["t", flid, text] a single plain text child, or
+// ["r", 0, [[name, value], ...]] <html> root attributes), or the whole body's
+// markup the first time, or when the body's own attributes or children changed.
 function __zippRenderPatch() {
     if (__nodeCount >= __sweepAt) __sweepNodes();
     if (!__drawnFromScript()) return null;
     var body = doc.body;
     if (__drawnBody !== body || body._ra === undefined) return __renderWhole();
-    // A theme switched on <html> goes with a whole body, which carries
-    // <html>'s attributes to the host.
-    if (__htmlAttrs() !== __drawnHtmlAttrs) return __renderWhole();
     if (__attrSig(__attrPairs(body, "body", true, 0)) !== body._ra || __kidsSig(body, null, true) !== body._rk) return __renderWhole();
     var ops = [];
+    var curHtmlAttrs = __htmlAttrs();
+    if (curHtmlAttrs !== __drawnHtmlAttrs) {
+        ops.push(["r", 0, __htmlAttrPairs()]);
+    }
     var kids = __renderChildren(body, null);
     var bodyCtx = body._shadowRoot ? { host: body, scope: body._shadowRoot.__zid, prev: null } : null;
     var bodyPlan = (body._shadowRoot && __zssEmittedRank) ? __hostZssPlan(body) : null;
@@ -11056,6 +11441,7 @@ function __zippRenderPatch() {
     }
     if (!ops.length) return null;
     if (ops.length > 400) return __renderWhole();
+    __drawnHtmlAttrs = curHtmlAttrs;
     return JSON.stringify(ops);
 }
 

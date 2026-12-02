@@ -2328,7 +2328,18 @@ impl BaseDocument {
     /// (true for CSS animations/transitions and animating subdocuments; false when
     /// only `<canvas>` or scroll flings need continuous painting).
     pub fn needs_style_resolve(&self) -> bool {
-        self.has_active_animations | self.subdoc_is_animating
+        if self.has_active_animations || self.subdoc_is_animating {
+            return true;
+        }
+        self.sub_document_nodes.iter().any(|&id| {
+            self.nodes
+                .get(id)
+                .and_then(|n| n.subdoc())
+                .is_some_and(|sd| {
+                    let inner = sd.inner();
+                    inner.needs_style_resolve() || inner.is_layout_stale()
+                })
+        })
     }
 
     /// Advance any in-progress touch scroll fling without running Stylo/Taffy resolve.
@@ -2902,7 +2913,15 @@ impl BaseDocument {
     /// Whether DOM patches or re-renders have dirtied layout since the last `resolve()`.
     #[inline]
     pub fn is_layout_stale(&self) -> bool {
-        self.layout_stale
+        if self.layout_stale {
+            return true;
+        }
+        self.sub_document_nodes.iter().any(|&id| {
+            self.nodes
+                .get(id)
+                .and_then(|n| n.subdoc())
+                .is_some_and(|sd| sd.inner().is_layout_stale())
+        })
     }
 
     // -----------------------------------------------------------------------

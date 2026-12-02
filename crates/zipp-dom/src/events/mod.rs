@@ -44,11 +44,11 @@ pub(crate) fn handle_dom_event<F: FnMut(DomEvent)>(
     let Some(node) = doc.nodes.get_mut(target_node_id) else {
         return;
     };
-    let border_pos = node.absolute_position(0.0, 0.0);
+    let (bx, by, _, _) = node.transformed_border_rect();
     // Sub-documents are painted at their content box origin (inside border + padding).
     let pos = Point {
-        x: border_pos.x + node.final_layout.content_box_x(),
-        y: border_pos.y + node.final_layout.content_box_y(),
+        x: bx as f32 + node.final_layout.content_box_x(),
+        y: by as f32 + node.final_layout.content_box_y(),
     };
     let mut set_focus = false;
     if let Some(sub_doc) = node.subdoc_mut() {
