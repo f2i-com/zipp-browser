@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>Part of the <a href="https://github.com/f2i-com/zipp.org">ZIPP</a> Project</strong><br>
-  A native Rust web &amp; SoftN browser powered by <a href="https://www.zipp.org/">ZIPP</a> (<code>zipp-vm 0.0.44</code>), Stylo, Taffy, Parley and tiny-skia.
+  A native Rust web &amp; SoftN browser powered by <a href="https://www.zipp.org/">ZIPP</a> (<code>zipp-vm 0.0.45</code>), Stylo, Taffy, Parley and tiny-skia.
 </p>
 
 <p align="center">
@@ -21,13 +21,13 @@
 
 ---
 
-**ZIPP Browser is a clean-sheet native browser engine written in Rust.** Page JavaScript and TypeScript execute on [ZIPP](https://github.com/f2i-com/zipp.org) (`zipp-vm 0.0.44`) — a register VM with native x86-64/ARM64 JITs and Wasmtime-backed WebAssembly — paired with real browser subsystems below it: **Stylo** (Firefox's CSS cascade engine), **Taffy** (Flexbox, CSS Grid & Block layout), **Parley** + **Skrifa** (text shaping), and **tiny-skia** (cached software rasterization), plus hardware-accelerated **WebGL 1/2** and **WebGPU** canvases.
+**ZIPP Browser is a clean-sheet native browser engine written in Rust.** Page JavaScript and TypeScript execute on [ZIPP](https://github.com/f2i-com/zipp.org) (`zipp-vm 0.0.45`) — a register VM with native x86-64/ARM64 JITs and Wasmtime-backed WebAssembly — paired with real browser subsystems below it: **Stylo** (Firefox's CSS cascade engine), **Taffy** (Flexbox, CSS Grid & Block layout), **Parley** + **Skrifa** (text shaping), and **tiny-skia** (cached software rasterization), plus hardware-accelerated **WebGL 1/2** and **WebGPU** canvases.
 
 No Chromium, no Electron, no WebKit, and no GPU is required for page rendering — ZIPP Browser runs smoothly over RDP, as a single portable Windows folder, on bare-metal Linux DRM/KMS kiosks, and headlessly as the native Android WebView inside [SoftN Mobile](https://softn.com).
 
 ```text
 fetch (HTTP/2 + RFC 9111 cache)
-  → zipp-vm 0.0.44 (JS / TS / ESM / Workers / Wasmtime JIT)
+  → zipp-vm 0.0.45 (JS / TS / ESM / Workers / Wasmtime JIT)
   → Stylo CSS cascade → Taffy layout → tiny-skia paint
   → winit desktop · Linux KMS kiosk · Android EGL / Surface
 ```
@@ -37,7 +37,7 @@ fetch (HTTP/2 + RFC 9111 cache)
 <p align="center">
   <img src="docs/assets/screenshot-zipp-site.png" alt="ZIPP Browser rendering zipp.org with tabs, Stylo CSS, Taffy layout, ES Modules, and Web Workers" width="100%">
   <br>
-  <sub><b>Desktop Browser</b> — Rendering <code>zipp.org</code> natively with tabs, Stylo CSS, Taffy layout, ES Modules, and Web Workers on <code>zipp-vm 0.0.44</code>.</sub>
+  <sub><b>Desktop Browser</b> — Rendering <code>zipp.org</code> natively with tabs, Stylo CSS, Taffy layout, ES Modules, and Web Workers on <code>zipp-vm 0.0.45</code>.</sub>
 </p>
 
 <table>
@@ -65,7 +65,7 @@ fetch (HTTP/2 + RFC 9111 cache)
 
 | | |
 | --- | --- |
-| **Powered by ZIPP** | Runs page JS/TS on `zipp-vm 0.0.44` (99.999% test262 conformance, native Tier O optimizing JIT, persistent embeddable VM, Web Workers, and Wasmtime WebAssembly). |
+| **Powered by ZIPP** | Runs page JS/TS on `zipp-vm 0.0.45` (99.999% test262 conformance, native Tier O optimizing JIT, persistent embeddable VM, Web Workers, and Wasmtime WebAssembly). |
 | **Real Engine Stack** | Uses Firefox's **Stylo** CSS engine, **Taffy** flexbox/grid/block layout, **Parley** + **Skrifa** text shaping, and a cached **tiny-skia** software painter — zero Chromium or Electron bloat. |
 | **Portable by Default** | Windows releases ship as a self-contained portable `.zip` and standalone `.exe` (no installer). Drop `portable.txt` beside the binary (or pass `--portable`) and all profile data stays in `./data/`. |
 | **Tabs, DevTools & Mobile View** | Multi-tab chrome, Chrome-like Inspector (Elements, Source, Loaded Scripts, Console with copy & REPL), live Desktop ↔ Mobile View (`412×915`), Incognito windows, and PDF/media viewers. |
@@ -88,7 +88,7 @@ Every [release](https://github.com/f2i-com/zipp-browser/releases) builds against
 
 ```powershell
 # Unzip and run — opens the New Tab page with portable ./data/ storage
-Expand-Archive .\zipp-browser-v0.1.5-windows-x86_64-portable.zip -DestinationPath .\zipp-browser
+Expand-Archive .\zipp-browser-v0.1.6-windows-x86_64-portable.zip -DestinationPath .\zipp-browser
 .\zipp-browser\zipp-browser.exe
 ```
 
@@ -112,7 +112,7 @@ node scripts/pack-apk.mjs path/to/app.softn --out app.apk
 | [`crates/zipp-android-webview`](crates/zipp-android-webview) | Headless Android WebView & SoftN v2 mobile native runtime (`libsoftn_mobile.so`: Stylo + Taffy + TinySkia + EGL WebGL + bundled SQLite + polyglot `zipp-vm`) |
 | [`apps/browser`](apps/browser) | The `zipp-browser` desktop & kiosk binary: `zipp-vm` embed, DOM/Canvas 2D/WebGL/WebGPU/Worker shims, multi-tab UI, DevTools Inspector, Console, PDF & media viewers |
 
-`zipp-vm` (`0.0.44`) is consumed directly from [ZIPP](https://github.com/f2i-com/zipp.org) through its `embed` module — a persistent VM compiled once per page, kept alive, and re-entered to dispatch DOM events, microtasks, timers, and `requestAnimationFrame` callbacks into the same global context.
+`zipp-vm` (`0.0.45`) is consumed directly from [ZIPP](https://github.com/f2i-com/zipp.org) through its `embed` module — a persistent VM compiled once per page, kept alive, and re-entered to dispatch DOM events, microtasks, timers, and `requestAnimationFrame` callbacks into the same global context.
 
 ## Running
 
@@ -190,7 +190,7 @@ cargo build --release --bin zipp-browser
 
 ### Syncing with the Latest ZIPP Release
 
-`zipp-browser` pins `zipp-vm` to a published `f2i-com/zipp.org` release tag (currently `v0.0.44`). CI caches compiled `zipp-vm` and dependency artifacts keyed by the ZIPP release tag so browser rebuilds skip recompiling ZIPP when the tag has not changed.
+`zipp-browser` pins `zipp-vm` to a published `f2i-com/zipp.org` release tag (currently `v0.0.45`). CI caches compiled `zipp-vm` and dependency artifacts keyed by the ZIPP release tag so browser rebuilds skip recompiling ZIPP when the tag has not changed.
 
 ```bash
 # Check pinned zipp-vm tag against f2i-com/zipp.org/releases/latest
