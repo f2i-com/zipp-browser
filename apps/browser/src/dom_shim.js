@@ -474,9 +474,20 @@ var __listenerVersion = 0;
 function __zippListenerVersion() { return __listenerVersion; }
 
 var ClassList = class ClassList {
-    constructor(el) { this._el = el; }
-    _list() { return (this._el.className||"").split(/\s+/).filter(function(x){return x;}); }
+    constructor(el, attr, supported) {
+        this._el = el;
+        this._attr = attr || null;
+        this._supported = supported || null;
+    }
+    _raw() { return this._attr ? (this._el.getAttribute(this._attr) || "") : (this._el.className || ""); }
+    _list() { return this._raw().split(/\s+/).filter(function(x){return x;}); }
     _commit(next) {
+        if (this._attr) {
+            var oldA = this._el.getAttribute(this._attr);
+            if (oldA === next) return;
+            this._el.setAttribute(this._attr, next);
+            return;
+        }
         var old = this._el.className || "";
         if (old === next) return;
         this._el.className = next;
@@ -486,7 +497,7 @@ var ClassList = class ClassList {
     add() { var c=this._list(); for(var i=0;i<arguments.length;i++) if(c.indexOf(arguments[i])<0) c.push(arguments[i]); this._commit(c.join(" ")); }
     remove() { var c=this._list(); for(var i=0;i<arguments.length;i++){var j=c.indexOf(arguments[i]);if(j>=0)c.splice(j,1);} this._commit(c.join(" ")); }
     contains(v) {
-        var s = this._el.className;
+        var s = this._raw();
         if (!s) return false;
         v = String(v);
         if (!v || /\s/.test(v)) return false;
@@ -496,9 +507,13 @@ var ClassList = class ClassList {
     }
     toggle(v,f) { if(f!==undefined){f?this.add(v):this.remove(v);return !!f;} if(this.contains(v)){this.remove(v);return false;} this.add(v);return true; }
     replace(oldCls,newCls) { var c=this._list(); var i=c.indexOf(oldCls); if(i<0) return false; c[i]=newCls; this._commit(c.join(" ")); return true; }
-    get value() { return this._el.className||""; }
+    supports(token) {
+        if (!this._supported) throw new TypeError("DOMTokenList has no supported tokens");
+        return !!this._supported[String(token).toLowerCase()];
+    }
+    get value() { return this._raw(); }
     set value(v) { this._commit(String(v == null ? "" : v)); }
-    toString() { return this._el.className||""; }
+    toString() { return this._raw(); }
     forEach(fn, thisArg) { this._list().forEach(fn, thisArg); }
     keys() { return this._list().keys(); }
     values() { return this._list().values(); }
@@ -917,6 +932,34 @@ function __rawCloneNode(node, deep, targetDoc) {
     return g;
 }
 
+function __collectionItem(i) {
+    i = i | 0;
+    return i >= 0 && i < this.length ? this[i] : null;
+}
+function __collectionNamedItem(name) {
+    name = String(name);
+    if (!name) return null;
+    for (var i = 0; i < this.length; i++) {
+        var el = this[i];
+        if (el && el.nodeType === 1 && (el._domId === name || el.getAttribute("name") === name)) return el;
+    }
+    return null;
+}
+function __asCollection(arr) {
+    if (!arr.item) {
+        Object.defineProperty(arr, "item", { value: __collectionItem, configurable: true, writable: true });
+        Object.defineProperty(arr, "namedItem", { value: __collectionNamedItem, configurable: true, writable: true });
+    }
+    return arr;
+}
+var __zippHostLayoutEpoch = 0;
+var __zippLocalLayoutEpoch = 0;
+var __zippFocusDirty = false;
+function __zippSetLayoutEpoch(ep) {
+    ep = Number(ep) || 0;
+    if (ep !== __zippHostLayoutEpoch) __zippHostLayoutEpoch = ep;
+}
+
 var DOMNode = class DOMNode extends EventTarget {
     constructor(nodeType, nodeName) {
         super();
@@ -925,7 +968,7 @@ var DOMNode = class DOMNode extends EventTarget {
         if (nodeType === 1) { __nodesById[this.__zid] = this; __nodeCount++; }
         this.nodeType = nodeType;
         this.nodeName = nodeName || "";
-        this._childNodes = [];
+        this._childNodes = __asCollection([]);
         this._parentNode = null;
         this._prevSibling = null;
         this._nextSibling = null;
@@ -953,8 +996,19 @@ var DOMNode = class DOMNode extends EventTarget {
         return t;
     }
     set textContent(v) {
+        var s = v === null || v === undefined ? "" : String(v);
+        var kids = this._childNodes;
+        if (__moCount === 0 && kids.length === 1 && kids[0].nodeType === 3 && !kids[0]._html && s !== "") {
+            if (kids[0]._d === s) return;
+            kids[0]._d = s;
+            __markMut(this);
+            if (__inHead(this)) __headVersion++;
+            if (typeof __maybeScheduleSlotChange === "function") __maybeScheduleSlotChange(this);
+            return;
+        }
+        if (__moCount === 0 && kids.length === 0 && s === "") return;
         __clearChildren(this);
-        if (v !== null && v !== undefined && String(v) !== "") __rawAppendChild(this, new Text(String(v)));
+        if (s !== "") __rawAppendChild(this, new Text(s));
     }
     get firstChild() { return this._childNodes[0] || null; }
     get lastChild() { return this._childNodes[this._childNodes.length-1] || null; }
@@ -1438,7 +1492,21 @@ var Element = class Element extends DOMNode {
         return list;
     }
     get textContent() { var t=""; for(var i=0;i<this._childNodes.length;i++){var c=this._childNodes[i]; if(c.nodeType===3)t+=c.data; else if(c.nodeType===1)t+=c.textContent;} return t; }
-    set textContent(v) { __clearChildren(this); if(v !== null && v !== undefined && String(v) !== "") __rawAppendChild(this, new Text(String(v))); }
+    set textContent(v) {
+        var s = v === null || v === undefined ? "" : String(v);
+        var kids = this._childNodes;
+        if (__moCount === 0 && kids.length === 1 && kids[0].nodeType === 3 && !kids[0]._html && s !== "") {
+            if (kids[0]._d === s) return;
+            kids[0]._d = s;
+            __markMut(this);
+            if (__inHead(this)) __headVersion++;
+            if (typeof __maybeScheduleSlotChange === "function") __maybeScheduleSlotChange(this);
+            return;
+        }
+        if (__moCount === 0 && kids.length === 0 && s === "") return;
+        __clearChildren(this);
+        if (s !== "") __rawAppendChild(this, new Text(s));
+    }
     get innerHTML() { return __sc(this); }
     set innerHTML(v) {
         var prevSuppress = __moSuppressTarget;
@@ -1491,7 +1559,7 @@ var Element = class Element extends DOMNode {
     // breaks from. Monaco sets its labels' text this way.
     get innerText() { return this.textContent; }
     set innerText(v) { this.textContent = v == null ? "" : String(v); }
-    get children() { return this.childNodes.filter(function(c){return c.nodeType===1;}); }
+    get children() { return __asCollection(this.childNodes.filter(function(c){return c.nodeType===1;})); }
     // Attribute names are DOMStrings: WebIDL stringifies whatever it is given,
     // so `setAttribute(undefined, x)` sets an attribute literally named
     // "undefined" rather than throwing. Taking `n` on trust meant a name that
@@ -1567,10 +1635,10 @@ var Element = class Element extends DOMNode {
         attr.ownerElement = null;
         return attr;
     }
-    getElementsByTagName(tag) { var r=[]; tag=tag.toUpperCase(); function w(n){for(var i=0;i<n.childNodes.length;i++){var c=n.childNodes[i];if(c.nodeType===1&&(tag==="*"||c.tagName===tag))r.push(c);if(c.nodeType===1)w(c);}} w(this); return r; }
+    getElementsByTagName(tag) { var r=[]; tag=String(tag||"").toUpperCase(); function w(n){for(var i=0;i<n._childNodes.length;i++){var c=n._childNodes[i];if(c.nodeType===1&&(tag==="*"||c.tagName===tag))r.push(c);if(c.nodeType===1)w(c);}} w(this); return __asCollection(r); }
     getElementsByClassName(cls) {
         var want = String(cls || "").trim().split(/\s+/).filter(function(x){return x;});
-        if (!want.length) return [];
+        if (!want.length) return __asCollection([]);
         var r = [];
         function w(n) {
             for (var i = 0; i < n._childNodes.length; i++) {
@@ -1589,18 +1657,35 @@ var Element = class Element extends DOMNode {
             }
         }
         w(this);
-        return r;
+        return __asCollection(r);
     }
     querySelector(sel) { return _qs(this,sel,false); }
     querySelectorAll(sel) { return _qs(this,sel,true); }
     // Its box in the viewport, from the last layout (zeros before there is one).
     getBoundingClientRect() {
+        var cache = this._rectCache;
         var r = null;
-        try { var s = __zippHostCall("rect", String(this.__zid)); if (s) r = JSON.parse(s); } catch (e) {}
-        if (r) __lastRects.set(this, r);
-        else r = (this.isConnected && __lastRects.get(this)) || [0, 0, 0, 0];
-        return { x: r[0], y: r[1], left: r[0], top: r[1], width: r[2], height: r[3], right: r[0] + r[2], bottom: r[1] + r[3],
-                 toJSON: function () { return { x: this.x, y: this.y, width: this.width, height: this.height, top: this.top, left: this.left, right: this.right, bottom: this.bottom }; } };
+        if (
+            cache
+            && __zippHostLayoutEpoch > 0
+            && cache[0] === __zippHostLayoutEpoch
+            && cache[1] === __zippLocalLayoutEpoch
+            && cache[2] === __domMutations
+            && this.isConnected
+        ) {
+            r = cache[3];
+        } else {
+            try { var s = __zippHostCall("rect", String(this.__zid)); if (s) r = JSON.parse(s); } catch (e) {}
+            if (r) {
+                __lastRects.set(this, r);
+                if (__zippHostLayoutEpoch > 0 && this.isConnected) {
+                    this._rectCache = [__zippHostLayoutEpoch, __zippLocalLayoutEpoch, __domMutations, r];
+                }
+            } else {
+                r = (this.isConnected && __lastRects.get(this)) || [0, 0, 0, 0];
+            }
+        }
+        return new DOMRect(r[0], r[1], r[2], r[3]);
     }
     // One box per element: the shim lays out no line fragments. None for one
     // without a box (display: none, or out of the document).
@@ -1635,7 +1720,7 @@ var Element = class Element extends DOMNode {
     get isConnected() { var n=this; while(n){if(n.nodeType===9)return true; n=n._parentNode||n.host;} return false; }
     // Remembered, for the host to give the element focus (`__zippTakeFocus`):
     // a game's canvas, focused on mousedown, then reads the keys.
-    focus() { doc._focusRequest = this; doc._activeElement = this; }
+    focus() { doc._focusRequest = this; doc._activeElement = this; __zippFocusDirty = true; }
     // A click, as script makes one: a MouseEvent that bubbles, followed by HTML
     // activation behavior when not canceled (checkbox/radio toggle, submit/reset,
     // anchor navigation, label forwarding).
@@ -2021,7 +2106,7 @@ var DocumentFragment = class DocumentFragment extends DOMNode {
     constructor() { super(11,"#document-fragment"); }
     // ParentNode, as an element has it: a fragment, and a shadow root, are
     // filled and searched the same way.
-    get children() { return this.childNodes.filter(function(c){return c.nodeType===1;}); }
+    get children() { return __asCollection(this.childNodes.filter(function(c){return c.nodeType===1;})); }
     get firstElementChild() { for(var i=0;i<this.childNodes.length;i++) if(this.childNodes[i].nodeType===1) return this.childNodes[i]; return null; }
     get lastElementChild() { for(var i=this.childNodes.length-1;i>=0;i--) if(this.childNodes[i].nodeType===1) return this.childNodes[i]; return null; }
     get childElementCount() { var n=0; for(var i=0;i<this.childNodes.length;i++) if(this.childNodes[i].nodeType===1) n++; return n; }
@@ -2389,7 +2474,12 @@ var HTMLPictureElement = class HTMLPictureElement extends HTMLElement {};
 var HTMLPreElement = class HTMLPreElement extends HTMLElement {};
 var HTMLProgressElement = class HTMLProgressElement extends HTMLElement {};
 var HTMLQuoteElement = class HTMLQuoteElement extends HTMLElement {};
-var HTMLScriptElement = class HTMLScriptElement extends HTMLElement {};
+var HTMLScriptElement = class HTMLScriptElement extends HTMLElement {
+    static supports(type) {
+        var t = String(type);
+        return t === "classic" || t === "module" || t === "importmap";
+    }
+};
 var HTMLSelectElement = class HTMLSelectElement extends HTMLElement {
     add(element, before) {
         if (!element) return;
@@ -2768,6 +2858,46 @@ Object.defineProperty(HTMLScriptElement.prototype, "text", {
     configurable: true, enumerable: true,
     get: function () { return this.textContent; },
     set: function (v) { this.textContent = v == null ? "" : String(v); }
+});
+var __linkSupportedRels = {
+    alternate: 1, canonical: 1, "dns-prefetch": 1, icon: 1, manifest: 1,
+    modulepreload: 1, next: 1, nofollow: 1, noopener: 1, noreferrer: 1,
+    pingback: 1, preconnect: 1, prefetch: 1, preload: 1, prev: 1,
+    search: 1, shortcut: 1, stylesheet: 1
+};
+var __anchorSupportedRels = {
+    alternate: 1, author: 1, bookmark: 1, external: 1, help: 1, license: 1,
+    next: 1, nofollow: 1, noopener: 1, noreferrer: 1, opener: 1, prev: 1,
+    search: 1, tag: 1
+};
+var __iframeSupportedSandbox = {
+    "allow-downloads": 1, "allow-forms": 1, "allow-modals": 1,
+    "allow-orientation-lock": 1, "allow-pointer-lock": 1, "allow-popups": 1,
+    "allow-popups-to-escape-sandbox": 1, "allow-presentation": 1,
+    "allow-same-origin": 1, "allow-scripts": 1, "allow-top-navigation": 1,
+    "allow-top-navigation-by-user-activation": 1
+};
+Object.defineProperty(HTMLLinkElement.prototype, "relList", {
+    configurable: true, enumerable: true,
+    get: function () { return this._relList || (this._relList = new ClassList(this, "rel", __linkSupportedRels)); },
+    set: function (v) { this.relList.value = v; }
+});
+[HTMLAnchorElement, HTMLAreaElement, HTMLFormElement].forEach(function (cls) {
+    Object.defineProperty(cls.prototype, "relList", {
+        configurable: true, enumerable: true,
+        get: function () { return this._relList || (this._relList = new ClassList(this, "rel", __anchorSupportedRels)); },
+        set: function (v) { this.relList.value = v; }
+    });
+});
+Object.defineProperty(HTMLIFrameElement.prototype, "sandbox", {
+    configurable: true, enumerable: true,
+    get: function () { return this._sandboxList || (this._sandboxList = new ClassList(this, "sandbox", __iframeSupportedSandbox)); },
+    set: function (v) { this.sandbox.value = v; }
+});
+Object.defineProperty(Element.prototype, "part", {
+    configurable: true, enumerable: true,
+    get: function () { return this._partList || (this._partList = new ClassList(this, "part", null)); },
+    set: function (v) { this.part.value = v; }
 });
 Object.defineProperty(HTMLFormElement.prototype, "action", {
     configurable: true, enumerable: true,
@@ -5418,11 +5548,11 @@ var Document = class Document extends DOMNode {
         name = String(name);
         var r = [];
         (function w(n) { for (var i = 0; i < n.childNodes.length; i++) { var c = n.childNodes[i]; if (c.nodeType === 1) { if (c.getAttribute("name") === name) r.push(c); w(c); } } })(this);
-        return r;
+        return __asCollection(r);
     }
     getElementsByTagName(t) {
         var root = this.documentElement;
-        if (!root) return [];
+        if (!root) return __asCollection([]);
         var up = String(t || "").toUpperCase();
         var rest = root.getElementsByTagName(t);
         if (up === "*" || root.tagName === up) rest.unshift(root);
@@ -5430,7 +5560,7 @@ var Document = class Document extends DOMNode {
     }
     getElementsByClassName(c) {
         var root = this.documentElement;
-        if (!root) return [];
+        if (!root) return __asCollection([]);
         var rest = root.getElementsByClassName(c);
         var want = String(c || "").trim().split(/\s+/).filter(Boolean);
         if (want.length && root._className && want.every(function (w) { return root.classList.contains(w); })) rest.unshift(root);
@@ -6384,7 +6514,16 @@ function __computeIntersectionEntry(obs, el, preRootBounds, preMargins) {
                 if (isIntersecting) interRect = new DOMRect(ix1, iy1, iw, ih);
             }
         } else {
-            var inside = rect.left >= rLeft && rect.left <= rRight && rect.top >= rTop && rect.top <= rBottom;
+            // Do not fire `isIntersecting = true` for synthetic pre-layout or
+            // unlaid-out `(0, 0, 0, 0)` fallback rects before the host has
+            // produced a real box for this element (`__lastRects`), otherwise
+            // below-the-fold scroll-triggered animations (e.g. stat count-ups,
+            // reveals, lazy iframes) fire prematurely on initial script load.
+            var hasRealRect = __lastRects.has(el)
+                || (el && el.getBoundingClientRect !== Element.prototype.getBoundingClientRect);
+            var inside = hasRealRect
+                && rect.left >= rLeft && rect.left <= rRight
+                && rect.top >= rTop && rect.top <= rBottom;
             if (inside) {
                 isIntersecting = true;
                 ratio = 1;
@@ -6545,6 +6684,7 @@ function __zippDeliverResizeObservations() {
     if (!pendingResize && !pendingIO && __resizeTimer) { clearTimeout(__resizeTimer); __resizeTimer = 0; }
 }
 function __zippOnLayoutUpdated() {
+    __zippLocalLayoutEpoch++;
     if (__resizeObservers.length || __intersectionObservers.length) {
         __zippDeliverResizeObservations();
     }
@@ -9675,6 +9815,7 @@ if (typeof WebAssembly === "object" && typeof WebAssembly.compile === "function"
 // resized window): what the page reads of it, and a `resize` event.
 function __zippViewportResized(w, h) {
     if (window.innerWidth === w && window.innerHeight === h) return;
+    __zippLocalLayoutEpoch++;
     window.innerWidth = window.outerWidth = w;
     window.innerHeight = window.outerHeight = h;
     var s = window.screen;
@@ -9693,6 +9834,7 @@ function __zippViewportResized(w, h) {
 // re-evaluate every `IntersectionObserver` against the new viewport rects, and
 // dispatch a bubbling `scroll` event on `document` (reaching `window` too).
 function __zippViewportScrolled(sx, sy) {
+    __zippLocalLayoutEpoch++;
     sx = Number(sx) || 0;
     sy = Number(sy) || 0;
     window.scrollX = window.pageXOffset = sx;
@@ -10809,6 +10951,23 @@ function __redrawKids(node, ops, slotCtx, useZss, ancFlags) {
     }
     var nextAnc = ancFlags | (tag === "a" ? 1 : 0) | (tag === "button" ? 2 : 0);
     var kids = __renderChildren(node, slotHost);
+    if (!node._shadowRoot && tag !== "style" && tag !== "script" && tag !== "textarea"
+        && tag !== "select" && tag !== "option" && tag !== "slot"
+        && node.namespaceURI !== "http://www.w3.org/2000/svg") {
+        var textOnly = true;
+        var txt = "";
+        for (var ti = 0; ti < kids.length; ti++) {
+            var tc = kids[ti];
+            if (tc.nodeType !== 3 || tc._html) { textOnly = false; break; }
+            txt += tc.data || "";
+        }
+        if (textOnly) {
+            ops.push(["t", node.__zid, txt]);
+            node._rk = __kidsSig(node, slotHost, useZss);
+            node._drawnGen = __domMutations;
+            return;
+        }
+    }
     for (var i = 0; i < kids.length; i++) {
         var kc = kids[i];
         var kcHoisted = !!(hoistedMap && kc.nodeType === 1 && hoistedMap[kc.__zid]);

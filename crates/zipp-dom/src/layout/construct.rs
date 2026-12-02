@@ -480,16 +480,99 @@ pub(crate) fn collect_layout_children(
                 }
             }
 
-            // Inject document SVG presentation CSS rules (e.g. `.softn-mark-ground { fill: var(--ink-3); }`)
-            // and inherited ancestor `fill`/`stroke` rules with `var(--...)` and `currentColor`
+            // Filter document SVG CSS rules down to only rules whose selector can
+            // match something inside `outer_html` before resolving `var(--...)` and
+            // handing the `<style>` block to `usvg`. On CSS-heavy pages with dozens
+            // of inline SVG icons this avoids resolving and parsing unrelated rules
+            // once per `<svg>`.
+            let filtered_svg_css = if svg_css.is_empty() {
+                String::new()
+            } else {
+                let mut kept = String::new();
+                let mut rest = svg_css;
+                while let Some(open) = rest.find('{') {
+                    let prelude = &rest[..open];
+                    let after_open = &rest[open + 1..];
+                    let Some(close) = after_open.find('}') else { break };
+                    let body = &after_open[..close];
+                    let relevant = prelude.split(',').any(|sel| {
+                        let s = sel.trim();
+                        if s.is_empty() || s.contains('*') || s.eq_ignore_ascii_case("svg") {
+                            return true;
+                        }
+                        // Check the last compound selector segment (what targets the SVG node).
+                        let tail = s
+                            .rsplit(|c: char| c.is_ascii_whitespace() || matches!(c, '>' | '+' | '~'))
+                            .next()
+                            .unwrap_or(s);
+                        let mut matched_token = false;
+                        // Check `.class` and `#id` tokens in the tail against `outer_html`.
+                        let bytes = tail.as_bytes();
+                        let mut i = 0;
+                        while i < bytes.len() {
+                            if bytes[i] == b'.' || bytes[i] == b'#' {
+                                matched_token = true;
+                                let start = i + 1;
+                                let mut end = start;
+                                while end < bytes.len()
+                                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'-' || bytes[end] == b'_')
+                                {
+                                    end += 1;
+                                }
+                                let ident = &tail[start..end];
+                                if !ident.is_empty() && outer_html.contains(ident) {
+                                    return true;
+                                }
+                                i = end;
+                            } else {
+                                i += 1;
+                            }
+                        }
+                        if matched_token {
+                            return false;
+                        }
+                        // Plain tag selector (e.g. `path`, `circle`, `g`): check `<tag` in `outer_html`.
+                        let tag_end = tail
+                            .find([':', '[', '.', '#'])
+                            .unwrap_or(tail.len());
+                        let tag = &tail[..tag_end];
+                        if tag.is_empty() {
+                            return true;
+                        }
+                        // Fast case-sensitive check for lowercase SVG tags.
+                        let mut needle = [0u8; 32];
+                        if tag.len() < needle.len() {
+                            needle[0] = b'<';
+                            for (dst, &b) in needle[1..1 + tag.len()].iter_mut().zip(tag.as_bytes()) {
+                                *dst = b.to_ascii_lowercase();
+                            }
+                            if let Ok(pat) = std::str::from_utf8(&needle[..1 + tag.len()]) {
+                                return outer_html.contains(pat);
+                            }
+                        }
+                        true
+                    });
+                    if relevant {
+                        kept.push_str(prelude);
+                        kept.push('{');
+                        kept.push_str(body);
+                        kept.push('}');
+                    }
+                    rest = &after_open[close + 1..];
+                }
+                kept
+            };
+
+            // Inject matching document SVG presentation CSS rules and inherited
+            // ancestor `fill`/`stroke` rules with `var(--...)` and `currentColor`
             // resolved against this `<svg>`'s Stylo computed styles.
-            if !svg_css.is_empty() || !inherited_svg_css.is_empty() {
+            if !filtered_svg_css.is_empty() || !inherited_svg_css.is_empty() {
                 let raw_css = if inherited_svg_css.is_empty() {
-                    svg_css.to_string()
-                } else if svg_css.is_empty() {
+                    filtered_svg_css
+                } else if filtered_svg_css.is_empty() {
                     inherited_svg_css
                 } else {
-                    format!("{inherited_svg_css}\n{svg_css}")
+                    format!("{inherited_svg_css}\n{filtered_svg_css}")
                 };
                 let resolved_css = if let Some(styles) = doc.get_node(container_node_id).and_then(|n| n.primary_styles()) {
                     let mut css = crate::node::resolve_css_vars_in_attr(&raw_css, &styles, 0);

@@ -2317,6 +2317,7 @@ function __zippScrollMetrics(json) {
 // The element `focus()` was last called on, since the host last asked, by its
 // number; -1 when nothing asked for focus.
 function __zippTakeFocus() {
+    if (typeof __zippFocusDirty !== "undefined") __zippFocusDirty = false;
     var node = document._focusRequest;
     document._focusRequest = null;
     return node && typeof node.__zid === "number" ? node.__zid : -1;
@@ -5713,6 +5714,8 @@ fn screenshot(url: &str, out_path: &str, width: u32, height: u32) -> bool {
     // time anyone looks at it, so settling is the honest comparison point.
     doc.as_mut().resolve(0.0);
     doc.as_mut().resolve(ANIMATION_SETTLE_SECS);
+    let layout_ms = t_layout.elapsed().as_millis();
+    let t_settle = std::time::Instant::now();
     // Pump the live document loop so async mount effects, dynamic imports,
     // Web Workers (e.g. SoftN container/archive workers), JS-driven `<video>`,
     // and initial WebGL frames all settle before clicks or capture.
@@ -5730,7 +5733,9 @@ fn screenshot(url: &str, out_path: &str, width: u32, height: u32) -> bool {
             let next_timer = doc.run_tasks();
             let anim = doc.animation_frame();
             let net_busy = doc.poll(None) || !net_provider.is_empty();
-            doc.as_mut().resolve(ANIMATION_SETTLE_SECS * 1.5);
+            if doc.as_ref().is_layout_stale() || doc.as_ref().needs_style_resolve() {
+                doc.as_mut().resolve(ANIMATION_SETTLE_SECS * 1.5);
+            }
             if worker::has_active() || net_busy {
                 quiet = 0;
             } else if anim {
@@ -5757,7 +5762,9 @@ fn screenshot(url: &str, out_path: &str, width: u32, height: u32) -> bool {
             let _ = doc.run_tasks();
             let _ = doc.animation_frame();
             let _ = doc.poll(None);
-            doc.as_mut().resolve(ANIMATION_SETTLE_SECS * 2.0);
+            if doc.as_ref().is_layout_stale() || doc.as_ref().needs_style_resolve() {
+                doc.as_mut().resolve(ANIMATION_SETTLE_SECS * 2.0);
+            }
         }
     }
     // Wait briefly for any active `<video>` players (both static markup and
@@ -5789,10 +5796,12 @@ fn screenshot(url: &str, out_path: &str, width: u32, height: u32) -> bool {
                 std::thread::sleep(std::time::Duration::from_millis(30));
             }
             let _ = zipp_dom::Document::run_tasks(&mut doc);
-            doc.as_mut().resolve(ANIMATION_SETTLE_SECS * 2.0);
+            if doc.as_ref().is_layout_stale() || doc.as_ref().needs_style_resolve() {
+                doc.as_mut().resolve(ANIMATION_SETTLE_SECS * 2.0);
+            }
         }
     }
-    let layout_ms = t_layout.elapsed().as_millis();
+    let settle_ms = t_settle.elapsed().as_millis();
 
     // `ZIPP_RESIZE=w,h[;w,h...]` lays the page out at the requested size first,
     // then resizes the viewport through each size in turn, the way dragging the
@@ -6031,7 +6040,7 @@ fn screenshot(url: &str, out_path: &str, width: u32, height: u32) -> bool {
     let paint_ms = t_paint.elapsed().as_millis();
 
     crate::blog!(
-        "[PERF] Render: parse={parse_ms}ms net-wait={net_ms}ms layout={layout_ms}ms paint={paint_ms}ms"
+        "[PERF] Render: parse={parse_ms}ms net-wait={net_ms}ms layout={layout_ms}ms settle={settle_ms}ms paint={paint_ms}ms"
     );
 
     worker::terminate_page(shot_page);
@@ -8842,12 +8851,19 @@ fn show_canvas_frames(
             &owned_flids
         }
     };
-    for (flid, (width, height, rgba)) in frames {
+    for (flid, shown) in frames {
         let Some(&node) = flids.get(&flid) else {
             continue;
         };
         if let Some(element) = doc.get_node_mut(node).and_then(|n| n.element_data_mut()) {
-            let image = RasterImageData::new(width, height, rgba);
+            let image = RasterImageData::from_blob(
+                shown.width,
+                shown.height,
+                shown.data,
+                shown.is_opaque,
+                shown.is_premultiplied,
+                shown.flip_y,
+            );
             element.special_data = SpecialElementData::Image(Box::new(ImageData::Raster(image)));
             doc.mark_canvas_dirty(node);
         }

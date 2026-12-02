@@ -498,6 +498,10 @@ pub struct RasterImageData {
     pub data: Blob<u8>,
     /// True when every pixel in `data` is known to have alpha == 255.
     pub is_opaque: bool,
+    /// True when RGB channels in `data` are already premultiplied by alpha.
+    pub is_premultiplied: bool,
+    /// True when rows in `data` are stored bottom-up (e.g. OpenGL `readPixels`).
+    pub flip_y: bool,
 }
 impl RasterImageData {
     pub fn new(width: u32, height: u32, data: Arc<Vec<u8>>) -> Self {
@@ -506,6 +510,8 @@ impl RasterImageData {
             height,
             data: Blob::new(data),
             is_opaque: false,
+            is_premultiplied: false,
+            flip_y: false,
         }
     }
 
@@ -515,6 +521,26 @@ impl RasterImageData {
             height,
             data: Blob::new(data),
             is_opaque,
+            is_premultiplied: false,
+            flip_y: false,
+        }
+    }
+
+    pub fn from_blob(
+        width: u32,
+        height: u32,
+        data: Blob<u8>,
+        is_opaque: bool,
+        is_premultiplied: bool,
+        flip_y: bool,
+    ) -> Self {
+        Self {
+            width,
+            height,
+            data,
+            is_opaque,
+            is_premultiplied,
+            flip_y,
         }
     }
 }

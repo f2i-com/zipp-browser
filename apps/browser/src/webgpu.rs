@@ -928,7 +928,15 @@ impl Gpu {
                 }
                 drop(data);
                 readback.unmap();
-                reply.frames.push(Frame { flid: canvas.flid, width: w, height: h, rgba });
+                reply.frames.push(Frame {
+                    flid: canvas.flid,
+                    width: w,
+                    height: h,
+                    rgba,
+                    is_opaque: false,
+                    is_premultiplied: false,
+                    flip_y: false,
+                });
             }
             _ => return Err("unsupported".into()),
         }

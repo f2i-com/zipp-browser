@@ -126,6 +126,10 @@ pub fn compute_canvas_damage(
                                 pos.object_fit,
                                 style::computed_values::object_fit::T::Fill
                             )
+                            || !matches!(
+                                st.get_svg().clip_path,
+                                style::values::computed::basic_shape::ClipPath::None
+                            )
                         {
                             allow_opaque = false;
                         }
@@ -157,7 +161,24 @@ pub fn compute_canvas_damage(
                         return true;
                     }
                     let bytes: &[u8] = img.data.as_ref();
-                    !bytes.is_empty() && bytes.chunks_exact(4).all(|px| px[3] == 255)
+                    if bytes.len() < 4 {
+                        return false;
+                    }
+                    // Reject transparent canvases in O(1) via 5-point corner+center
+                    // probe before falling back to a full alpha scan.
+                    let n_px = bytes.len() / 4;
+                    let w = (img.width as usize).max(1);
+                    let probes = [
+                        0,
+                        w.saturating_sub(1),
+                        n_px / 2,
+                        n_px.saturating_sub(w),
+                        n_px - 1,
+                    ];
+                    if !probes.iter().all(|&p| bytes.get(p * 4 + 3) == Some(&255)) {
+                        return false;
+                    }
+                    bytes.chunks_exact(4).all(|px| px[3] == 255)
                 })
                 .unwrap_or(false);
             if !is_opaque {

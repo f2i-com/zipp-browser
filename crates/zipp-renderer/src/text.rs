@@ -43,6 +43,7 @@ pub(crate) fn draw_inline_backgrounds<'a>(
     scene: &mut (impl PaintScene + BlurLayer),
     lines: impl Iterator<Item = Line<'a, TextBrush>>,
     doc: &BaseDocument,
+    root_id: usize,
     transform: Affine,
     scale: f64,
 ) {
@@ -70,8 +71,11 @@ pub(crate) fn draw_inline_backgrounds<'a>(
             let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
                 continue;
             };
-            let metrics = glyph_run.run().metrics();
             let id = glyph_run.style().brush.id;
+            if id == root_id {
+                continue;
+            }
+            let metrics = glyph_run.run().metrics();
             let x0 = glyph_run.offset() as f64;
             let x1 = x0 + glyph_run.advance() as f64;
             let baseline = glyph_run.baseline() as f64;
@@ -87,6 +91,9 @@ pub(crate) fn draw_inline_backgrounds<'a>(
                 }
                 _ => frags.push((id, x0, x1, top, bottom)),
             }
+        }
+        if frags.is_empty() {
+            continue;
         }
 
         let mut last_id: Option<usize> = None;

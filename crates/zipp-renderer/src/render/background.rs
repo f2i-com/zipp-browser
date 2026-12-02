@@ -172,6 +172,23 @@ impl ElementCx<'_> {
                 }
             };
 
+            // Fast path: a single non-tiled gradient covering the entire clip box
+            // with normal blend mode can fill `background_clip_path` directly,
+            // avoiding a full-framebuffer `RoundedPath` clip mask allocation/raster.
+            if !is_text_clip
+                && matches!(bg_blend, peniko::Mix::Normal)
+                && let Gradient(gradient) = segment
+                && self.try_draw_gradient_bg_direct(
+                    scene,
+                    gradient,
+                    idx,
+                    effective_clip,
+                    &background_clip_path,
+                )
+            {
+                continue;
+            }
+
             self.context.layer_manager.maybe_with_blend_layer(
                 scene,
                 true,
@@ -914,6 +931,69 @@ impl ElementCx<'_> {
                 );
             }
         }
+    }
+
+    /// Direct-fill fast path for a single gradient tile that completely covers
+    /// `clip_shape`, avoiding pushing a `RoundedPath` clip layer + 1 MB mask.
+    fn try_draw_gradient_bg_direct(
+        &self,
+        scene: &mut (impl PaintScene + crate::tinyskia::BlurLayer),
+        gradient: &style::values::computed::image::Gradient,
+        idx: usize,
+        background_clip: StyloBackgroundClip,
+        clip_shape: &impl kurbo::Shape,
+    ) -> bool {
+        let bg_styles = &self.style.get_background();
+        let background_origin = *get_cyclic(&bg_styles.background_origin.0, idx);
+        let origin_rect = self.resolve_bg_origin_rect(background_origin, idx);
+        let clip_rect = match background_clip {
+            StyloBackgroundClip::BorderBox | StyloBackgroundClip::Text => self.frame.border_box,
+            StyloBackgroundClip::PaddingBox => self.frame.padding_box,
+            StyloBackgroundClip::ContentBox => self.frame.content_box,
+        };
+        let (bg_pos, bg_size) = compute_background_position_and_background_size(
+            bg_styles,
+            origin_rect.width() / self.scale,
+            origin_rect.height() / self.scale,
+            idx,
+            BackgroundSizeComputeMode::Auto,
+        );
+        let tile_x0 = origin_rect.x0 + bg_pos.x * self.scale;
+        let tile_y0 = origin_rect.y0 + bg_pos.y * self.scale;
+        let tile_w = bg_size.width * self.scale;
+        let tile_h = bg_size.height * self.scale;
+        if !tile_w.is_finite() || !tile_h.is_finite() || tile_w <= 0.0 || tile_h <= 0.0 {
+            return false;
+        }
+        // Only bypass the clip layer when this single tile fully covers `clip_rect`.
+        if tile_x0 > clip_rect.x0 + 0.5
+            || tile_y0 > clip_rect.y0 + 0.5
+            || (tile_x0 + tile_w) < clip_rect.x1 - 0.5
+            || (tile_y0 + tile_h) < clip_rect.y1 - 0.5
+        {
+            return false;
+        }
+        let local_rect = Rect::new(0.0, 0.0, tile_w, tile_h);
+        let bounding_box = self.frame.border_box.bounding_box();
+        let current_color = self.style.clone_color();
+        let (peniko_grad, grad_xform) = to_peniko_gradient(
+            gradient,
+            local_rect,
+            bounding_box,
+            self.scale,
+            &current_color,
+        );
+        let brush = anyrender::Paint::Gradient(&peniko_grad);
+        let brush_xform = Affine::translate((tile_x0, tile_y0))
+            * grad_xform.unwrap_or(Affine::IDENTITY);
+        scene.fill(
+            peniko::Fill::NonZero,
+            self.transform,
+            brush,
+            Some(brush_xform),
+            clip_shape,
+        );
+        true
     }
 }
 

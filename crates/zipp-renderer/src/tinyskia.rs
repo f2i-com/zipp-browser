@@ -350,6 +350,118 @@ fn blend_pixel(dest: &mut [u8], src_r: u8, src_g: u8, src_b: u8, src_a: u8) {
     }
 }
 
+/// Source-over composite a PREMULTIPLIED RGBA pixel `(pr, pg, pb, sa)` onto
+/// premultiplied framebuffer pixel `dest`.
+#[inline(always)]
+fn blend_premul_pixel(dest: &mut [u8], pr: u8, pg: u8, pb: u8, sa: u8) {
+    if sa == 255 {
+        dest[0] = pr;
+        dest[1] = pg;
+        dest[2] = pb;
+        dest[3] = 255;
+    } else if sa > 0 {
+        let inv_sa = 255 - sa as u32;
+        dest[0] = (pr as u32 + div255(dest[0] as u32 * inv_sa)).min(255) as u8;
+        dest[1] = (pg as u32 + div255(dest[1] as u32 * inv_sa)).min(255) as u8;
+        dest[2] = (pb as u32 + div255(dest[2] as u32 * inv_sa)).min(255) as u8;
+        dest[3] = (sa as u32 + div255(dest[3] as u32 * inv_sa)).min(255) as u8;
+    } else if (pr | pg | pb) != 0 {
+        // Additive premultiplied pixel (`sa == 0` with non-zero RGB).
+        dest[0] = (dest[0] as u32 + pr as u32).min(255) as u8;
+        dest[1] = (dest[1] as u32 + pg as u32).min(255) as u8;
+        dest[2] = (dest[2] as u32 + pb as u32).min(255) as u8;
+    }
+}
+
+/// Source-over composite a premultiplied pixel modulated by mask/sampler coverage `cov` (0..=255).
+#[inline(always)]
+fn blend_premul_pixel_cov(dest: &mut [u8], pr: u8, pg: u8, pb: u8, sa: u8, cov: u32) {
+    if cov == 255 {
+        blend_premul_pixel(dest, pr, pg, pb, sa);
+    } else if cov > 0 {
+        let mr = div255(pr as u32 * cov) as u8;
+        let mg = div255(pg as u32 * cov) as u8;
+        let mb = div255(pb as u32 * cov) as u8;
+        let ma = div255(sa as u32 * cov) as u8;
+        blend_premul_pixel(dest, mr, mg, mb, ma);
+    }
+}
+
+/// Cache key for pre-rendered path & inset CSS box shadows (position-independent
+/// across scrolls and animation frames).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct PathShadowKey {
+    geom_hash: u64,
+    w: u32,
+    h: u32,
+    sigma_q: u32,
+    r: u8,
+    g: u8,
+    b: u8,
+    is_inset: bool,
+}
+
+#[cfg(feature = "svg")]
+struct CachedSvg {
+    _tree: Arc<usvg::Tree>,
+    pixmap: Pixmap,
+    pad_l: i32,
+    pad_t: i32,
+}
+
+#[derive(Clone)]
+struct CachedPathShadow {
+    pixmap: Option<Arc<Pixmap>>,
+    ds: u32,
+    off_x: i32,
+    off_y: i32,
+}
+
+/// Hash a `BezPath` in device space relative to `(origin_x, origin_y)` quantized
+/// to 1/4 pixel so identical shapes at scrolled positions share a cache entry.
+fn hash_bezpath_relative(
+    path: &kurbo::BezPath,
+    transform: Affine,
+    origin_x: f64,
+    origin_y: f64,
+    h: &mut impl std::hash::Hasher,
+) {
+    use std::hash::Hash;
+    let q = |p: kurbo::Point| -> (i32, i32) {
+        let tp = transform * p;
+        (
+            ((tp.x - origin_x) * 4.0).round() as i32,
+            ((tp.y - origin_y) * 4.0).round() as i32,
+        )
+    };
+    for el in path.elements() {
+        match *el {
+            kurbo::PathEl::MoveTo(p) => {
+                0u8.hash(h);
+                q(p).hash(h);
+            }
+            kurbo::PathEl::LineTo(p) => {
+                1u8.hash(h);
+                q(p).hash(h);
+            }
+            kurbo::PathEl::QuadTo(a, b) => {
+                2u8.hash(h);
+                q(a).hash(h);
+                q(b).hash(h);
+            }
+            kurbo::PathEl::CurveTo(a, b, c) => {
+                3u8.hash(h);
+                q(a).hash(h);
+                q(b).hash(h);
+                q(c).hash(h);
+            }
+            kurbo::PathEl::ClosePath => {
+                4u8.hash(h);
+            }
+        }
+    }
+}
+
 // ============================================================================
 // Clip region -- supports both axis-aligned rects and arbitrary (rounded) paths
 // ============================================================================
@@ -802,6 +914,9 @@ pub struct TinySkiaPainter {
     /// and RGB color (position-independent across scrolls and repaints).
     shadow_cache: FxHashMap<ShadowCacheKey, CachedShadow>,
     shadow_cache_bytes: usize,
+    /// Cache of pre-rendered arbitrary-path & inset CSS box-shadow pixmaps.
+    path_shadow_cache: FxHashMap<PathShadowKey, CachedPathShadow>,
+    path_shadow_cache_bytes: usize,
 
     /// Cache of pre-rasterized glyph alpha coverage masks keyed by font, glyph ID,
     /// variable-font coords, skew, and quantized pixel size (stored by value to avoid
@@ -809,9 +924,10 @@ pub struct TinySkiaPainter {
     glyph_cache: FxHashMap<GlyphCacheKey, CachedGlyph>,
 
     /// Cache of pre-rasterized SVG pixmaps keyed by `(Arc::as_ptr(tree), w_px, h_px)`.
-    /// Retains an `Arc<usvg::Tree>` clone so pointer identity cannot ABA-collide.
+    /// Stores `(tree_keepalive, pixmap, pad_left_px, pad_top_px)` so overhanging
+    /// strokes remain cached without ABA collisions.
     #[cfg(feature = "svg")]
-    svg_cache: FxHashMap<(usize, u32, u32), (Arc<usvg::Tree>, Pixmap)>,
+    svg_cache: FxHashMap<(usize, u32, u32), CachedSvg>,
     #[cfg(feature = "svg")]
     svg_cache_bytes: usize,
 
@@ -839,6 +955,8 @@ impl TinySkiaPainter {
             dirty: None,
             shadow_cache: FxHashMap::default(),
             shadow_cache_bytes: 0,
+            path_shadow_cache: FxHashMap::default(),
+            path_shadow_cache_bytes: 0,
             glyph_cache: FxHashMap::default(),
             #[cfg(feature = "svg")]
             svg_cache: FxHashMap::default(),
@@ -2067,29 +2185,11 @@ impl BlurLayer for TinySkiaPainter {
         if w == 0 || h == 0 {
             return;
         }
-        let Some(mut region) = Pixmap::new(w, h) else {
-            return;
-        };
-        let (backdrop_ref, is_offscreen) = if let Some(entry) = self.blur_stack.first() {
-            (entry.saved.as_ref(), true)
-        } else if let Some((saved, _, _)) = self
-            .layer_stack
-            .iter()
-            .find_map(|e| e.blend_offscreen.as_ref())
-        {
-            (saved.as_ref(), true)
-        } else {
-            (self.pixmap.as_ref(), false)
-        };
-        region.draw_pixmap(
-            -px0,
-            -py0,
-            backdrop_ref,
-            &tiny_skia::PixmapPaint::default(),
-            tiny_skia::Transform::identity(),
-            None,
-        );
-        apply_filter_ops(&mut region, ops);
+        let is_offscreen = !self.blur_stack.is_empty()
+            || self
+                .layer_stack
+                .iter()
+                .any(|e| e.blend_offscreen.is_some());
 
         let cw = (cx1 - cx0) as u32;
         let ch = (cy1 - cy0) as u32;
@@ -2114,7 +2214,203 @@ impl BlurLayer for TinySkiaPainter {
 
         let clipped_bounds = Rect::new(cx0 as f64, cy0 as f64, cx1 as f64, cy1 as f64);
         self.mark_dirty(clipped_bounds);
-        let clip_mask = self.clip_mask_for(clipped_bounds);
+        let clip_mask = if matches!(self.active_clip, Some(ClipRegion::Rect(_))) {
+            None
+        } else {
+            self.clip_mask_for(clipped_bounds)
+        };
+
+        // Fast path for live-canvas `backdrop-filter: blur(>= 6px)` (optionally
+        // combined with color filters like `saturate()` / `brightness()`): downsample
+        // directly from `self.pixmap` into a 1/2x or 1/4x pixmap, run the blur & color
+        // ops at reduced resolution (4x-16x fewer pixels, zero full-res copy Pixmap),
+        // and bilinearly upsample directly back onto `self.pixmap` in one pass.
+        let max_blur = ops
+            .iter()
+            .filter_map(|op| match *op {
+                FilterOp::Blur(r) => Some(r),
+                _ => None,
+            })
+            .fold(0.0f32, f32::max);
+        let has_drop_shadow = ops
+            .iter()
+            .any(|op| matches!(op, FilterOp::DropShadow { .. }));
+        if !is_offscreen && !has_drop_shadow && max_blur >= 6.0 && w >= 16 && h >= 16 {
+            let ds: usize = if max_blur >= 20.0 && w >= 32 && h >= 32 { 4 } else { 2 };
+            let sw = (w as usize).div_ceil(ds) as u32;
+            let sh = (h as usize).div_ceil(ds) as u32;
+            if let Some(mut small) = Pixmap::new(sw, sh) {
+                let bdata = self.pixmap.data();
+                let bw = self.pixmap.width() as usize;
+                let bh = self.pixmap.height() as usize;
+                let sdata = small.data_mut();
+                let sw_u = sw as usize;
+                let sh_u = sh as usize;
+                let shift = if ds == 4 { 4u32 } else { 2u32 };
+                let half = 1u32 << (shift - 1);
+                for sy in 0..sh_u {
+                    let by0 = (py0 as usize) + sy * ds;
+                    for sx in 0..sw_u {
+                        let bx0 = (px0 as usize) + sx * ds;
+                        let (mut ar, mut ag, mut ab, mut aa) = (0u32, 0u32, 0u32, 0u32);
+                        for dy in 0..ds {
+                            let y = (by0 + dy).min(bh - 1);
+                            let row = y * bw * 4;
+                            for dx in 0..ds {
+                                let x = (bx0 + dx).min(bw - 1);
+                                let i = row + x * 4;
+                                unsafe {
+                                    ar += *bdata.get_unchecked(i) as u32;
+                                    ag += *bdata.get_unchecked(i + 1) as u32;
+                                    ab += *bdata.get_unchecked(i + 2) as u32;
+                                    aa += *bdata.get_unchecked(i + 3) as u32;
+                                }
+                            }
+                        }
+                        let di = (sy * sw_u + sx) * 4;
+                        sdata[di] = ((ar + half) >> shift) as u8;
+                        sdata[di + 1] = ((ag + half) >> shift) as u8;
+                        sdata[di + 2] = ((ab + half) >> shift) as u8;
+                        sdata[di + 3] = ((aa + half) >> shift) as u8;
+                    }
+                }
+                let inv_ds = 1.0 / ds as f32;
+                for op in ops {
+                    match *op {
+                        FilterOp::Blur(r) => box_blur(&mut small, r * inv_ds),
+                        _ => apply_pixel_color_op(&mut small, op),
+                    }
+                }
+                // Bilinear upsample from `small` directly into `self.pixmap[cy0..cy1, cx0..cx1]`.
+                let rw = cw as usize;
+                let rh = ch as usize;
+                let mut x_taps = std::mem::take(&mut self.scratch_x_taps);
+                x_taps.clear();
+                x_taps.reserve(rw);
+                let max_sx = (sw_u - 1) as f32;
+                let max_sy = (sh_u - 1) as f32;
+                for col in 0..rw {
+                    let u = ((off_x + col) as f32 + 0.5) * inv_ds - 0.5;
+                    let uc = u.clamp(0.0, max_sx);
+                    let x0 = uc.floor() as usize;
+                    let x1 = (x0 + 1).min(sw_u - 1);
+                    let fx = ((uc - x0 as f32) * 256.0).round() as u32;
+                    x_taps.push((x0 * 4, x1 * 4, fx));
+                }
+                let src = small.data();
+                let src_stride = sw_u * 4;
+                let fb_w = self.pixmap.width() as usize;
+                let dst = self.pixmap.data_mut();
+                let sm_data = shape_mask.as_ref().map(|m| m.data());
+                let cm_data = clip_mask.as_deref().map(|m| m.data());
+                for row in 0..rh {
+                    let v = ((off_y + row) as f32 + 0.5) * inv_ds - 0.5;
+                    let vc = v.clamp(0.0, max_sy);
+                    let y0 = vc.floor() as usize;
+                    let y1 = (y0 + 1).min(sh_u - 1);
+                    let fy = ((vc - y0 as f32) * 256.0).round() as u32;
+                    let inv_fy = 256 - fy;
+                    let r0 = y0 * src_stride;
+                    let r1 = y1 * src_stride;
+                    let py = (cy0 as usize) + row;
+                    let dst_row = py * fb_w * 4;
+                    let sm_row = row * rw;
+                    let cm_row = py * fb_w;
+                    for (col, &(x0b, x1b, fx)) in x_taps.iter().enumerate() {
+                        let px_x = (cx0 as usize) + col;
+                        let sm_a = sm_data.map_or(255u32, |m| unsafe { *m.get_unchecked(sm_row + col) as u32 });
+                        if sm_a == 0 {
+                            continue;
+                        }
+                        let cm_a = cm_data.map_or(255u32, |m| unsafe { *m.get_unchecked(cm_row + px_x) as u32 });
+                        if cm_a == 0 {
+                            continue;
+                        }
+                        let inv_fx = 256 - fx;
+                        let w00 = inv_fx * inv_fy;
+                        let w10 = fx * inv_fy;
+                        let w01 = inv_fx * fy;
+                        let w11 = fx * fy;
+                        let i00 = r0 + x0b;
+                        let i10 = r0 + x1b;
+                        let i01 = r1 + x0b;
+                        let i11 = r1 + x1b;
+                        unsafe {
+                            let fr = ((*src.get_unchecked(i00) as u32 * w00
+                                + *src.get_unchecked(i10) as u32 * w10
+                                + *src.get_unchecked(i01) as u32 * w01
+                                + *src.get_unchecked(i11) as u32 * w11
+                                + 32768) >> 16) as u8;
+                            let fg = ((*src.get_unchecked(i00 + 1) as u32 * w00
+                                + *src.get_unchecked(i10 + 1) as u32 * w10
+                                + *src.get_unchecked(i01 + 1) as u32 * w01
+                                + *src.get_unchecked(i11 + 1) as u32 * w11
+                                + 32768) >> 16) as u8;
+                            let fb = ((*src.get_unchecked(i00 + 2) as u32 * w00
+                                + *src.get_unchecked(i10 + 2) as u32 * w10
+                                + *src.get_unchecked(i01 + 2) as u32 * w01
+                                + *src.get_unchecked(i11 + 2) as u32 * w11
+                                + 32768) >> 16) as u8;
+                            let fa = ((*src.get_unchecked(i00 + 3) as u32 * w00
+                                + *src.get_unchecked(i10 + 3) as u32 * w10
+                                + *src.get_unchecked(i01 + 3) as u32 * w01
+                                + *src.get_unchecked(i11 + 3) as u32 * w11
+                                + 32768) >> 16) as u8;
+                            let di = dst_row + px_x * 4;
+                            let cov = if sm_a == 255 {
+                                cm_a
+                            } else if cm_a == 255 {
+                                sm_a
+                            } else {
+                                div255(sm_a * cm_a)
+                            };
+                            if cov == 255 {
+                                *dst.get_unchecked_mut(di) = fr;
+                                *dst.get_unchecked_mut(di + 1) = fg;
+                                *dst.get_unchecked_mut(di + 2) = fb;
+                                *dst.get_unchecked_mut(di + 3) = fa;
+                            } else if cov > 0 {
+                                let inv = 255 - cov;
+                                *dst.get_unchecked_mut(di) =
+                                    div255(fr as u32 * cov + *dst.get_unchecked(di) as u32 * inv) as u8;
+                                *dst.get_unchecked_mut(di + 1) =
+                                    div255(fg as u32 * cov + *dst.get_unchecked(di + 1) as u32 * inv) as u8;
+                                *dst.get_unchecked_mut(di + 2) =
+                                    div255(fb as u32 * cov + *dst.get_unchecked(di + 2) as u32 * inv) as u8;
+                                *dst.get_unchecked_mut(di + 3) =
+                                    div255(fa as u32 * cov + *dst.get_unchecked(di + 3) as u32 * inv) as u8;
+                            }
+                        }
+                    }
+                }
+                self.scratch_x_taps = x_taps;
+                return;
+            }
+        }
+
+        let Some(mut region) = Pixmap::new(w, h) else {
+            return;
+        };
+        let backdrop_ref = if let Some(entry) = self.blur_stack.first() {
+            entry.saved.as_ref()
+        } else if let Some((saved, _, _)) = self
+            .layer_stack
+            .iter()
+            .find_map(|e| e.blend_offscreen.as_ref())
+        {
+            saved.as_ref()
+        } else {
+            self.pixmap.as_ref()
+        };
+        region.draw_pixmap(
+            -px0,
+            -py0,
+            backdrop_ref,
+            &tiny_skia::PixmapPaint::default(),
+            tiny_skia::Transform::identity(),
+            None,
+        );
+        apply_filter_ops(&mut region, ops);
 
         if is_offscreen {
             // Inside an offscreen mask/blend group: write filtered backdrop masked by
@@ -2271,17 +2567,27 @@ impl BlurLayer for TinySkiaPainter {
         }
         let tx = coeffs[4];
         let ty = coeffs[5];
-        let bounds = Rect::new(tx, ty, tx + w_px as f64, ty + h_px as f64);
+        // Pad the cached pixmap when `overflow: visible` strokes/shapes extend outside
+        // `0..svg_w, 0..svg_h` so stroked icons still hit the SVG cache without clipping.
+        let sx = w_px as f64 / svg_w;
+        let sy = h_px as f64 / svg_h;
+        let ab = svg.root().abs_bounding_box();
+        let pad_l = ((-ab.left() as f64 * sx).ceil() as i32).max(0);
+        let pad_t = ((-ab.top() as f64 * sy).ceil() as i32).max(0);
+        let pad_r = (((ab.right() as f64 - svg_w) * sx).ceil() as i32).max(0);
+        let pad_b = (((ab.bottom() as f64 - svg_h) * sy).ceil() as i32).max(0);
+        let cw = w_px.saturating_add((pad_l + pad_r) as u32);
+        let ch = h_px.saturating_add((pad_t + pad_b) as u32);
+        let bounds = Rect::new(
+            tx - pad_l as f64,
+            ty - pad_t as f64,
+            tx - pad_l as f64 + cw as f64,
+            ty - pad_t as f64 + ch as f64,
+        );
         if self.is_culled(bounds) {
             return;
         }
-        if w_px > MAX_CACHED_SVG_DIM || h_px > MAX_CACHED_SVG_DIM {
-            anyrender_svg::render_svg_tree(self, svg, transform);
-            return;
-        }
-        // Do not clip `overflow: visible` SVGs whose strokes/shapes extend outside `0..svg_w, 0..svg_h`.
-        let ab = svg.root().abs_bounding_box();
-        if ab.left() < -0.5 || ab.top() < -0.5 || ab.right() > svg_size.width() + 0.5 || ab.bottom() > svg_size.height() + 0.5 {
+        if cw > MAX_CACHED_SVG_DIM || ch > MAX_CACHED_SVG_DIM {
             anyrender_svg::render_svg_tree(self, svg, transform);
             return;
         }
@@ -2291,29 +2597,30 @@ impl BlurLayer for TinySkiaPainter {
         let mask = self.clip_mask_for(bounds);
         let tx_i = tx.round() as i32;
         let ty_i = ty.round() as i32;
-        if let Some((_, cached_pm)) = self.svg_cache.get(&key) {
+        if let Some(cached) = self.svg_cache.get(&key) {
             self.pixmap.draw_pixmap(
-                tx_i,
-                ty_i,
-                cached_pm.as_ref(),
+                tx_i - cached.pad_l,
+                ty_i - cached.pad_t,
+                cached.pixmap.as_ref(),
                 &tiny_skia::PixmapPaint::default(),
                 tiny_skia::Transform::identity(),
                 mask.as_deref(),
             );
             return;
         }
-        let mut sub = TinySkiaPainter::new(w_px, h_px);
-        let local_xform = Affine::scale_non_uniform(w_px as f64 / svg_w, h_px as f64 / svg_h);
+        let mut sub = TinySkiaPainter::new(cw, ch);
+        let local_xform = Affine::translate((pad_l as f64, pad_t as f64))
+            * Affine::scale_non_uniform(sx, sy);
         anyrender_svg::render_svg_tree(&mut sub, svg, local_xform);
         self.pixmap.draw_pixmap(
-            tx_i,
-            ty_i,
+            tx_i - pad_l,
+            ty_i - pad_t,
             sub.pixmap.as_ref(),
             &tiny_skia::PixmapPaint::default(),
             tiny_skia::Transform::identity(),
             mask.as_deref(),
         );
-        let entry_bytes = (w_px as usize) * (h_px as usize) * 4;
+        let entry_bytes = (cw as usize) * (ch as usize) * 4;
         if self.svg_cache.len() >= MAX_SVG_CACHE_ENTRIES
             || self.svg_cache_bytes + entry_bytes > MAX_SVG_CACHE_BYTES
         {
@@ -2321,7 +2628,15 @@ impl BlurLayer for TinySkiaPainter {
             self.svg_cache_bytes = 0;
         }
         self.svg_cache_bytes += entry_bytes;
-        self.svg_cache.insert(key, (Arc::clone(svg), sub.pixmap));
+        self.svg_cache.insert(
+            key,
+            CachedSvg {
+                _tree: Arc::clone(svg),
+                pixmap: sub.pixmap,
+                pad_l,
+                pad_t,
+            },
+        );
     }
 
     fn pop_filter_layer(&mut self) {
@@ -2480,6 +2795,116 @@ impl BlurLayer for TinySkiaPainter {
         if self.is_culled(raw_bounds) {
             return;
         }
+
+        // Position-independent shadow cache for reasonably sized path shadows
+        // (non-uniform border-radius cards/pills/buttons): avoids re-blurring on
+        // every frame & scroll step.
+        let full_w = raw_x1.saturating_sub(raw_x0);
+        let full_h = raw_y1.saturating_sub(raw_y0);
+        if full_w > 0 && full_h > 0 && full_w <= 2048 && full_h <= 2048 {
+            use std::hash::Hasher;
+            let origin_x = dev.x0.floor();
+            let origin_y = dev.y0.floor();
+            let mut hasher = rustc_hash::FxHasher::default();
+            hash_bezpath_relative(path, transform, origin_x, origin_y, &mut hasher);
+            let key = PathShadowKey {
+                geom_hash: hasher.finish(),
+                w: full_w as u32,
+                h: full_h as u32,
+                sigma_q: (sigma * 4.0).round() as u32,
+                r,
+                g,
+                b,
+                is_inset: false,
+            };
+            let entry = if let Some(cached) = self.path_shadow_cache.get(&key) {
+                cached.clone()
+            } else {
+                let dw = dev.width().round().max(1.0) as u32;
+                let dh = dev.height().round().max(1.0) as u32;
+                let ds: u32 = if sigma >= 10.0 && dw >= 32 && dh >= 32 {
+                    4
+                } else if sigma >= 3.0 && dw >= 16 && dh >= 16 {
+                    2
+                } else {
+                    1
+                };
+                let pad_ds = (pad as u32).div_ceil(ds);
+                let pad_px = (pad_ds * ds) as i32;
+                let cw = (full_w as u32).div_ceil(ds).max(1);
+                let ch = (full_h as u32).div_ceil(ds).max(1);
+                let cached = if let (Some(mut layer), Some(ts_path)) = (Pixmap::new(cw, ch), shape_to_path(path)) {
+                    let inv_ds = 1.0 / ds as f64;
+                    let local_ts = affine_to_transform(
+                        Affine::scale(inv_ds)
+                            * Affine::translate((pad_px as f64 - origin_x, pad_px as f64 - origin_y))
+                            * transform,
+                    );
+                    layer.fill_path(
+                        &ts_path,
+                        &make_paint(r, g, b, 255),
+                        FillRule::Winding,
+                        local_ts,
+                        None,
+                    );
+                    box_blur(&mut layer, sigma / ds as f32);
+                    let bytes = (cw as usize) * (ch as usize) * 4;
+                    if self.path_shadow_cache.len() >= 96
+                        || self.path_shadow_cache_bytes.saturating_add(bytes) > 24 * 1024 * 1024
+                    {
+                        self.path_shadow_cache.clear();
+                        self.path_shadow_cache_bytes = 0;
+                    }
+                    self.path_shadow_cache_bytes += bytes;
+                    CachedPathShadow {
+                        pixmap: Some(Arc::new(layer)),
+                        ds,
+                        off_x: -pad_px,
+                        off_y: -pad_px,
+                    }
+                } else {
+                    CachedPathShadow { pixmap: None, ds: 1, off_x: 0, off_y: 0 }
+                };
+                self.path_shadow_cache.insert(key, cached.clone());
+                cached
+            };
+            if let Some(ref pm) = entry.pixmap {
+                let draw_x0 = origin_x as i32 + entry.off_x;
+                let draw_y0 = origin_y as i32 + entry.off_y;
+                let draw_bounds = Rect::new(
+                    draw_x0 as f64,
+                    draw_y0 as f64,
+                    (draw_x0 + (pm.width() * entry.ds) as i32) as f64,
+                    (draw_y0 + (pm.height() * entry.ds) as i32) as f64,
+                );
+                self.mark_dirty(draw_bounds);
+                let mask = self.clip_mask_for(draw_bounds);
+                let paint = tiny_skia::PixmapPaint {
+                    opacity: a as f32 / 255.0,
+                    quality: if entry.ds > 1 {
+                        tiny_skia::FilterQuality::Bilinear
+                    } else {
+                        tiny_skia::FilterQuality::Nearest
+                    },
+                    ..Default::default()
+                };
+                if entry.ds > 1 {
+                    let ts = Transform::from_scale(entry.ds as f32, entry.ds as f32)
+                        .post_translate(draw_x0 as f32, draw_y0 as f32);
+                    self.pixmap.draw_pixmap(0, 0, pm.as_ref().as_ref(), &paint, ts, mask.as_deref());
+                } else {
+                    self.pixmap.draw_pixmap(
+                        draw_x0,
+                        draw_y0,
+                        pm.as_ref().as_ref(),
+                        &paint,
+                        Transform::identity(),
+                        mask.as_deref(),
+                    );
+                }
+            }
+            return;
+        }
         // Clamp blur surface to visible clip + `pad` so tall/wide shadows never
         // allocate and blur off-screen pixels while keeping edge pixels exact.
         let (fb_w, fb_h) = (self.pixmap.width() as i32, self.pixmap.height() as i32);
@@ -2573,6 +2998,184 @@ impl BlurLayer for TinySkiaPainter {
             0.0
         };
         let pad = (sigma * 3.0).ceil() as i32 + 2;
+
+        // Position-independent cache for inset box shadows (including crisp 1px
+        // glass highlights like `inset 0 1px 0 rgba(...)`): renders once with
+        // `padding_clip` baked into alpha and tightly crops to non-zero pixels so
+        // 1px highlights cache as ~2px-tall strips and blit in microseconds.
+        let full_x0 = dev.x0.floor() as i32;
+        let full_y0 = dev.y0.floor() as i32;
+        let full_x1 = dev.x1.ceil() as i32;
+        let full_y1 = dev.y1.ceil() as i32;
+        let full_w = full_x1.saturating_sub(full_x0);
+        let full_h = full_y1.saturating_sub(full_y0);
+        if full_w > 0 && full_h > 0 && full_w <= 2048 && full_h <= 2048 {
+            use std::hash::{Hash, Hasher};
+            let ox = full_x0 as f64;
+            let oy = full_y0 as f64;
+            let mut hasher = rustc_hash::FxHasher::default();
+            hash_bezpath_relative(padding_clip, transform, ox, oy, &mut hasher);
+            if let Some(hp) = hole_path {
+                1u8.hash(&mut hasher);
+                hash_bezpath_relative(hp, transform, ox, oy, &mut hasher);
+            } else {
+                0u8.hash(&mut hasher);
+            }
+            let key = PathShadowKey {
+                geom_hash: hasher.finish(),
+                w: full_w as u32,
+                h: full_h as u32,
+                sigma_q: (sigma * 4.0).round() as u32,
+                r,
+                g,
+                b,
+                is_inset: true,
+            };
+            let entry = if let Some(cached) = self.path_shadow_cache.get(&key) {
+                cached.clone()
+            } else {
+                let lw = (full_w.saturating_add(pad.saturating_mul(2))) as u32;
+                let lh = (full_h.saturating_add(pad.saturating_mul(2))) as u32;
+                let cached = if let Some(mut layer) = Pixmap::new(lw, lh) {
+                    let mut combined = Rect::new(0.0, 0.0, lw as f64, lh as f64).to_path(0.1);
+                    let local_aff = Affine::translate((pad as f64 - ox, pad as f64 - oy)) * transform;
+                    if let Some(hp) = hole_path {
+                        let mut transformed_hole = hp.clone();
+                        transformed_hole.apply_affine(local_aff);
+                        combined.extend(transformed_hole.elements().iter().copied());
+                    }
+                    if let Some(ts_path) = shape_to_path(&combined) {
+                        layer.fill_path(
+                            &ts_path,
+                            &make_paint(r, g, b, 255),
+                            FillRule::EvenOdd,
+                            Transform::identity(),
+                            None,
+                        );
+                    }
+                    if sigma >= 0.5 {
+                        blur_pixmap_adaptive(&mut layer, sigma);
+                    }
+                    let fw_u = full_w as u32;
+                    let fh_u = full_h as u32;
+                    let pmask = if bezpath_is_axis_aligned_rect(padding_clip, transform, full_x0, full_y0, full_x1, full_y1) {
+                        None
+                    } else if let Some(clip_ts_path) = shape_to_path(padding_clip) {
+                        let clip_ts = affine_to_transform(Affine::translate((-ox, -oy)) * transform);
+                        tiny_skia::Mask::new(fw_u, fh_u).map(|mut m| {
+                            m.fill_path(&clip_ts_path, FillRule::Winding, true, clip_ts);
+                            m
+                        })
+                    } else {
+                        None
+                    };
+                    // Find tight non-zero alpha bounding box inside `0..full_w, 0..full_h`.
+                    let src = layer.data();
+                    let layer_w = lw as usize;
+                    let pad_u = pad as usize;
+                    let pm_data = pmask.as_ref().map(|m| m.data());
+                    let (mut nz_x0, mut nz_y0, mut nz_x1, mut nz_y1) = (full_w as usize, full_h as usize, 0usize, 0usize);
+                    for row in 0..full_h as usize {
+                        let src_row = (pad_u + row) * layer_w * 4 + pad_u * 4;
+                        let pm_row = row * (full_w as usize);
+                        for col in 0..full_w as usize {
+                            let la = src[src_row + col * 4 + 3];
+                            if la == 0 {
+                                continue;
+                            }
+                            if let Some(pm) = pm_data
+                                && pm[pm_row + col] == 0
+                            {
+                                continue;
+                            }
+                            nz_x0 = nz_x0.min(col);
+                            nz_y0 = nz_y0.min(row);
+                            nz_x1 = nz_x1.max(col + 1);
+                            nz_y1 = nz_y1.max(row + 1);
+                        }
+                    }
+                    if nz_x1 > nz_x0 && nz_y1 > nz_y0 {
+                        let tw = (nz_x1 - nz_x0) as u32;
+                        let th = (nz_y1 - nz_y0) as u32;
+                        if let Some(mut tight) = Pixmap::new(tw, th) {
+                            let dst = tight.data_mut();
+                            let tw_u = tw as usize;
+                            for row in 0..th as usize {
+                                let sr = (pad_u + nz_y0 + row) * layer_w * 4 + (pad_u + nz_x0) * 4;
+                                let pr = (nz_y0 + row) * (full_w as usize) + nz_x0;
+                                let dr = row * tw_u * 4;
+                                for col in 0..tw_u {
+                                    let la = src[sr + col * 4 + 3] as u32;
+                                    if la == 0 {
+                                        continue;
+                                    }
+                                    let pm_a = pm_data.map_or(255u32, |m| m[pr + col] as u32);
+                                    let cov = if pm_a == 255 { la } else { div255(la * pm_a) };
+                                    if cov == 0 {
+                                        continue;
+                                    }
+                                    let di = dr + col * 4;
+                                    dst[di] = div255(r as u32 * cov) as u8;
+                                    dst[di + 1] = div255(g as u32 * cov) as u8;
+                                    dst[di + 2] = div255(b as u32 * cov) as u8;
+                                    dst[di + 3] = cov as u8;
+                                }
+                            }
+                            let bytes = (tw as usize) * (th as usize) * 4;
+                            if self.path_shadow_cache.len() >= 96
+                                || self.path_shadow_cache_bytes.saturating_add(bytes) > 24 * 1024 * 1024
+                            {
+                                self.path_shadow_cache.clear();
+                                self.path_shadow_cache_bytes = 0;
+                            }
+                            self.path_shadow_cache_bytes += bytes;
+                            CachedPathShadow {
+                                pixmap: Some(Arc::new(tight)),
+                                ds: 1,
+                                off_x: nz_x0 as i32,
+                                off_y: nz_y0 as i32,
+                            }
+                        } else {
+                            CachedPathShadow { pixmap: None, ds: 1, off_x: 0, off_y: 0 }
+                        }
+                    } else {
+                        CachedPathShadow { pixmap: None, ds: 1, off_x: 0, off_y: 0 }
+                    }
+                } else {
+                    CachedPathShadow { pixmap: None, ds: 1, off_x: 0, off_y: 0 }
+                };
+                self.path_shadow_cache.insert(key, cached.clone());
+                cached
+            };
+            if let Some(ref pm) = entry.pixmap {
+                let draw_x0 = full_x0 + entry.off_x;
+                let draw_y0 = full_y0 + entry.off_y;
+                let draw_bounds = Rect::new(
+                    draw_x0 as f64,
+                    draw_y0 as f64,
+                    (draw_x0 + pm.width() as i32) as f64,
+                    (draw_y0 + pm.height() as i32) as f64,
+                );
+                if !self.is_culled(draw_bounds) {
+                    self.mark_dirty(draw_bounds);
+                    let mask = self.clip_mask_for(draw_bounds);
+                    let paint = tiny_skia::PixmapPaint {
+                        opacity: a as f32 / 255.0,
+                        ..Default::default()
+                    };
+                    self.pixmap.draw_pixmap(
+                        draw_x0,
+                        draw_y0,
+                        pm.as_ref().as_ref(),
+                        &paint,
+                        Transform::identity(),
+                        mask.as_deref(),
+                    );
+                }
+            }
+            return;
+        }
+
         let lx0 = cx0 - pad;
         let ly0 = cy0 - pad;
         let raw_lw = (cx1 - cx0).saturating_add(pad.saturating_mul(2));
@@ -3170,15 +3773,16 @@ impl PaintScene for TinySkiaPainter {
         };
 
         // Viewport & active-clip culling BEFORE font parsing or glyph rasterization.
-        if self.is_culled(run_bounds.inflate(font_size as f64, font_size as f64)) {
+        // (`run_bounds` already includes `pad = font_size` on all four sides.)
+        if self.is_culled(run_bounds) {
             self.glyph_scratch = glyph_buf;
             return;
         }
 
         let font_bytes: &[u8] = font.data.as_ref();
-        self.mark_dirty(run_bounds.inflate(font_size as f64, font_size as f64));
-        let clip_mask = self.clip_mask_for(run_bounds);
+        self.mark_dirty(run_bounds);
         let clip_bbox = self.active_clip.as_ref().map(|c| c.bounding_box());
+        let is_rect_clip = matches!(self.active_clip, Some(ClipRegion::Rect(_)));
 
         // Fast cached alpha-coverage path for axis-aligned uniform-scale text,
         // including variable fonts and synthesized-italic glyph skews.
@@ -3210,6 +3814,14 @@ impl PaintScene for TinySkiaPainter {
             && (coeffs[0] - coeffs[3]).abs() < 1e-3
             && (font_size * coeffs[0] as f32) <= 256.0;
 
+        // Cached text clips directly against `(clip_x0, clip_y0, clip_x1, clip_y1)`
+        // so rectangular clips never need a 1 MB full-framebuffer `tiny_skia::Mask`.
+        let clip_mask = if can_cache && is_rect_clip {
+            None
+        } else {
+            self.clip_mask_for(run_bounds)
+        };
+
         if can_cache {
             let scale = coeffs[0] as f32;
             let tx = coeffs[4] as f32;
@@ -3226,12 +3838,21 @@ impl PaintScene for TinySkiaPainter {
             let fw = self.pixmap.width() as i32;
             let fh = self.pixmap.height() as i32;
             let (clip_x0, clip_y0, clip_x1, clip_y1) = if let Some(ref cb) = clip_bbox {
-                (
-                    (cb.x0.floor() as i32).clamp(0, fw),
-                    (cb.y0.floor() as i32).clamp(0, fh),
-                    (cb.x1.ceil() as i32).clamp(0, fw),
-                    (cb.y1.ceil() as i32).clamp(0, fh),
-                )
+                if is_rect_clip {
+                    (
+                        (cb.x0.round() as i32).clamp(0, fw),
+                        (cb.y0.round() as i32).clamp(0, fh),
+                        (cb.x1.round() as i32).clamp(0, fw),
+                        (cb.y1.round() as i32).clamp(0, fh),
+                    )
+                } else {
+                    (
+                        (cb.x0.floor() as i32).clamp(0, fw),
+                        (cb.y0.floor() as i32).clamp(0, fh),
+                        (cb.x1.ceil() as i32).clamp(0, fw),
+                        (cb.y1.ceil() as i32).clamp(0, fh),
+                    )
+                }
             } else {
                 (0, 0, fw, fh)
             };
@@ -3556,18 +4177,24 @@ impl PaintScene for TinySkiaPainter {
         let scale_y = coeffs[3] as f32;
         let dest_x = coeffs[4] as f32;
         let dest_y = coeffs[5] as f32;
+        let is_premul = matches!(
+            image.image.alpha_type,
+            peniko::ImageAlphaType::AlphaPremultiplied
+        );
 
         let sampler_alpha = (image.sampler.alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
         if sampler_alpha == 0 {
             return;
         }
-        // Rotated, skewed, or flipped (negative scale) images: delegate to
-        // tiny-skia's affine Pixmap blitter. Semi-transparent axis-aligned images
-        // stay on the zero-alloc direct sampler path below via `sampler_alpha`.
+        // Rotated, skewed, or horizontally flipped images: delegate to
+        // tiny-skia's affine Pixmap blitter. Vertical flips (`scale_y < 0`, e.g.
+        // OpenGL WebGL readPixels buffers) stay on the zero-alloc fast path below.
+        let flip_y = scale_y < 0.0;
+        let abs_scale_y = scale_y.abs();
         let is_non_axis_aligned = coeffs[1].abs() > 1e-4
             || coeffs[2].abs() > 1e-4
             || scale_x <= 0.0
-            || scale_y <= 0.0;
+            || abs_scale_y <= 0.0;
         if is_non_axis_aligned {
             let src_rect = Rect::new(0.0, 0.0, image_width as f64, image_height as f64);
             let p0 = transform * kurbo::Point::new(src_rect.x0, src_rect.y0);
@@ -3586,21 +4213,26 @@ impl PaintScene for TinySkiaPainter {
             self.mark_dirty(bounds);
             let clip_mask = self.clip_mask_for(bounds);
             let byte_len = (image_width as usize) * (image_height as usize) * 4;
-            let mut premul = vec![0u8; byte_len];
-            for (dst, src) in premul
-                .chunks_exact_mut(4)
-                .zip(source_pixels[..byte_len].chunks_exact(4))
-            {
-                let a = src[3] as u32;
-                if a == 255 {
-                    dst.copy_from_slice(src);
-                } else if a > 0 {
-                    dst[0] = div255(src[0] as u32 * a) as u8;
-                    dst[1] = div255(src[1] as u32 * a) as u8;
-                    dst[2] = div255(src[2] as u32 * a) as u8;
-                    dst[3] = src[3];
+            let premul = if is_premul {
+                source_pixels[..byte_len].to_vec()
+            } else {
+                let mut buf = vec![0u8; byte_len];
+                for (dst, src) in buf
+                    .chunks_exact_mut(4)
+                    .zip(source_pixels[..byte_len].chunks_exact(4))
+                {
+                    let a = src[3] as u32;
+                    if a == 255 {
+                        dst.copy_from_slice(src);
+                    } else if a > 0 {
+                        dst[0] = div255(src[0] as u32 * a) as u8;
+                        dst[1] = div255(src[1] as u32 * a) as u8;
+                        dst[2] = div255(src[2] as u32 * a) as u8;
+                        dst[3] = src[3];
+                    }
                 }
-            }
+                buf
+            };
             if let Some(size) = tiny_skia::IntSize::from_wh(image_width, image_height)
                 && let Some(pm) = Pixmap::from_vec(premul, size)
             {
@@ -3626,20 +4258,21 @@ impl PaintScene for TinySkiaPainter {
 
         // Destination rectangle dimensions (the scaled image size on screen)
         let dest_width = (image_width as f32 * scale_x).max(1.0);
-        let dest_height = (image_height as f32 * scale_y).max(1.0);
+        let dest_height = (image_height as f32 * abs_scale_y).max(1.0);
+        let top_y = if flip_y { dest_y - dest_height } else { dest_y };
 
         let framebuffer_width = self.pixmap.width() as i32;
         let framebuffer_height = self.pixmap.height() as i32;
         let dest_x_i = dest_x.floor() as i32;
-        let dest_y_i = dest_y.floor() as i32;
+        let dest_y_i = top_y.floor() as i32;
         let dest_w_i = dest_width.round() as i32;
         let dest_h_i = dest_height.round() as i32;
 
         let bounds = Rect::new(
             dest_x as f64,
-            dest_y as f64,
+            top_y as f64,
             (dest_x + dest_width) as f64,
-            (dest_y + dest_height) as f64,
+            (top_y + dest_height) as f64,
         );
         if self.is_culled(bounds) {
             return;
@@ -3647,9 +4280,14 @@ impl PaintScene for TinySkiaPainter {
 
         self.mark_dirty(bounds);
 
-        // Memoized clip mask: returns None when the image sits completely inside
-        // a rectangular clip, avoiding a full-framebuffer mask allocation per draw.
-        let clip_mask = self.clip_mask_for(bounds);
+        // Rectangular clips are enforced directly by `(min_px_x..max_px_x, min_px_y..max_px_y)`,
+        // avoiding a 1 MB full-framebuffer clip mask allocation.
+        let is_rect_clip = matches!(self.active_clip, Some(ClipRegion::Rect(_)));
+        let clip_mask = if is_rect_clip {
+            None
+        } else {
+            self.clip_mask_for(bounds)
+        };
         let clip_bbox = self.active_clip.as_ref().map(|c| c.bounding_box());
 
         let (mut min_px_x, mut min_px_y, mut max_px_x, mut max_px_y) = (
@@ -3659,10 +4297,17 @@ impl PaintScene for TinySkiaPainter {
             dest_y_i.saturating_add(dest_h_i).min(framebuffer_height),
         );
         if let Some(ref bbox) = clip_bbox {
-            min_px_x = min_px_x.max(bbox.x0.ceil() as i32);
-            min_px_y = min_px_y.max(bbox.y0.ceil() as i32);
-            max_px_x = max_px_x.min(bbox.x1.floor() as i32);
-            max_px_y = max_px_y.min(bbox.y1.floor() as i32);
+            if is_rect_clip {
+                min_px_x = min_px_x.max(bbox.x0.round() as i32);
+                min_px_y = min_px_y.max(bbox.y0.round() as i32);
+                max_px_x = max_px_x.min(bbox.x1.round() as i32);
+                max_px_y = max_px_y.min(bbox.y1.round() as i32);
+            } else {
+                min_px_x = min_px_x.max(bbox.x0.ceil() as i32);
+                min_px_y = min_px_y.max(bbox.y0.ceil() as i32);
+                max_px_x = max_px_x.min(bbox.x1.floor() as i32);
+                max_px_y = max_px_y.min(bbox.y1.floor() as i32);
+            }
         }
         if min_px_x >= max_px_x || min_px_y >= max_px_y {
             return;
@@ -3674,13 +4319,16 @@ impl PaintScene for TinySkiaPainter {
         let span_cols = (max_px_x - min_px_x) as usize;
         let framebuffer = self.pixmap.data_mut();
         let mask_data = clip_mask.as_deref().map(|m| m.data());
+        let iw = image_width as usize;
+        let ih = image_height as usize;
 
-        // Fast 1:1 unscaled opaque-sampler axis-aligned blit (Wayland windows, 1x canvases, crisp UI images):
-        // skips `src_x_bytes` allocation and copies opaque 4-pixel runs at near-memcpy speed.
-        if mask_data.is_none()
-            && sampler_alpha == 255
+        // Fast 1:1 unscaled opaque-sampler axis-aligned blit (Wayland windows, WebGL/2D
+        // canvases — BOTH unmasked and rounded-clip/clip-path masked!): skips 4-pixel
+        // transparent and zero-mask runs in 1 instruction and copies opaque 4-pixel runs
+        // at near-memcpy speed, avoiding the 4-tap bilinear fallback on clipped canvases.
+        if sampler_alpha == 255
             && (scale_x - 1.0).abs() < 1e-4
-            && (scale_y - 1.0).abs() < 1e-4
+            && (abs_scale_y - 1.0).abs() < 1e-4
             && min_px_x >= dest_x_i
             && min_px_y >= dest_y_i
             && (max_px_x - dest_x_i) <= image_width as i32
@@ -3688,37 +4336,125 @@ impl PaintScene for TinySkiaPainter {
         {
             let src_x0 = (min_px_x - dest_x_i) as usize * 4;
             let row_bytes = span_cols * 4;
-            for py in min_px_y..max_px_y {
-                let sy = (py - dest_y_i) as usize;
-                let src_row = &source_pixels[sy * src_row_stride + src_x0..sy * src_row_stride + src_x0 + row_bytes];
-                let dst_start = (py as usize) * fb_row_stride + (min_px_x as usize) * 4;
-                let dst_row = &mut framebuffer[dst_start..dst_start + row_bytes];
-                // Process 4 pixels (16 bytes) at a time: opaque runs copy directly with no branches.
-                let mut i = 0;
-                while i + 16 <= row_bytes {
-                    let s = &src_row[i..i + 16];
-                    if s[3] == 255 && s[7] == 255 && s[11] == 255 && s[15] == 255 {
-                        dst_row[i..i + 16].copy_from_slice(s);
-                    } else {
-                        for k in (0..16).step_by(4) {
-                            let sa = s[k + 3];
-                            if sa == 255 {
-                                dst_row[i + k..i + k + 4].copy_from_slice(&s[k..k + 4]);
-                            } else if sa > 0 {
-                                blend_pixel(&mut dst_row[i + k..i + k + 4], s[k], s[k + 1], s[k + 2], sa);
+            if let Some(mdata) = mask_data {
+                for py in min_px_y..max_px_y {
+                    let dy = (py - dest_y_i) as usize;
+                    let sy = if flip_y { ih - 1 - dy } else { dy };
+                    let src_row = &source_pixels[sy * src_row_stride + src_x0..sy * src_row_stride + src_x0 + row_bytes];
+                    let dst_start = (py as usize) * fb_row_stride + (min_px_x as usize) * 4;
+                    let dst_row = &mut framebuffer[dst_start..dst_start + row_bytes];
+                    let m_start = (py as usize) * fb_w + (min_px_x as usize);
+                    let m_row = &mdata[m_start..m_start + span_cols];
+
+                    let mut col = 0usize;
+                    while col + 4 <= span_cols {
+                        let m4 = u32::from_ne_bytes([m_row[col], m_row[col + 1], m_row[col + 2], m_row[col + 3]]);
+                        if m4 == 0 {
+                            col += 4;
+                            continue;
+                        }
+                        let i = col * 4;
+                        let s = &src_row[i..i + 16];
+                        if u128::from_ne_bytes(s.try_into().unwrap()) == 0 {
+                            col += 4;
+                            continue;
+                        }
+                        if m4 == u32::MAX {
+                            if s[3] == 255 && s[7] == 255 && s[11] == 255 && s[15] == 255 {
+                                dst_row[i..i + 16].copy_from_slice(s);
+                            } else {
+                                for p in 0..4 {
+                                    let k = p * 4;
+                                    let sa = s[k + 3];
+                                    if sa == 255 {
+                                        dst_row[i + k..i + k + 4].copy_from_slice(&s[k..k + 4]);
+                                    } else if is_premul {
+                                        blend_premul_pixel(&mut dst_row[i + k..i + k + 4], s[k], s[k + 1], s[k + 2], sa);
+                                    } else if sa > 0 {
+                                        blend_pixel(&mut dst_row[i + k..i + k + 4], s[k], s[k + 1], s[k + 2], sa);
+                                    }
+                                }
+                            }
+                        } else {
+                            for p in 0..4 {
+                                let mc = m_row[col + p] as u32;
+                                if mc == 0 {
+                                    continue;
+                                }
+                                let k = p * 4;
+                                let sa = s[k + 3];
+                                if mc == 255 && sa == 255 {
+                                    dst_row[i + k..i + k + 4].copy_from_slice(&s[k..k + 4]);
+                                } else if is_premul {
+                                    blend_premul_pixel_cov(&mut dst_row[i + k..i + k + 4], s[k], s[k + 1], s[k + 2], sa, mc);
+                                } else if sa > 0 {
+                                    let eff_a = if mc == 255 { sa as u32 } else { div255(sa as u32 * mc) };
+                                    if eff_a > 0 {
+                                        blend_pixel(&mut dst_row[i + k..i + k + 4], s[k], s[k + 1], s[k + 2], eff_a as u8);
+                                    }
+                                }
                             }
                         }
+                        col += 4;
                     }
-                    i += 16;
+                    while col < span_cols {
+                        let mc = m_row[col] as u32;
+                        if mc > 0 {
+                            let i = col * 4;
+                            let sa = src_row[i + 3];
+                            if mc == 255 && sa == 255 {
+                                dst_row[i..i + 4].copy_from_slice(&src_row[i..i + 4]);
+                            } else if is_premul {
+                                blend_premul_pixel_cov(&mut dst_row[i..i + 4], src_row[i], src_row[i + 1], src_row[i + 2], sa, mc);
+                            } else if sa > 0 {
+                                let eff_a = if mc == 255 { sa as u32 } else { div255(sa as u32 * mc) };
+                                if eff_a > 0 {
+                                    blend_pixel(&mut dst_row[i..i + 4], src_row[i], src_row[i + 1], src_row[i + 2], eff_a as u8);
+                                }
+                            }
+                        }
+                        col += 1;
+                    }
                 }
-                while i + 4 <= row_bytes {
-                    let sa = src_row[i + 3];
-                    if sa == 255 {
-                        dst_row[i..i + 4].copy_from_slice(&src_row[i..i + 4]);
-                    } else if sa > 0 {
-                        blend_pixel(&mut dst_row[i..i + 4], src_row[i], src_row[i + 1], src_row[i + 2], sa);
+            } else {
+                for py in min_px_y..max_px_y {
+                    let dy = (py - dest_y_i) as usize;
+                    let sy = if flip_y { ih - 1 - dy } else { dy };
+                    let src_row = &source_pixels[sy * src_row_stride + src_x0..sy * src_row_stride + src_x0 + row_bytes];
+                    let dst_start = (py as usize) * fb_row_stride + (min_px_x as usize) * 4;
+                    let dst_row = &mut framebuffer[dst_start..dst_start + row_bytes];
+                    // Process 4 pixels (16 bytes) at a time: fully transparent runs skip
+                    // in 1 check and fully opaque runs copy directly with no branches.
+                    let mut i = 0;
+                    while i + 16 <= row_bytes {
+                        let s = &src_row[i..i + 16];
+                        if s[3] == 255 && s[7] == 255 && s[11] == 255 && s[15] == 255 {
+                            dst_row[i..i + 16].copy_from_slice(s);
+                        } else if u128::from_ne_bytes(s.try_into().unwrap()) != 0 {
+                            for k in (0..16).step_by(4) {
+                                let sa = s[k + 3];
+                                if sa == 255 {
+                                    dst_row[i + k..i + k + 4].copy_from_slice(&s[k..k + 4]);
+                                } else if is_premul {
+                                    blend_premul_pixel(&mut dst_row[i + k..i + k + 4], s[k], s[k + 1], s[k + 2], sa);
+                                } else if sa > 0 {
+                                    blend_pixel(&mut dst_row[i + k..i + k + 4], s[k], s[k + 1], s[k + 2], sa);
+                                }
+                            }
+                        }
+                        i += 16;
                     }
-                    i += 4;
+                    while i + 4 <= row_bytes {
+                        let sa = src_row[i + 3];
+                        if sa == 255 {
+                            dst_row[i..i + 4].copy_from_slice(&src_row[i..i + 4]);
+                        } else if is_premul {
+                            blend_premul_pixel(&mut dst_row[i..i + 4], src_row[i], src_row[i + 1], src_row[i + 2], sa);
+                        } else if sa > 0 {
+                            blend_pixel(&mut dst_row[i..i + 4], src_row[i], src_row[i + 1], src_row[i + 2], sa);
+                        }
+                        i += 4;
+                    }
                 }
             }
             return;
@@ -3743,7 +4479,8 @@ impl PaintScene for TinySkiaPainter {
 
             for py in min_px_y..max_px_y {
                 let row = (py - dest_y_i) as f32;
-                let src_row = ((row * sample_ratio_y) as u32).min(max_src_row) as usize;
+                let raw_row = ((row * sample_ratio_y) as u32).min(max_src_row) as usize;
+                let src_row = if flip_y { ih - 1 - raw_row } else { raw_row };
                 let src_row_base = src_row * src_row_stride;
                 let dst_row_base = (py as usize) * fb_row_stride + (min_px_x as usize) * 4;
 
@@ -3759,29 +4496,40 @@ impl PaintScene for TinySkiaPainter {
                         let si = src_row_base + sx;
                         let di = dst_row_base + i * 4;
                         unsafe {
+                            let sr = *source_pixels.get_unchecked(si);
+                            let sg = *source_pixels.get_unchecked(si + 1);
+                            let sb = *source_pixels.get_unchecked(si + 2);
                             let sa = *source_pixels.get_unchecked(si + 3) as u32;
-                            if sa == 0 {
-                                continue;
-                            }
-                            let mut eff_a = if mc == 255 { sa } else { div255(sa * mc) };
-                            if sampler_alpha < 255 {
-                                eff_a = div255(eff_a * sampler_alpha);
-                            }
-                            if eff_a == 0 {
-                                continue;
-                            }
-                            if eff_a == 255 {
-                                framebuffer
-                                    .get_unchecked_mut(di..di + 4)
-                                    .copy_from_slice(source_pixels.get_unchecked(si..si + 4));
+                            if is_premul {
+                                if sa == 0 && (sr | sg | sb) == 0 {
+                                    continue;
+                                }
+                                let cov = if sampler_alpha == 255 { mc } else { div255(mc * sampler_alpha) };
+                                if cov == 255 && sa == 255 {
+                                    framebuffer
+                                        .get_unchecked_mut(di..di + 4)
+                                        .copy_from_slice(source_pixels.get_unchecked(si..si + 4));
+                                } else {
+                                    blend_premul_pixel_cov(framebuffer.get_unchecked_mut(di..di + 4), sr, sg, sb, sa as u8, cov);
+                                }
                             } else {
-                                blend_pixel(
-                                    framebuffer.get_unchecked_mut(di..di + 4),
-                                    *source_pixels.get_unchecked(si),
-                                    *source_pixels.get_unchecked(si + 1),
-                                    *source_pixels.get_unchecked(si + 2),
-                                    eff_a as u8,
-                                );
+                                if sa == 0 {
+                                    continue;
+                                }
+                                let mut eff_a = if mc == 255 { sa } else { div255(sa * mc) };
+                                if sampler_alpha < 255 {
+                                    eff_a = div255(eff_a * sampler_alpha);
+                                }
+                                if eff_a == 0 {
+                                    continue;
+                                }
+                                if eff_a == 255 {
+                                    framebuffer
+                                        .get_unchecked_mut(di..di + 4)
+                                        .copy_from_slice(source_pixels.get_unchecked(si..si + 4));
+                                } else {
+                                    blend_pixel(framebuffer.get_unchecked_mut(di..di + 4), sr, sg, sb, eff_a as u8);
+                                }
                             }
                         }
                     }
@@ -3791,14 +4539,19 @@ impl PaintScene for TinySkiaPainter {
                         let di = dst_row_base + i * 4;
                         unsafe {
                             let sa = *source_pixels.get_unchecked(si + 3);
-                            if sa == 0 {
-                                continue;
-                            }
                             if sa == 255 {
                                 framebuffer
                                     .get_unchecked_mut(di..di + 4)
                                     .copy_from_slice(source_pixels.get_unchecked(si..si + 4));
-                            } else {
+                            } else if is_premul {
+                                blend_premul_pixel(
+                                    framebuffer.get_unchecked_mut(di..di + 4),
+                                    *source_pixels.get_unchecked(si),
+                                    *source_pixels.get_unchecked(si + 1),
+                                    *source_pixels.get_unchecked(si + 2),
+                                    sa,
+                                );
+                            } else if sa > 0 {
                                 blend_pixel(
                                     framebuffer.get_unchecked_mut(di..di + 4),
                                     *source_pixels.get_unchecked(si),
@@ -3819,8 +4572,6 @@ impl PaintScene for TinySkiaPainter {
         // downscaling, area box-average when downscaling > 2x so high-res photos &
         // retina avatars look crisp and alias-free like Chrome/Firefox).
         let use_box_downscale = sample_ratio_x > 2.0 || sample_ratio_y > 2.0;
-        let iw = image_width as usize;
-        let ih = image_height as usize;
 
         if use_box_downscale {
             // Fast 2x2..4x4 area box filter with precomputed X taps and bit-exact
@@ -3850,7 +4601,8 @@ impl PaintScene for TinySkiaPainter {
                     let row_f = (py - dest_y_i) as f32 * sample_ratio_y;
                     let mut sy_offsets = [0usize; 4];
                     for (ty, slot) in sy_offsets.iter_mut().enumerate().take(taps_y) {
-                        let sy = ((row_f + (ty as f32 + 0.5) * step_y) as usize).min(ih - 1);
+                        let sy_raw = ((row_f + (ty as f32 + 0.5) * step_y) as usize).min(ih - 1);
+                        let sy = if flip_y { ih - 1 - sy_raw } else { sy_raw };
                         *slot = sy * src_row_stride;
                     }
                     let dst_row_base = (py as usize) * fb_row_stride + (min_px_x as usize) * 4;
@@ -3874,29 +4626,39 @@ impl PaintScene for TinySkiaPainter {
                             }
                         }
                         let a = ((sa + half_taps) * recip) >> 20;
-                        if a == 0 {
-                            continue;
-                        }
-                        let mut eff_a = if mc == 255 { a } else { div255(a * mc) };
-                        if sampler_alpha < 255 {
-                            eff_a = div255(eff_a * sampler_alpha);
-                        }
-                        if eff_a == 0 {
-                            continue;
-                        }
                         let r = (((sr + half_taps) * recip) >> 20) as u8;
                         let g = (((sg + half_taps) * recip) >> 20) as u8;
                         let b = (((sb + half_taps) * recip) >> 20) as u8;
                         let di = dst_row_base + i * 4;
-                        unsafe {
-                            if eff_a == 255 {
-                                let d = framebuffer.get_unchecked_mut(di..di + 4);
-                                d[0] = r;
-                                d[1] = g;
-                                d[2] = b;
-                                d[3] = 255;
-                            } else {
-                                blend_pixel(framebuffer.get_unchecked_mut(di..di + 4), r, g, b, eff_a as u8);
+                        if is_premul {
+                            if a == 0 && (r | g | b) == 0 {
+                                continue;
+                            }
+                            let cov = if sampler_alpha == 255 { mc } else { div255(mc * sampler_alpha) };
+                            unsafe {
+                                blend_premul_pixel_cov(framebuffer.get_unchecked_mut(di..di + 4), r, g, b, a as u8, cov);
+                            }
+                        } else {
+                            if a == 0 {
+                                continue;
+                            }
+                            let mut eff_a = if mc == 255 { a } else { div255(a * mc) };
+                            if sampler_alpha < 255 {
+                                eff_a = div255(eff_a * sampler_alpha);
+                            }
+                            if eff_a == 0 {
+                                continue;
+                            }
+                            unsafe {
+                                if eff_a == 255 {
+                                    let d = framebuffer.get_unchecked_mut(di..di + 4);
+                                    d[0] = r;
+                                    d[1] = g;
+                                    d[2] = b;
+                                    d[3] = 255;
+                                } else {
+                                    blend_pixel(framebuffer.get_unchecked_mut(di..di + 4), r, g, b, eff_a as u8);
+                                }
                             }
                         }
                     }
@@ -3906,7 +4668,8 @@ impl PaintScene for TinySkiaPainter {
                     let row_f = (py - dest_y_i) as f32 * sample_ratio_y;
                     let mut sy_offsets = [0usize; 4];
                     for (ty, slot) in sy_offsets.iter_mut().enumerate().take(taps_y) {
-                        let sy = ((row_f + (ty as f32 + 0.5) * step_y) as usize).min(ih - 1);
+                        let sy_raw = ((row_f + (ty as f32 + 0.5) * step_y) as usize).min(ih - 1);
+                        let sy = if flip_y { ih - 1 - sy_raw } else { sy_raw };
                         *slot = sy * src_row_stride;
                     }
                     let dst_row_base = (py as usize) * fb_row_stride + (min_px_x as usize) * 4;
@@ -3925,30 +4688,39 @@ impl PaintScene for TinySkiaPainter {
                             }
                         }
                         let a = ((sa + half_taps) * recip) >> 20;
-                        if a == 0 {
-                            continue;
-                        }
-                        let eff_a = if sampler_alpha == 255 {
-                            a
-                        } else {
-                            div255(a * sampler_alpha)
-                        };
-                        if eff_a == 0 {
-                            continue;
-                        }
                         let r = (((sr + half_taps) * recip) >> 20) as u8;
                         let g = (((sg + half_taps) * recip) >> 20) as u8;
                         let b = (((sb + half_taps) * recip) >> 20) as u8;
                         let di = dst_row_base + i * 4;
-                        unsafe {
-                            if eff_a == 255 {
-                                let d = framebuffer.get_unchecked_mut(di..di + 4);
-                                d[0] = r;
-                                d[1] = g;
-                                d[2] = b;
-                                d[3] = 255;
+                        if is_premul {
+                            if a == 0 && (r | g | b) == 0 {
+                                continue;
+                            }
+                            unsafe {
+                                blend_premul_pixel_cov(framebuffer.get_unchecked_mut(di..di + 4), r, g, b, a as u8, sampler_alpha);
+                            }
+                        } else {
+                            if a == 0 {
+                                continue;
+                            }
+                            let eff_a = if sampler_alpha == 255 {
+                                a
                             } else {
-                                blend_pixel(framebuffer.get_unchecked_mut(di..di + 4), r, g, b, eff_a as u8);
+                                div255(a * sampler_alpha)
+                            };
+                            if eff_a == 0 {
+                                continue;
+                            }
+                            unsafe {
+                                if eff_a == 255 {
+                                    let d = framebuffer.get_unchecked_mut(di..di + 4);
+                                    d[0] = r;
+                                    d[1] = g;
+                                    d[2] = b;
+                                    d[3] = 255;
+                                } else {
+                                    blend_pixel(framebuffer.get_unchecked_mut(di..di + 4), r, g, b, eff_a as u8);
+                                }
                             }
                         }
                     }
@@ -3971,7 +4743,12 @@ impl PaintScene for TinySkiaPainter {
 
             if let Some(mdata) = mask_data {
                 for py in min_px_y..max_px_y {
-                    let v = ((py - dest_y_i) as f32 + 0.5) * sample_ratio_y - 0.5;
+                    let row = (py - dest_y_i) as f32;
+                    let v = if flip_y {
+                        (dest_height - (row + 0.5)) * sample_ratio_y - 0.5
+                    } else {
+                        (row + 0.5) * sample_ratio_y - 0.5
+                    };
                     let v_clamped = v.clamp(0.0, max_src_row as f32);
                     let y0 = v_clamped.floor() as usize;
                     let y1 = (y0 + 1).min(ih - 1);
@@ -4002,14 +4779,7 @@ impl PaintScene for TinySkiaPainter {
                                 + *source_pixels.get_unchecked(i01 + 3) as u32 * w01
                                 + *source_pixels.get_unchecked(i11 + 3) as u32 * w11
                                 + 32768) >> 16;
-                            if a == 0 {
-                                continue;
-                            }
-                            let mut eff_a = if mc == 255 { a } else { div255(a * mc) };
-                            if sampler_alpha < 255 {
-                                eff_a = div255(eff_a * sampler_alpha);
-                            }
-                            if eff_a == 0 {
+                            if !is_premul && a == 0 {
                                 continue;
                             }
                             let r = ((*source_pixels.get_unchecked(i00) as u32 * w00
@@ -4028,21 +4798,41 @@ impl PaintScene for TinySkiaPainter {
                                 + *source_pixels.get_unchecked(i11 + 2) as u32 * w11
                                 + 32768) >> 16) as u8;
                             let di = dst_row_base + i * 4;
-                            if eff_a == 255 {
-                                let d = framebuffer.get_unchecked_mut(di..di + 4);
-                                d[0] = r;
-                                d[1] = g;
-                                d[2] = b;
-                                d[3] = 255;
+                            if is_premul {
+                                if a == 0 && (r | g | b) == 0 {
+                                    continue;
+                                }
+                                let cov = if sampler_alpha == 255 { mc } else { div255(mc * sampler_alpha) };
+                                blend_premul_pixel_cov(framebuffer.get_unchecked_mut(di..di + 4), r, g, b, a as u8, cov);
                             } else {
-                                blend_pixel(framebuffer.get_unchecked_mut(di..di + 4), r, g, b, eff_a as u8);
+                                let mut eff_a = if mc == 255 { a } else { div255(a * mc) };
+                                if sampler_alpha < 255 {
+                                    eff_a = div255(eff_a * sampler_alpha);
+                                }
+                                if eff_a == 0 {
+                                    continue;
+                                }
+                                if eff_a == 255 {
+                                    let d = framebuffer.get_unchecked_mut(di..di + 4);
+                                    d[0] = r;
+                                    d[1] = g;
+                                    d[2] = b;
+                                    d[3] = 255;
+                                } else {
+                                    blend_pixel(framebuffer.get_unchecked_mut(di..di + 4), r, g, b, eff_a as u8);
+                                }
                             }
                         }
                     }
                 }
             } else {
                 for py in min_px_y..max_px_y {
-                    let v = ((py - dest_y_i) as f32 + 0.5) * sample_ratio_y - 0.5;
+                    let row = (py - dest_y_i) as f32;
+                    let v = if flip_y {
+                        (dest_height - (row + 0.5)) * sample_ratio_y - 0.5
+                    } else {
+                        (row + 0.5) * sample_ratio_y - 0.5
+                    };
                     let v_clamped = v.clamp(0.0, max_src_row as f32);
                     let y0 = v_clamped.floor() as usize;
                     let y1 = (y0 + 1).min(ih - 1);
@@ -4068,15 +4858,7 @@ impl PaintScene for TinySkiaPainter {
                                 + *source_pixels.get_unchecked(i01 + 3) as u32 * w01
                                 + *source_pixels.get_unchecked(i11 + 3) as u32 * w11
                                 + 32768) >> 16;
-                            if a == 0 {
-                                continue;
-                            }
-                            let eff_a = if sampler_alpha == 255 {
-                                a
-                            } else {
-                                div255(a * sampler_alpha)
-                            };
-                            if eff_a == 0 {
+                            if !is_premul && a == 0 {
                                 continue;
                             }
                             let r = ((*source_pixels.get_unchecked(i00) as u32 * w00
@@ -4095,14 +4877,29 @@ impl PaintScene for TinySkiaPainter {
                                 + *source_pixels.get_unchecked(i11 + 2) as u32 * w11
                                 + 32768) >> 16) as u8;
                             let di = dst_row_base + i * 4;
-                            if eff_a == 255 {
-                                let d = framebuffer.get_unchecked_mut(di..di + 4);
-                                d[0] = r;
-                                d[1] = g;
-                                d[2] = b;
-                                d[3] = 255;
+                            if is_premul {
+                                if a == 0 && (r | g | b) == 0 {
+                                    continue;
+                                }
+                                blend_premul_pixel_cov(framebuffer.get_unchecked_mut(di..di + 4), r, g, b, a as u8, sampler_alpha);
                             } else {
-                                blend_pixel(framebuffer.get_unchecked_mut(di..di + 4), r, g, b, eff_a as u8);
+                                let eff_a = if sampler_alpha == 255 {
+                                    a
+                                } else {
+                                    div255(a * sampler_alpha)
+                                };
+                                if eff_a == 0 {
+                                    continue;
+                                }
+                                if eff_a == 255 {
+                                    let d = framebuffer.get_unchecked_mut(di..di + 4);
+                                    d[0] = r;
+                                    d[1] = g;
+                                    d[2] = b;
+                                    d[3] = 255;
+                                } else {
+                                    blend_pixel(framebuffer.get_unchecked_mut(di..di + 4), r, g, b, eff_a as u8);
+                                }
                             }
                         }
                     }
@@ -5206,3 +6003,94 @@ impl WindowRenderer for TinySkiaWindowRenderer {
 
 #[cfg(feature = "window-renderer")]
 pub use window_renderer::{CachedFramePresenter, TinySkiaWindowRenderer, set_screen_transform};
+
+#[cfg(test)]
+mod perf_fast_path_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn draw_image_masked_1to1_flip_y_and_premultiplied() {
+        let mut painter = TinySkiaPainter::new(16, 16);
+        // Clear to opaque dark blue background.
+        painter.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::from_rgba8(10, 20, 40, 255),
+            None,
+            &Rect::new(0.0, 0.0, 16.0, 16.0),
+        );
+        // Build a 16x16 bottom-up (OpenGL-style) premultiplied RGBA image:
+        // row 0 (bottom in screen space) = opaque red (255,0,0,255),
+        // row 15 (top in screen space) = 50% premul green (0,128,0,128),
+        // middle rows = transparent (0,0,0,0).
+        let mut rgba = vec![0u8; 16 * 16 * 4];
+        for x in 0..16 {
+            let b = x * 4;
+            rgba[b..b + 4].copy_from_slice(&[255, 0, 0, 255]);
+            let t = (15 * 16 + x) * 4;
+            rgba[t..t + 4].copy_from_slice(&[0, 128, 0, 128]);
+        }
+        let img = peniko::ImageBrush {
+            image: peniko::ImageData {
+                data: peniko::Blob::new(Arc::new(rgba)),
+                format: peniko::ImageFormat::Rgba8,
+                width: 16,
+                height: 16,
+                alpha_type: peniko::ImageAlphaType::AlphaPremultiplied,
+            },
+            sampler: peniko::ImageSampler::default(),
+        };
+        // Push a rounded clip so `mask_data.is_some()` hits the masked 1:1 fast path!
+        let rrect = kurbo::RoundedRect::new(0.0, 0.0, 16.0, 16.0, 4.0);
+        painter.push_layer(peniko::Mix::Normal, 1.0, Affine::IDENTITY, &rrect);
+        // Vertical flip matching `render.rs` `image.flip_y` transform.
+        let flip = Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 16.0]);
+        painter.draw_image(img.as_ref(), flip);
+        painter.pop_layer();
+
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 16 + x) * 4;
+            let d = painter.pixmap.data();
+            [d[i], d[i + 1], d[i + 2], d[i + 3]]
+        };
+        // Top-center (8, 0) comes from GL row 15 (premul 50% green over dark blue).
+        let top = px(8, 0);
+        assert!(top[1] > 130 && top[0] < 10 && top[3] == 255, "top premul green: {top:?}");
+        // Bottom-center (8, 15) comes from GL row 0 (opaque red).
+        assert_eq!(px(8, 15), [255, 0, 0, 255]);
+        // Middle (8, 8) was transparent -> preserved dark blue background.
+        assert_eq!(px(8, 8), [10, 20, 40, 255]);
+        // Corner (0, 0) was outside the 4px rounded clip -> preserved dark blue background.
+        assert_eq!(px(0, 0), [10, 20, 40, 255]);
+    }
+
+    #[test]
+    fn inset_box_shadow_cache_matches_cold_and_warm_frames() {
+        let mut painter = TinySkiaPainter::new(64, 64);
+        let pad_clip = kurbo::RoundedRect::new(8.0, 8.0, 56.0, 56.0, 6.0).to_path(0.1);
+        let hole = kurbo::RoundedRect::new(8.0, 10.0, 56.0, 56.0, 6.0).to_path(0.1);
+
+        painter.draw_inset_box_shadow(
+            Affine::IDENTITY,
+            &pad_clip,
+            Some(&hole),
+            Color::from_rgba8(255, 255, 255, 180),
+            0.0,
+        );
+        let cold = painter.pixmap.data().to_vec();
+        assert!(cold.iter().any(|&b| b > 0), "inset highlight must paint top pixels");
+        assert!(!painter.path_shadow_cache.is_empty(), "inset shadow should populate cache");
+
+        // Second frame (warm cache hit) must match bit-for-bit.
+        painter.pixmap.data_mut().fill(0);
+        painter.draw_inset_box_shadow(
+            Affine::IDENTITY,
+            &pad_clip,
+            Some(&hole),
+            Color::from_rgba8(255, 255, 255, 180),
+            0.0,
+        );
+        assert_eq!(painter.pixmap.data(), cold.as_slice());
+    }
+}

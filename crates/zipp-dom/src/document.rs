@@ -368,6 +368,22 @@ pub struct BaseDocument {
     pub(crate) had_container_query_nodes: bool,
     /// Node IDs currently holding non-empty `stacking_context` hoisted children.
     pub(crate) hoisted_stacking_roots: Vec<usize>,
+    /// True after a DOM mutation / body replacement until `BaseDocument::resolve()` runs.
+    /// Stored on `BaseDocument` (not `HtmlDocument`) so shell-driven `inner.resolve()`
+    /// clears it and avoids redundant back-to-back resolves.
+    pub(crate) layout_stale: bool,
+    /// Monotonic counter incremented whenever layout geometry, viewport size, or
+    /// scroll offsets change (lets JS cache `getBoundingClientRect()` with zero
+    /// host roundtrips on frames where geometry did not move).
+    pub(crate) layout_epoch: u64,
+    /// True when the layout tree structure (element insertion/removal, box type,
+    /// or `position`/containing-block) may have changed and requires
+    /// `reparent_out_of_flow_children`. Pure in-place text edits leave this false.
+    pub(crate) oof_structure_dirty: bool,
+    /// Containing-block `layout_parent` IDs that previously adopted an out-of-flow
+    /// element which was mutated or removed and must re-collect their `layout_children`.
+    #[cfg(feature = "incremental")]
+    pub(crate) dirty_oof_ancestors: Vec<usize>,
 
     // ----- Lookup maps -----
 
@@ -602,6 +618,11 @@ impl BaseDocument {
             has_container_query_nodes: false,
             had_container_query_nodes: false,
             hoisted_stacking_roots: Vec::new(),
+            layout_stale: false,
+            layout_epoch: 1,
+            oof_structure_dirty: true,
+            #[cfg(feature = "incremental")]
+            dirty_oof_ancestors: Vec::new(),
             has_canvas: false,
             sub_document_nodes: HashSet::new(),
             changed_nodes: HashSet::new(),
@@ -2216,6 +2237,9 @@ impl BaseDocument {
     pub(crate) fn apply_viewport_change(&mut self, initial_viewport: &Viewport) {
         let scale_has_changed = self.viewport.scale_f64() != initial_viewport.scale_f64();
         let size_has_changed = self.viewport.window_size != initial_viewport.window_size;
+        if scale_has_changed || size_has_changed {
+            self.layout_epoch = self.layout_epoch.wrapping_add(1);
+        }
         self.set_stylist_device(make_device(&self.viewport, self.font_ctx.clone()));
         self.scroll_viewport_by(0.0, 0.0); // Clamp scroll offset
 
@@ -2703,6 +2727,7 @@ impl BaseDocument {
         let parent = node.parent;
 
         if has_changed {
+            self.layout_epoch = self.layout_epoch.wrapping_add(1);
             let layout = node.final_layout;
             let event = ScrollEvent {
                 scroll_top: node.scroll_offset.y,
@@ -2803,7 +2828,11 @@ impl BaseDocument {
             f64::min(new_scroll.1, content_size.height as f64 - window_height),
         );
 
-        self.viewport_scroll != initial
+        let changed = self.viewport_scroll != initial;
+        if changed {
+            self.layout_epoch = self.layout_epoch.wrapping_add(1);
+        }
+        changed
     }
 
     /// Scroll by (x, y) on either a specific node or the viewport.
@@ -2858,7 +2887,22 @@ impl BaseDocument {
 
     /// Set the viewport scroll offset directly.
     pub fn set_viewport_scroll(&mut self, scroll: crate::Point<f64>) {
-        self.viewport_scroll = scroll;
+        if self.viewport_scroll != scroll {
+            self.viewport_scroll = scroll;
+            self.layout_epoch = self.layout_epoch.wrapping_add(1);
+        }
+    }
+
+    /// Monotonic layout/scroll geometry epoch for JS `getBoundingClientRect()` caching.
+    #[inline]
+    pub fn layout_epoch(&self) -> u64 {
+        self.layout_epoch
+    }
+
+    /// Whether DOM patches or re-renders have dirtied layout since the last `resolve()`.
+    #[inline]
+    pub fn is_layout_stale(&self) -> bool {
+        self.layout_stale
     }
 
     // -----------------------------------------------------------------------

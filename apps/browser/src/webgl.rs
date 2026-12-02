@@ -55,7 +55,6 @@ struct Batch {
     context: u32,
     cmds: String,
     payload: Vec<u8>,
-    reply: Sender<Reply>,
 }
 
 enum Msg {
@@ -71,10 +70,18 @@ struct Reply {
     /// `readPixels`' bytes, for `__zippHostBytes`.
     bytes: Option<Vec<u8>>,
     frame: Option<Frame>,
+    /// Returned `Batch::payload` buffer for zero-alloc reuse across frames.
+    payload: Vec<u8>,
+}
+
+struct GlClient {
+    tx: Sender<Msg>,
+    reply_rx: Receiver<Reply>,
+    payload_buf: Vec<u8>,
 }
 
 thread_local! {
-    static GL_THREAD: RefCell<Option<Sender<Msg>>> = const { RefCell::new(None) };
+    static GL_THREAD: RefCell<Option<GlClient>> = const { RefCell::new(None) };
 }
 
 /// Destroy all WebGL contexts owned by a document scope when it unmounts or navigates.
@@ -83,8 +90,8 @@ pub(crate) fn drop_scope(scope: u64) {
         return;
     }
     GL_THREAD.with(|t| {
-        if let Some(tx) = t.borrow().as_ref() {
-            let _ = tx.send(Msg::DropScope(scope));
+        if let Some(client) = t.borrow().as_ref() {
+            let _ = client.tx.send(Msg::DropScope(scope));
         }
     });
 }
@@ -96,44 +103,60 @@ pub(crate) fn host_call(ctx: &mut dyn HostCtx, args: &[String]) -> Result<String
     let context: u32 = args.first().and_then(|a| a.parse().ok()).ok_or("Error: gl: no context")?;
     let cmds = args.get(1).cloned().unwrap_or_default();
     let len: usize = args.get(2).and_then(|a| a.parse().ok()).unwrap_or(0);
-    let payload = if len > 0 {
+    let mut payload = GL_THREAD.with(|t| {
+        t.borrow_mut()
+            .as_mut()
+            .map(|c| std::mem::take(&mut c.payload_buf))
+            .unwrap_or_default()
+    });
+    payload.clear();
+    if len > 0 {
         let (addr, count, kind) = ctx.typed_array_region("__zippHostBytes")?;
         if kind != 1 || count < len || addr == 0 {
             return Err("Error: gl: __zippHostBytes is not the batch's bytes".into());
         }
         // SAFETY: the engine pinned `count` bytes at `addr` for this call.
-        unsafe { std::slice::from_raw_parts(addr as *const u8, len) }.to_vec()
-    } else {
-        Vec::new()
-    };
-    let sender = GL_THREAD.with(|t| {
-        t.borrow_mut()
-            .get_or_insert_with(|| {
-                let (tx, rx) = mpsc::channel();
-                std::thread::Builder::new()
-                    .name("zipp-webgl".into())
-                    .spawn(move || gl_thread(rx))
-                    .expect("WebGL thread");
-                tx
-            })
-            .clone()
-    });
-    let (reply_tx, reply_rx) = mpsc::channel();
-    if sender
-        .send(Msg::Batch(Batch { scope, page_url, context, cmds, payload, reply: reply_tx }))
-        .is_err()
-    {
-        GL_THREAD.with(|t| *t.borrow_mut() = None);
-        return Err("Error: WebGL is unavailable".to_string());
+        payload.extend_from_slice(unsafe { std::slice::from_raw_parts(addr as *const u8, len) });
     }
-    // A draw the GL thread is still on after half a minute (a hung driver, or
-    // a huge one on the CPU) gives the page an error rather than freezing it.
-    let reply = reply_rx.recv_timeout(std::time::Duration::from_secs(30)).map_err(|e| match e {
-        mpsc::RecvTimeoutError::Timeout => "Error: WebGL did not answer in 30 seconds".to_string(),
-        mpsc::RecvTimeoutError::Disconnected => {
-            GL_THREAD.with(|t| *t.borrow_mut() = None);
-            "Error: WebGL stopped".to_string()
+    let reply = GL_THREAD.with(|t| -> Result<Reply, String> {
+        let mut slot = t.borrow_mut();
+        let client = slot.get_or_insert_with(|| {
+            let (tx, rx) = mpsc::channel();
+            let (reply_tx, reply_rx) = mpsc::channel();
+            std::thread::Builder::new()
+                .name("zipp-webgl".into())
+                .spawn(move || gl_thread(rx, reply_tx))
+                .expect("WebGL thread");
+            GlClient { tx, reply_rx, payload_buf: Vec::new() }
+        });
+        if client
+            .tx
+            .send(Msg::Batch(Batch { scope, page_url, context, cmds, payload }))
+            .is_err()
+        {
+            *slot = None;
+            return Err("Error: WebGL is unavailable".to_string());
         }
+        // A draw the GL thread is still on after half a minute (a hung driver, or
+        // a huge one on the CPU) gives the page an error rather than freezing it.
+        let mut reply = match client.reply_rx.recv_timeout(std::time::Duration::from_secs(30)) {
+            Ok(reply) => reply,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                *slot = None;
+                return Err("Error: WebGL did not answer in 30 seconds".to_string());
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                *slot = None;
+                return Err("Error: WebGL stopped".to_string());
+            }
+        };
+        // Recycle the payload buffer (capped to avoid pinning huge one-off uploads).
+        let mut recycled = std::mem::take(&mut reply.payload);
+        if recycled.capacity() <= 4 * 1024 * 1024 {
+            recycled.clear();
+            client.payload_buf = recycled;
+        }
+        Ok(reply)
     })?;
     if let Some(error) = reply.error {
         crate::blog!("[WEBGL] {error}");
@@ -153,7 +176,7 @@ pub(crate) fn host_call(ctx: &mut dyn HostCtx, args: &[String]) -> Result<String
     Ok(reply.result)
 }
 
-fn gl_thread(msgs: Receiver<Msg>) {
+fn gl_thread(msgs: Receiver<Msg>, reply_tx: Sender<Reply>) {
     let mut host = match Platform::new() {
         Ok(platform) => Some(Host { platform, current: None, contexts: HashMap::new() }),
         Err(e) => {
@@ -170,11 +193,12 @@ fn gl_thread(msgs: Receiver<Msg>) {
             }
             Msg::Batch(batch) => {
                 let _page = crate::ThreadPageGuard::enter(&batch.page_url);
-                let reply = match host.as_mut() {
+                let mut reply = match host.as_mut() {
                     Some(host) => host.run(batch.scope, batch.context, &batch.cmds, &batch.payload),
                     None => Reply { error: Some("OpenGL is unavailable".into()), ..Default::default() },
                 };
-                let _ = batch.reply.send(reply);
+                reply.payload = batch.payload;
+                let _ = reply_tx.send(reply);
             }
         }
     }
@@ -205,6 +229,8 @@ struct Context {
     resolve: Option<(glow::Framebuffer, glow::Renderbuffer)>,
     /// `alpha: false`: the canvas is opaque whatever is drawn.
     opaque: bool,
+    /// `premultipliedAlpha: true` (WebGL default): drawing buffer holds premultiplied RGBA.
+    premultiplied_alpha: bool,
     buffers: HashMap<u32, glow::Buffer>,
     textures: HashMap<u32, glow::Texture>,
     shaders: HashMap<u32, glow::Shader>,
@@ -216,6 +242,9 @@ struct Context {
     queries: HashMap<u32, glow::Query>,
     feedbacks: HashMap<u32, glow::TransformFeedback>,
     uniforms: HashMap<u32, HashMap<String, Option<glow::UniformLocation>>>,
+    /// Integer-indexed uniform locations (`1`-based IDs returned by `getUniformLocation`)
+    /// so hot `uniform*` commands avoid per-call string hashing.
+    uniform_locs: Vec<Option<glow::UniformLocation>>,
     flip_y: bool,
     premultiply: bool,
     /// State the page set that resizing and reading back the canvas have to
@@ -306,6 +335,7 @@ impl Host {
         let flag = |i: usize| cmd.get(i).and_then(Json::as_bool).unwrap_or(false);
         let (flid, width, height, version, antialias, alpha) =
             (n(1) as u32, n(2) as i32, n(3) as i32, n(4) as u32, flag(5), flag(6));
+        let premultiplied_alpha = cmd.get(7).and_then(Json::as_bool).unwrap_or(true);
         self.delete(key);
         unsafe {
             let raw = self.platform.create()?;
@@ -346,6 +376,7 @@ impl Host {
                 samples: if antialias { 4 } else { 0 },
                 resolve,
                 opaque: !alpha,
+                premultiplied_alpha,
                 buffers: HashMap::new(),
                 textures: HashMap::new(),
                 shaders: HashMap::new(),
@@ -357,6 +388,7 @@ impl Host {
                 queries: HashMap::new(),
                 feedbacks: HashMap::new(),
                 uniforms: HashMap::new(),
+                uniform_locs: vec![None],
                 flip_y: false,
                 premultiply: false,
                 state: PageState::new(fbo),
@@ -951,7 +983,13 @@ impl Context {
                 }
                 "getUniformLocation" => {
                     let (program, name) = (u(1), text(2));
-                    out = self.uniform_location(program, &name).is_some().to_string();
+                    if let Some(loc) = self.uniform_location(program, &name) {
+                        let id = self.uniform_locs.len();
+                        self.uniform_locs.push(Some(loc));
+                        out = id.to_string();
+                    } else {
+                        out = "0".into();
+                    }
                 }
                 "getActiveAttrib" | "getActiveUniform" => {
                     let p = self.programs.get(&u(1)).copied();
@@ -1036,12 +1074,21 @@ impl Context {
                 "vertexAttribDivisor" => self.gl.vertex_attrib_divisor(u(1), u(2)),
                 "uniform" => {
                     // The values are bytes beside the batch, of the kind's type.
-                    let program = u(1);
-                    let name = cmd.get(2).and_then(Json::as_str).unwrap_or("");
-                    let kind = cmd.get(3).and_then(Json::as_str).unwrap_or("");
-                    let transpose = flag(6);
-                    let raw = bytes(u(4) as usize, u(5) as usize)?;
-                    if let Some(loc) = self.uniform_location(program, name) {
+                    // Fast path: `["uniform", locId, kind, offset, len, transpose]`
+                    // (O(1) Vec lookup, no per-call uniform name string hashing).
+                    let (loc, kind, raw, transpose) = if let Some(kind_str) = cmd.get(2).and_then(Json::as_str)
+                        && cmd.get(3).and_then(Json::as_u64).is_some()
+                    {
+                        let loc_id = u(1) as usize;
+                        let loc = self.uniform_locs.get(loc_id).copied().flatten();
+                        (loc, kind_str, bytes(u(3) as usize, u(4) as usize)?, flag(5))
+                    } else {
+                        let program = u(1);
+                        let name = cmd.get(2).and_then(Json::as_str).unwrap_or("");
+                        let kind = cmd.get(3).and_then(Json::as_str).unwrap_or("");
+                        (self.uniform_location(program, name), kind, bytes(u(4) as usize, u(5) as usize)?, flag(6))
+                    };
+                    if let Some(loc) = loc {
                         let count = raw.len() / 4;
                         let (gl, loc) = (&self.gl, Some(&loc));
                         if kind.ends_with('i') {
@@ -1526,23 +1573,60 @@ impl Context {
                         .and_then(|n| n.checked_mul(4))
                         .filter(|&n| n <= MAX_READ_BYTES)
                         .ok_or_else(|| "canvas size exceeds limit".to_string())?;
-                    let mut rgba = vec![0u8; byte_len];
+                    let mut rgba = crate::canvas::take_buffer(byte_len);
                     let gl = &self.gl;
-                    gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(source));
-                    if source == self.fbo && self.state.canvas_read_buffer != glow::COLOR_ATTACHMENT0 {
+                    let need_read_fb = self.state.read_fb != Some(source);
+                    if need_read_fb {
+                        gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(source));
+                    }
+                    let need_read_buf = source == self.fbo && self.state.canvas_read_buffer != glow::COLOR_ATTACHMENT0;
+                    if need_read_buf {
                         gl.read_buffer(glow::COLOR_ATTACHMENT0);
                     }
-                    gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
-                    gl.pixel_store_i32(glow::PACK_ALIGNMENT, 1);
-                    gl.pixel_store_i32(glow::PACK_ROW_LENGTH, 0);
-                    gl.pixel_store_i32(glow::PACK_SKIP_ROWS, 0);
-                    gl.pixel_store_i32(glow::PACK_SKIP_PIXELS, 0);
+                    let need_pack_buf = self.state.pack_buffer.is_some();
+                    if need_pack_buf {
+                        gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
+                    }
+                    // RGBA/UNSIGNED_BYTE rows are always 4-byte aligned, so PACK_ALIGNMENT <= 4
+                    // needs no override (saves 6+ redundant glPixelStorei driver calls per frame).
+                    let pa = self.state.pixel_store(glow::PACK_ALIGNMENT);
+                    let prl = self.state.pixel_store(glow::PACK_ROW_LENGTH);
+                    let psr = self.state.pixel_store(glow::PACK_SKIP_ROWS);
+                    let psp = self.state.pixel_store(glow::PACK_SKIP_PIXELS);
+                    if pa > 4 {
+                        gl.pixel_store_i32(glow::PACK_ALIGNMENT, 1);
+                    }
+                    if prl != 0 {
+                        gl.pixel_store_i32(glow::PACK_ROW_LENGTH, 0);
+                    }
+                    if psr != 0 {
+                        gl.pixel_store_i32(glow::PACK_SKIP_ROWS, 0);
+                    }
+                    if psp != 0 {
+                        gl.pixel_store_i32(glow::PACK_SKIP_PIXELS, 0);
+                    }
                     gl.read_pixels(0, 0, self.width, self.height, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut rgba)));
-                    if source == self.fbo && self.state.canvas_read_buffer != glow::COLOR_ATTACHMENT0 {
+                    if need_read_buf {
                         gl.read_buffer(self.state.canvas_read_buffer);
                     }
-                    self.restore_state();
-                    flip_rows(&mut rgba, self.width as usize * 4, self.height as usize);
+                    if pa > 4 {
+                        gl.pixel_store_i32(glow::PACK_ALIGNMENT, pa);
+                    }
+                    if prl != 0 {
+                        gl.pixel_store_i32(glow::PACK_ROW_LENGTH, prl);
+                    }
+                    if psr != 0 {
+                        gl.pixel_store_i32(glow::PACK_SKIP_ROWS, psr);
+                    }
+                    if psp != 0 {
+                        gl.pixel_store_i32(glow::PACK_SKIP_PIXELS, psp);
+                    }
+                    if need_pack_buf {
+                        gl.bind_buffer(glow::PIXEL_PACK_BUFFER, self.state.pack_buffer);
+                    }
+                    if need_read_fb {
+                        gl.bind_framebuffer(glow::READ_FRAMEBUFFER, self.state.read_fb);
+                    }
                     if self.opaque {
                         let (chunks, rem) = rgba.as_chunks_mut::<16>();
                         for chunk in chunks {
@@ -1555,7 +1639,15 @@ impl Context {
                             px[3] = 255;
                         }
                     }
-                    reply.frame = Some(Frame { flid: self.flid, width: self.width as u32, height: self.height as u32, rgba });
+                    reply.frame = Some(Frame {
+                        flid: self.flid,
+                        width: self.width as u32,
+                        height: self.height as u32,
+                        rgba,
+                        is_opaque: self.opaque,
+                        is_premultiplied: !self.opaque && self.premultiplied_alpha,
+                        flip_y: true,
+                    });
                 }
                 _ => return Err("unsupported".into()),
             }

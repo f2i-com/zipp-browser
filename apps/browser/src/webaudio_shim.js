@@ -447,28 +447,62 @@
     this.maxDecibels = -30;
     this.smoothingTimeConstant = 0.8;
     this._history = new Float32Array(32768);
+    this._writeIdx = 0;
+    this._recentBuf = null;
+    this._fftN = 0;
+    this._fftWin = null;
+    this._fftRe = null;
+    this._fftIm = null;
+    this._fftMag = null;
     this._tail = true;
     this._smoothed = null;
   }
   inherit(AnalyserNode, AudioNode);
   Object.defineProperty(AnalyserNode.prototype, "frequencyBinCount", { get: function () { return this.fftSize / 2; } });
   AnalyserNode.prototype._process = function (frame) {
-    var out = this._mix(frame), h = this._history;
-    h.copyWithin(0, BLOCK);
-    for (var j = 0; j < BLOCK; j++) h[h.length - BLOCK + j] = (out[0][j] + out[1][j]) / 2;
+    var out = this._mix(frame), h = this._history, mask = h.length - 1, w = this._writeIdx;
+    var o0 = out[0], o1 = out[1];
+    for (var j = 0; j < BLOCK; j++) {
+      h[w] = (o0[j] + o1[j]) * 0.5;
+      w = (w + 1) & mask;
+    }
+    this._writeIdx = w;
     return out;
   };
-  AnalyserNode.prototype._recent = function () { return this._history.subarray(this._history.length - this.fftSize); };
+  AnalyserNode.prototype._recent = function () {
+    var n = Math.min(this.fftSize, this._history.length);
+    if (!this._recentBuf || this._recentBuf.length !== n) this._recentBuf = new Float32Array(n);
+    var h = this._history, len = h.length, start = (this._writeIdx - n + len) & (len - 1);
+    if (start + n <= len) {
+      this._recentBuf.set(h.subarray(start, start + n), 0);
+    } else {
+      var first = len - start;
+      this._recentBuf.set(h.subarray(start, len), 0);
+      this._recentBuf.set(h.subarray(0, n - first), first);
+    }
+    return this._recentBuf;
+  };
   AnalyserNode.prototype.getFloatTimeDomainData = function (a) { a.set(this._recent().subarray(0, a.length)); };
   AnalyserNode.prototype.getByteTimeDomainData = function (a) {
     var s = this._recent();
     for (var i = 0; i < a.length && i < s.length; i++) a[i] = Math.max(0, Math.min(255, Math.round(128 * (1 + s[i]))));
   };
   AnalyserNode.prototype._spectrum = function () {
-    var n = this.fftSize, s = this._recent(), re = new Float64Array(n), im = new Float64Array(n);
+    var n = this.fftSize, s = this._recent();
+    if (this._fftN !== n) {
+      this._fftN = n;
+      this._fftWin = new Float64Array(n);
+      this._fftRe = new Float64Array(n);
+      this._fftIm = new Float64Array(n);
+      this._fftMag = new Float32Array(n / 2);
+      for (var wi0 = 0; wi0 < n; wi0++) {
+        this._fftWin[wi0] = 0.42 - 0.5 * Math.cos((2 * Math.PI * wi0) / n) + 0.08 * Math.cos((4 * Math.PI * wi0) / n);
+      }
+    }
+    var win = this._fftWin, re = this._fftRe, im = this._fftIm;
     for (var i = 0; i < n; i++) {
-      var w = 0.42 - 0.5 * Math.cos((2 * Math.PI * i) / n) + 0.08 * Math.cos((4 * Math.PI * i) / n);
-      re[i] = s[i] * w;
+      re[i] = s[i] * win[i];
+      im[i] = 0;
     }
     for (var i = 1, j = 0; i < n; i++) {
       var bit = n >> 1;
@@ -491,7 +525,7 @@
         }
       }
     }
-    var bins = n / 2, mag = new Float32Array(bins), k2 = this.smoothingTimeConstant;
+    var bins = n / 2, mag = this._fftMag, k2 = this.smoothingTimeConstant;
     if (!this._smoothed || this._smoothed.length !== bins) this._smoothed = new Float32Array(bins);
     for (var b = 0; b < bins; b++) {
       this._smoothed[b] = k2 * this._smoothed[b] + (1 - k2) * (Math.sqrt(re[b] * re[b] + im[b] * im[b]) / n);
@@ -572,6 +606,8 @@
   var pump = null;
   var written = -1;
   var outputRate = 0;
+  var mixBuf = null;
+  var oneBuf = null;
   function feed() {
     var played = +host("time");
     // The first time, or fallen behind (a long pause): from now, rather
@@ -580,18 +616,27 @@
     var ahead = Math.ceil((AHEAD_SECONDS * outputRate) / BLOCK) * BLOCK;
     var blocks = Math.ceil((played + ahead - written) / BLOCK);
     if (blocks <= 0) return;
-    var mixed = new Float32Array(blocks * BLOCK * 2), one = null;
+    var needed = blocks * BLOCK * 2;
+    if (!mixBuf || mixBuf.length < needed) mixBuf = new Float32Array(needed);
+    var count = 0;
     live.forEach(function (ctx) {
       if (ctx.state !== "running") return;
       // In step with the output, skipping what it skipped.
       ctx._rendered = written - ctx._origin;
-      one = one || new Float32Array(mixed.length);
-      ctx._render(one, 0, blocks);
-      for (var i = 0; i < mixed.length; i++) mixed[i] += one[i];
+      if (count === 0) {
+        ctx._render(mixBuf, 0, blocks);
+      } else {
+        if (!oneBuf || oneBuf.length < needed) oneBuf = new Float32Array(needed);
+        ctx._render(oneBuf, 0, blocks);
+        for (var i = 0; i < needed; i++) mixBuf[i] += oneBuf[i];
+      }
+      count++;
     });
-    var bytes = new Uint8Array(mixed.buffer);
-    hostBytes(bytes.length).set(bytes);
-    host("write", bytes.length);
+    if (count === 0) mixBuf.fill(0, 0, needed);
+    var byteLen = needed * 4;
+    var bytes = new Uint8Array(mixBuf.buffer, 0, byteLen);
+    hostBytes(byteLen).set(bytes);
+    host("write", byteLen);
     written += blocks * BLOCK;
   }
 
@@ -610,7 +655,7 @@
     this._origin = written;
     this._frozen = 0;
     live.add(this);
-    if (!pump) pump = setInterval(feed, 10);
+    if (!pump) pump = setInterval(feed, 20);
   }
   inherit(AudioContext, BaseAudioContext);
   Object.defineProperty(BaseAudioContext.prototype, "currentTime", {

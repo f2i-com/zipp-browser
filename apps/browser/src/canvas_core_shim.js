@@ -192,21 +192,31 @@ var __zippVideoSync = function (json) {
 
   // ---- Frames ---------------------------------------------------------------
   // Bit 1: another frame is wanted. Bit 2: the DOM changed, so relayout/repaint.
-  __zippAnimationFrame = function (now) {
+  // Bit 4: script called focus() on an element.
+  __zippAnimationFrame = function (now, layoutEpoch) {
+    if (layoutEpoch !== undefined && typeof __zippSetLayoutEpoch === "function") {
+      __zippSetLayoutEpoch(layoutEpoch);
+    }
     var mutations = __domMutations;
     var ts = typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : now;
     __zippRunAnimationFrame(ts);
     __zippDrainQueues(8);
     for (var i = 0; i < __zippCanvasContexts.length; i++) {
-      try { __zippCanvasContexts[i]._present(); } catch (e) { console.error("canvas: " + e); }
+      var ctx = __zippCanvasContexts[i];
+      if (!ctx._dirty && (!ctx._cmds || ctx._cmds.length === 0)) continue;
+      try { ctx._present(); } catch (e) { console.error("canvas: " + e); }
     }
-    return (__rafQueue.length > 0 ? 1 : 0) | (__domMutations !== mutations ? 2 : 0);
+    return (__rafQueue.length > 0 ? 1 : 0)
+      | (__domMutations !== mutations ? 2 : 0)
+      | (typeof __zippFocusDirty !== "undefined" && __zippFocusDirty ? 4 : 0);
   };
   __zippHasAnimationFrame = function () { return __rafQueue.length; };
   __zippWebGLContexts = function () { return __zippCanvasContexts.length; };
   __zippPresentCanvases = function () {
     for (var i = 0; i < __zippCanvasContexts.length; i++) {
-      try { __zippCanvasContexts[i]._present(); } catch (e) { console.error("canvas: " + e); }
+      var ctx = __zippCanvasContexts[i];
+      if (!ctx._dirty && (!ctx._cmds || ctx._cmds.length === 0)) continue;
+      try { ctx._present(); } catch (e) { console.error("canvas: " + e); }
     }
   };
 })();

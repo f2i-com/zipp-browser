@@ -163,9 +163,20 @@ pub struct JsEventBridge {
     /// Changes to the drawn page, for the shell to make in place
     /// (`take_pending_patches`): what changed since it was last drawn.
     pending_patches: Vec<zipp_dom::DomPatch>,
+    /// Cached JS `flid -> event types` map so `document_rerendered` can rebuild
+    /// `handler_map` in pure Rust without calling `__getEventMap()` + JSON.parse
+    /// when `listener_version` has not changed.
+    flid_event_types: HashMap<u32, Vec<String>>,
     /// The page's listener count (`__zippListenerVersion`) when its handler
     /// map was last read.
     listener_version: f64,
+    /// Whether the shell's `animation_frame` loop is actively ticking, so `run_tasks`
+    /// only wakes it on an idle -> active transition rather than on every timer tick.
+    raf_active: bool,
+    /// Last `BaseDocument::layout_epoch()` sent to JS (for `getBoundingClientRect` caching).
+    layout_epoch_told: u64,
+    /// Last `BaseDocument::layout_epoch()` for which `scroll_metrics` were synced to JS.
+    scroll_metrics_epoch: u64,
     /// A `focus()` on an element not shown yet (made by the same listener):
     /// given when the re-render that shows it lands.
     pending_focus: Option<u32>,
@@ -297,7 +308,8 @@ impl JsEventBridge {
         js_state: Option<ScriptState>,
         page_url: &str,
     ) -> Self {
-        let (handler_map, doc_event_types) = parse_event_map_with_doc(&flid_map, event_map_json);
+        let (flid_event_types, doc_event_types) = parse_flid_event_map(event_map_json);
+        let handler_map = remap_event_map(&flid_map, &flid_event_types);
         // Build reverse map: blitz_node_id -> JS flid
         let reverse_flid: HashMap<usize, u32> = flid_map
             .iter()
@@ -310,7 +322,11 @@ impl JsEventBridge {
             js_state,
             pending_rerender: None,
             pending_patches: Vec::new(),
+            flid_event_types,
             listener_version: -1.0,
+            raf_active: false,
+            layout_epoch_told: 0,
+            scroll_metrics_epoch: 0,
             pending_focus: None,
             page_url: page_url.to_string(),
             started: std::time::Instant::now(),
@@ -428,6 +444,16 @@ impl JsEventBridge {
         self.refresh_next_timer();
     }
 
+    fn sync_layout_epoch(&mut self, doc: &BaseDocument) {
+        let ep = doc.layout_epoch();
+        if ep != self.layout_epoch_told
+            && let Some(state) = self.js_state.as_mut()
+        {
+            self.layout_epoch_told = ep;
+            let _ = state.call_global("__zippSetLayoutEpoch", &[JsValue::Number(ep as f64)]);
+        }
+    }
+
     /// Listeners added to elements already drawn (or taken from them), which
     /// no re-render announced: the handler map is read again without rebuilding
     /// `flid_to_dom`, `reverse_flid`, or dropping `video_nodes`.
@@ -445,9 +471,9 @@ impl JsEventBridge {
             return;
         };
         self.listener_version = version;
-        let (handler_map, doc_event_types) =
-            parse_event_map_with_doc(&self.flid_to_dom, &event_map_json);
-        self.handler_map = handler_map;
+        let (flid_event_types, doc_event_types) = parse_flid_event_map(&event_map_json);
+        self.handler_map = remap_event_map(&self.flid_to_dom, &flid_event_types);
+        self.flid_event_types = flid_event_types;
         self.doc_event_types = doc_event_types;
     }
 
@@ -507,6 +533,10 @@ impl JsEventBridge {
                         )
                         .into_owned();
                         self.pending_patches.push(zipp_dom::DomPatch::Children { flid, html });
+                    }
+                    Some("t") => {
+                        let text = op[2].as_str().unwrap_or("").to_string();
+                        self.pending_patches.push(zipp_dom::DomPatch::Text { flid, text });
                     }
                     _ => {}
                 }
@@ -619,18 +649,22 @@ impl JsEventBridge {
             }
             doc.shell_provider.request_redraw();
         }
+        let epoch = doc.layout_epoch();
+        if self.scrollers.is_some() && self.scroll_metrics_epoch == epoch {
+            return;
+        }
         // Nothing more until the tree has been styled and laid out: just after
         // a re-render its nodes are new, and every overflow would read as the
         // default and every size as zero -- a console told its height is 0
         // would scroll back to its top.
-        let laid_out = self
-            .reverse_flid
-            .keys()
-            .any(|&id| doc.get_node(id).is_some_and(|n| n.primary_styles().is_some()));
-        if !laid_out {
-            return;
-        }
         if self.scrollers.is_none() {
+            let laid_out = self
+                .reverse_flid
+                .keys()
+                .any(|&id| doc.get_node(id).is_some_and(|n| n.primary_styles().is_some()));
+            if !laid_out {
+                return;
+            }
             let found = self
                 .reverse_flid
                 .keys()
@@ -639,6 +673,7 @@ impl JsEventBridge {
                 .collect();
             self.scrollers = Some(found);
         }
+        self.scroll_metrics_epoch = epoch;
         if let Some(scrollers) = self.scrollers.take() {
             self.tell_scroll_metrics(doc, &scrollers);
             self.scrollers = Some(scrollers);
@@ -1546,9 +1581,10 @@ impl EventHandler for JsEventBridge {
     /// live WebGL contexts. Pages with neither return `false` immediately so
     /// idle pages spend zero CPU.
     fn animation_frame(&mut self, doc: &mut BaseDocument) -> bool {
-        let more_raf = {
+        let (more_raf, focus_dirty) = {
             let _layout = LayoutScope::enter(doc, &self.flid_to_dom, &self.page_url, self.fetch_scope, self.is_subdocument);
             let Some(state) = self.js_state.as_mut() else {
+                self.raf_active = false;
                 return false;
             };
             let has_raf = matches!(
@@ -1560,10 +1596,16 @@ impl EventHandler for JsEventBridge {
                 Ok(JsValue::Number(n)) if n > 0.0
             );
             if !has_raf && !has_gl {
+                self.raf_active = false;
                 return false;
             }
+            let layout_epoch = doc.layout_epoch();
+            self.layout_epoch_told = layout_epoch;
             let now = self.started.elapsed().as_secs_f64() * 1000.0;
-            let flags = match state.call_global("__zippAnimationFrame", &[JsValue::Number(now)]) {
+            let flags = match state.call_global(
+                "__zippAnimationFrame",
+                &[JsValue::Number(now), JsValue::Number(layout_epoch as f64)],
+            ) {
                 Ok(JsValue::Number(n)) => n as u32,
                 Ok(_) => 0,
                 Err(e) => {
@@ -1571,6 +1613,7 @@ impl EventHandler for JsEventBridge {
                     0
                 }
             };
+            let focus_dirty = (flags & 4) != 0;
             state.run_microtasks();
             print_console(state);
             // Re-check rAF and canvas presentation after microtasks (e.g. a Promise
@@ -1589,14 +1632,22 @@ impl EventHandler for JsEventBridge {
             }
             self.note_rendered();
             self.refresh_next_timer();
-            more_raf
+            (more_raf, focus_dirty)
         };
-        if crate::apply_canvas_frames_with_map(doc, self.fetch_scope, &self.flid_to_dom) {
+        self.raf_active = more_raf;
+        // Apply new canvas frames to the DOM without calling `request_paint()` on
+        // top-level documents: we are already inside `View::redraw()`, which picks
+        // up `doc.take_dirty_canvas_nodes()` and takes the fast `pure_canvas_update`
+        // damage-rect path when no DOM patches/re-renders occurred. Subdocuments
+        // still notify their parent via `request_paint()`.
+        if crate::apply_canvas_frames_with_map(doc, self.fetch_scope, &self.flid_to_dom) && self.is_subdocument {
             doc.shell_provider.request_paint();
         }
         {
             let _ctx = PageContextGuard::enter(&self.page_url, self.fetch_scope, self.is_subdocument);
-            self.apply_focus_request(doc);
+            if focus_dirty || self.pending_focus.is_some() {
+                self.apply_focus_request(doc);
+            }
             self.apply_pointer_lock_requests(doc);
             if !self.is_subdocument {
                 crate::apply_window_requests(doc);
@@ -1986,6 +2037,7 @@ impl EventHandler for JsEventBridge {
         let prev_timer = self.next_timer;
         let ran_listener = {
             let _layout = LayoutScope::enter(&_doc.inner(), &self.flid_to_dom, &self.page_url, self.fetch_scope, self.is_subdocument);
+            self.sync_layout_epoch(&_doc.inner());
             self.refresh_listeners(&_doc.inner());
             // An element or the viewport scrolled: sync scroll positions and
             // re-evaluate IntersectionObservers so scroll-reveal UI (React
@@ -2182,9 +2234,11 @@ impl EventHandler for JsEventBridge {
             None
         };
         let mut reset_console_form = false;
-        let mut wake_raf_paint = false;
+        let mut wake_raf_tick = false;
         {
             let _layout = LayoutScope::enter(doc, &self.flid_to_dom, &self.page_url, self.fetch_scope, self.is_subdocument);
+            let first_layout = self.layout_epoch_told == 0 && doc.layout_epoch() > 0;
+            self.sync_layout_epoch(doc);
             self.refresh_listeners(doc);
             // Execute any `javascript:` link payloads clicked on the top-level document.
             if !self.is_subdocument {
@@ -2236,6 +2290,16 @@ impl EventHandler for JsEventBridge {
             // jump, resize clamping) so `IntersectionObserver` and `scroll`
             // listeners always stay in sync with the visible viewport.
             if self.sync_viewport_scroll(doc) {
+                self.run_due_work();
+            }
+            // Deliver real post-layout boxes to `ResizeObserver` /
+            // `IntersectionObserver` immediately once the first layout lands
+            // (after viewport size and scroll are synced), even when the OS
+            // window matches the default 1280x800 shim dimensions.
+            if first_layout && let Some(state) = self.js_state.as_mut() {
+                let _ = state.call_global("__zippOnLayoutUpdated", &[]);
+                state.run_microtasks();
+                print_console(state);
                 self.run_due_work();
             }
             // What this document's own workers sent (top-level page OR embedded
@@ -2344,11 +2408,14 @@ impl EventHandler for JsEventBridge {
                 let _ = state.call_global("__zippPresentCanvases", &[]);
             }
             // If a timer, async fetch, or worker callback queued `requestAnimationFrame`
-            // without synchronously mutating the DOM, wake a paint so the animation loop starts.
-            if let Some(state) = self.js_state.as_mut()
+            // while the animation loop was idle (not already ticking), wake an animation
+            // tick without forcing a full-screen repaint on every background timer (e.g.
+            // Web Audio's pump interval).
+            if !self.raf_active
+                && let Some(state) = self.js_state.as_mut()
                 && matches!(state.call_global("__zippHasAnimationFrame", &[]), Ok(JsValue::Number(n)) if n > 0.0)
             {
-                wake_raf_paint = true;
+                wake_raf_tick = true;
             }
         }
         if reset_console_form && let Some(form) = find_chrome_element(doc, "__zipp_console_form") {
@@ -2357,8 +2424,10 @@ impl EventHandler for JsEventBridge {
                 doc.set_focus_to(input);
             }
         }
-        if crate::apply_canvas_frames_with_map(doc, self.fetch_scope, &self.flid_to_dom) || wake_raf_paint {
+        if crate::apply_canvas_frames_with_map(doc, self.fetch_scope, &self.flid_to_dom) {
             doc.shell_provider.request_paint();
+        } else if wake_raf_tick {
+            doc.shell_provider.request_animation_tick();
         }
         self.apply_pending_video_ops(doc);
         self.apply_focus_request(doc);
@@ -2421,6 +2490,7 @@ impl EventHandler for JsEventBridge {
                             k.eq_ignore_ascii_case("src") || k.eq_ignore_ascii_case("srcdoc")
                         })
                 }
+                zipp_dom::DomPatch::Text { .. } => false,
             })
         {
             self.iframes_dirty = true;
@@ -2467,26 +2537,35 @@ impl EventHandler for JsEventBridge {
         self.live_dom = true;
         // Its scroll containers are new nodes: find them again.
         self.scrollers = None;
+        self.scroll_metrics_epoch = 0;
         // Build the flid map once and reuse it for canvas restoration and listeners.
         let flid_map = build_flid_map(doc);
         crate::reapply_canvas_frames_with_flids(doc, self.fetch_scope, &flid_map);
-        let event_map_json = self
-            .js_state
-            .as_mut()
-            .and_then(|state| {
-                if let Ok(JsValue::Number(version)) = state.call_global("__zippListenerVersion", &[]) {
+        let need_event_map = match self.js_state.as_mut() {
+            Some(state) => match state.call_global("__zippListenerVersion", &[]) {
+                Ok(JsValue::Number(version)) if version == self.listener_version && self.listener_version >= 0.0 => false,
+                Ok(JsValue::Number(version)) => {
                     self.listener_version = version;
+                    true
                 }
-                match state.call_global("__getEventMap", &[]) {
+                _ => true,
+            },
+            None => false,
+        };
+        if need_event_map {
+            let event_map_json = self
+                .js_state
+                .as_mut()
+                .and_then(|state| match state.call_global("__getEventMap", &[]) {
                     Ok(JsValue::String(s)) => Some(s),
                     _ => None,
-                }
-            })
-            .unwrap_or_else(|| "{}".to_string());
-
-        let (handler_map, doc_event_types) = parse_event_map_with_doc(&flid_map, &event_map_json);
-        self.handler_map = handler_map;
-        self.doc_event_types = doc_event_types;
+                })
+                .unwrap_or_else(|| "{}".to_string());
+            let (flid_event_types, doc_event_types) = parse_flid_event_map(&event_map_json);
+            self.flid_event_types = flid_event_types;
+            self.doc_event_types = doc_event_types;
+        }
+        self.handler_map = remap_event_map(&flid_map, &self.flid_event_types);
         self.reverse_flid = flid_map
             .iter()
             .map(|(&flid, &blitz_id)| (blitz_id, flid))
@@ -3302,14 +3381,13 @@ fn chain_element_id_with_prefix(doc: &dyn Document, chain: &[usize], prefix: &st
     })
 }
 
-fn parse_event_map_with_doc(
-    flid_map: &HashMap<u32, usize>,
+fn parse_flid_event_map(
     json: &str,
-) -> (HashMap<usize, Vec<String>>, Option<HashSet<String>>) {
-    let mut result: HashMap<usize, Vec<String>> = HashMap::new();
+) -> (HashMap<u32, Vec<String>>, Option<HashSet<String>>) {
+    let mut flid_types: HashMap<u32, Vec<String>> = HashMap::new();
     let mut doc_types: Option<HashSet<String>> = None;
     let Ok(parsed) = serde_json::from_str::<HashMap<String, Vec<String>>>(json) else {
-        return (result, None);
+        return (flid_types, None);
     };
     for (key, types) in parsed {
         if key == "doc" {
@@ -3322,11 +3400,31 @@ fn parse_event_map_with_doc(
         let Ok(js_nid) = key.parse::<u32>() else {
             continue;
         };
+        flid_types.entry(js_nid).or_default().extend(types);
+    }
+    (flid_types, doc_types)
+}
+
+fn remap_event_map(
+    flid_map: &HashMap<u32, usize>,
+    flid_types: &HashMap<u32, Vec<String>>,
+) -> HashMap<usize, Vec<String>> {
+    let mut result: HashMap<usize, Vec<String>> = HashMap::with_capacity(flid_types.len());
+    for (&js_nid, types) in flid_types {
         if let Some(&bid) = flid_map.get(&js_nid) {
-            result.entry(bid).or_default().extend(types);
+            result.entry(bid).or_default().extend(types.iter().cloned());
         }
     }
-    (result, doc_types)
+    result
+}
+
+#[cfg(test)]
+fn parse_event_map_with_doc(
+    flid_map: &HashMap<u32, usize>,
+    json: &str,
+) -> (HashMap<usize, Vec<String>>, Option<HashSet<String>>) {
+    let (flid_types, doc_types) = parse_flid_event_map(json);
+    (remap_event_map(flid_map, &flid_types), doc_types)
 }
 
 #[cfg(test)]

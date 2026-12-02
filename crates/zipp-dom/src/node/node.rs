@@ -1872,13 +1872,20 @@ pub(crate) fn resolve_css_vars_in_attr(input: &str, styles: &ComputedValues, dep
 }
 
 fn lookup_css_custom_property(styles: &ComputedValues, name: &str) -> Option<String> {
-    if !name.starts_with("--") {
+    let bare = name.strip_prefix("--")?;
+    let props = styles.custom_properties();
+    if props.is_empty() {
         return None;
     }
-    let id = style::properties::PropertyId::parse_enabled_for_all_content(name).ok()?;
-    let declaration = id.as_shorthand().err()?;
-    let val = styles.computed_value_to_string(declaration);
-    let trimmed = val.trim();
+    let key = style::custom_properties::Name::from(bare);
+    let val = props
+        .inherited
+        .get(&key)
+        .or_else(|| props.non_inherited.get(&key))?;
+    let mut out = String::new();
+    use style_traits::ToCss;
+    val.to_css(&mut style_traits::CssWriter::new(&mut out)).ok()?;
+    let trimmed = out.trim();
     if trimmed.is_empty() {
         None
     } else {

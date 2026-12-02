@@ -88,6 +88,8 @@ pub struct View<Rend: WindowRenderer> {
     last_pointer_logical: Option<(f32, f32)>,
     /// Shared with [`WindowShellProvider`]: true while OS pointer lock is active.
     pub pointer_locked: Arc<AtomicBool>,
+    /// Shared with [`WindowShellProvider`]: true while `redraw()` is running.
+    pub in_redraw: Arc<AtomicBool>,
     /// Whether this OS window currently has input focus.
     pub is_focused: bool,
     pub animation_timer: Option<Instant>,
@@ -176,11 +178,13 @@ where
         let needs_resolve = Arc::new(AtomicBool::new(true));
         let needs_paint = Arc::new(AtomicBool::new(true));
         let pointer_locked = Arc::new(AtomicBool::new(false));
+        let in_redraw = Arc::new(AtomicBool::new(false));
         let shell_provider = WindowShellProvider::with_flags(
             winit_window.clone(),
             needs_resolve.clone(),
             needs_paint.clone(),
             pointer_locked.clone(),
+            in_redraw.clone(),
         );
 
         let mut doc = config.doc;
@@ -229,6 +233,7 @@ where
             pointer_pos: Default::default(),
             last_pointer_logical: None,
             pointer_locked,
+            in_redraw,
             is_focused: winit_window.has_focus(),
             is_visible: winit_window.is_visible().unwrap_or(true),
             #[cfg(feature = "accessibility")]
@@ -479,6 +484,14 @@ where
     }
 
     pub fn redraw(&mut self) {
+        struct RedrawGuard(Arc<AtomicBool>);
+        impl Drop for RedrawGuard {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        self.in_redraw.store(true, Ordering::Release);
+        let _redraw_guard = RedrawGuard(self.in_redraw.clone());
         self.flush_pending_input();
         #[cfg(target_os = "ios")]
         self.ios_request_redraw.set(false);

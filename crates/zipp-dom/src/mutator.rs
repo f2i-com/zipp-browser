@@ -209,6 +209,58 @@ impl DocumentMutator<'_> {
         }
     }
 
+    /// Fast in-place text update for `DomPatch::Text` (e.g. live badge/HUD/caption
+    /// `textContent` mutations during 60fps animation). Updates the existing `Text`
+    /// node directly without `html5ever` and without `RestyleHint::restyle_subtree()`
+    /// (unless `:empty` flipped), while marking the parent element for box/inline
+    /// layout reconstruction so Parley glyphs update immediately.
+    pub fn set_text_in_place(&mut self, text_node_id: usize, value: &str) {
+        let Some(node) = self.doc.nodes.get_mut(text_node_id) else {
+            return;
+        };
+        let NodeData::Text(ref mut text) = node.data else {
+            return;
+        };
+        if text.content == value {
+            return;
+        }
+        let was_empty = text.content.is_empty();
+        let is_empty = value.is_empty();
+        text.content.clear();
+        text.content.push_str(value);
+        let parent_id = node.parent;
+        // Text nodes do not hold `stylo_element_data`, so insert `CONSTRUCT_BOX |
+        // ONLY_RELAYOUT` on the parent element too so `propagate_damage_flags`
+        // rebuilds the enclosing inline root's Parley text layout and Taffy cache,
+        // without triggering `RestyleHint::restyle_subtree()` unless `:empty` flipped.
+        let text_damage = crate::layout::damage::CONSTRUCT_BOX | crate::layout::damage::ONLY_RELAYOUT;
+        node.insert_damage(text_damage);
+        if let Some(pid) = parent_id {
+            if let Some(parent) = self.doc.nodes.get_mut(pid) {
+                parent.insert_damage(text_damage);
+            }
+            if was_empty != is_empty {
+                self.invalidate_parent_selectors(pid);
+                if let Some(p) = self.doc.nodes.get_mut(pid) {
+                    p.mark_ancestors_dirty();
+                }
+            }
+        }
+        let in_non_rendered = parent_id
+            .and_then(|pid| self.doc.nodes.get(pid))
+            .and_then(|p| p.element_data())
+            .is_some_and(|el| {
+                matches!(
+                    el.name.local.as_ref(),
+                    "script" | "style" | "noscript" | "template" | "title"
+                )
+            });
+        if !in_non_rendered {
+            self.doc.note_text_content(value);
+        }
+        self.maybe_record_node(parent_id);
+    }
+
     pub fn append_text_to_node(&mut self, node_id: usize, text: &str) -> Result<(), AppendTextErr> {
         let node = &mut self.doc.nodes[node_id];
         node.insert_damage(ALL_DAMAGE);
@@ -939,6 +991,7 @@ impl<'doc> DocumentMutator<'doc> {
         }
 
         let flid_local = markup5ever::LocalName::from("data-flid");
+        self.doc.oof_structure_dirty = true;
         let mut stack = vec![node_id];
         while let Some(cur_id) = stack.pop() {
             let mut is_template = false;
@@ -1057,6 +1110,7 @@ impl<'doc> DocumentMutator<'doc> {
     }
 
     fn process_removed_subtree(&mut self, node_id: usize) {
+        self.doc.oof_structure_dirty = true;
         self.doc.iter_subtree_mut(node_id, |node_id, doc| {
             let node = &mut doc.nodes[node_id];
             node.flags.set(NodeFlags::IS_IN_DOCUMENT, false);

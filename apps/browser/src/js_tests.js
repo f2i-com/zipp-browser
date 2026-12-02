@@ -819,7 +819,7 @@ A("Round 3 async: Streams, Response.body/clone, MessageChannel, IntersectionObse
     });
     var mcOk = mcGot === 42;
 
-    // 3. IntersectionObserver offscreen vs in-viewport
+    // 3. IntersectionObserver offscreen vs pre-layout synthetic 0x0 fallback
     var offEl = document.createElement("div");
     offEl.getBoundingClientRect = function () { return new DOMRect(0, 5000, 100, 100); };
     document.body.appendChild(offEl);
@@ -828,8 +828,16 @@ A("Round 3 async: Streams, Response.body/clone, MessageChannel, IntersectionObse
         io.observe(offEl);
     });
     document.body.removeChild(offEl);
+    var unlaidEl = document.createElement("div");
+    document.body.appendChild(unlaidEl);
+    var unlaidEntry = await new Promise(function (resolve) {
+        var io = new IntersectionObserver(function (entries) { io.disconnect(); resolve(entries[0]); }, { threshold: 0.4 });
+        io.observe(unlaidEl);
+    });
+    document.body.removeChild(unlaidEl);
     var ioOk = typeof IntersectionObserver.prototype.observe === "function"
-        && ioEntry.isIntersecting === false && ioEntry.intersectionRatio === 0;
+        && ioEntry.isIntersecting === false && ioEntry.intersectionRatio === 0
+        && unlaidEntry.isIntersecting === false && unlaidEntry.intersectionRatio === 0;
 
     // 4. Live matchMedia change event on viewport resize
     var mql = window.matchMedia("(max-width: 500px)");
@@ -1012,7 +1020,7 @@ T("Round 5 audit fixes: iframe contentWindow, insertBefore self, template clone 
     light.textContent = "updated-slot";
     var ops2 = [];
     __patchNode(document.body, ops2, 0, null, 0);
-    var slotPatchOk = ops2.some(function (op) { return op[0] === "k" && op[2].indexOf("updated-slot") >= 0; });
+    var slotPatchOk = ops2.some(function (op) { return (op[0] === "k" || op[0] === "t") && op[2].indexOf("updated-slot") >= 0; });
 
     // <textarea> value -> undefined reset emits patch
     ta.value = "edited";
@@ -1331,7 +1339,72 @@ T("HTMLSelectElement.add/remove/item/namedItem/length and options.add", function
     sel.remove();
     var detachOk = sel.parentNode === null && wrap.childNodes.length === 0;
 
-    return orderOk && removeIdxOk && truncOk && detachOk;
+    // relList.supports(), HTMLScriptElement.supports(), sandbox, part
+    var lnk = document.createElement("link");
+    lnk.relList.add("preload");
+    var relOk = lnk.relList.supports("preload") === true
+        && lnk.relList.supports("compression-dictionary") === false
+        && lnk.getAttribute("rel") === "preload"
+        && HTMLScriptElement.supports("module") === true
+        && HTMLScriptElement.supports("importmap") === true
+        && HTMLScriptElement.supports("bogus") === false;
+    var ifr = document.createElement("iframe");
+    ifr.sandbox.add("allow-scripts");
+    var sbOk = ifr.sandbox.supports("allow-scripts") === true
+        && ifr.getAttribute("sandbox") === "allow-scripts";
+
+    return orderOk && removeIdxOk && truncOk && detachOk && relOk && sbOk;
+});
+
+T("HTMLCollection .item/.namedItem, textContent fast patch, and DOMRect", function () {
+    var box = document.createElement("div");
+    box.id = "perf-test-box";
+    var a = document.createElement("span");
+    a.className = "perf-chip";
+    a.id = "chip-1";
+    a.textContent = "440 Hz";
+    var b = document.createElement("input");
+    b.setAttribute("name", "chip-input");
+    b.className = "perf-chip";
+    box.appendChild(a);
+    box.appendChild(b);
+    document.body.appendChild(box);
+
+    var colOk = box.children.item(0) === a
+        && box.children.item(1) === b
+        && box.children.item(99) === null
+        && box.children.namedItem("chip-1") === a
+        && box.children.namedItem("chip-input") === b
+        && box.childNodes.item(0) === a
+        && box.getElementsByClassName("perf-chip").item(1) === b
+        && box.getElementsByTagName("span").item(0) === a
+        && document.getElementsByName("chip-input").item(0) === b;
+
+    // Seed drawn state, then verify same-text assignment is a mutation no-op
+    // (when no MutationObserver is active) and changed plain text emits a
+    // compact ["t", flid, text] patch instead of HTML ["k", flid, html].
+    __renderWhole();
+    var savedMo = __moCount;
+    __moCount = 0;
+    var m0 = __domMutations;
+    a.textContent = "440 Hz";
+    var noopOk = __domMutations === m0;
+    a.textContent = "528 Hz";
+    __moCount = savedMo;
+    var patchJson = __zippRenderPatch();
+    var ops = JSON.parse(patchJson);
+    var textPatchOk = Array.isArray(ops)
+        && ops.length === 1
+        && ops[0][0] === "t"
+        && ops[0][1] === a.__zid
+        && ops[0][2] === "528 Hz"
+        && a.textContent === "528 Hz";
+
+    var rect = a.getBoundingClientRect();
+    var rectOk = rect instanceof DOMRect && typeof rect.toJSON === "function" && rect.left === rect.x;
+
+    document.body.removeChild(box);
+    return colOk && noopOk && textPatchOk && rectOk;
 });
 
 env.log("info", "");

@@ -16,6 +16,9 @@ pub enum DomPatch {
     Attributes { flid: u32, attrs: Vec<(String, String)> },
     /// The element's children are now this HTML's.
     Children { flid: u32, html: String },
+    /// Fast path: the element's children are now a single plain text string
+    /// (avoids `html5ever`, `restyle_subtree`, and `document_rerendered`).
+    Text { flid: u32, text: String },
 }
 
 pub trait EventHandler {

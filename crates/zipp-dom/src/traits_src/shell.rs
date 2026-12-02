@@ -17,6 +17,11 @@ pub trait ShellProvider: Send + Sync + 'static {
     fn request_paint(&self) {
         self.request_redraw()
     }
+    /// Wake the window to run a paced animation tick without forcing a full
+    /// scene repaint (so pure `<canvas>` updates keep using partial damage).
+    fn request_animation_tick(&self) {
+        self.request_paint()
+    }
     fn set_cursor(&self, icon: CursorIcon) {
         let _ = icon;
     }

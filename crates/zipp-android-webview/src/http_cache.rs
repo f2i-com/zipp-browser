@@ -978,11 +978,9 @@ fn parse_http_date(raw: &str) -> Option<u64> {
     if days < 0 {
         return Some(0);
     }
-    Some(
-        (days as u64)
-            .checked_mul(86_400)?
-            .checked_add(u64::from(hh) * 3600 + u64::from(mm) * 60 + u64::from(ss))?,
-    )
+    (days as u64)
+        .checked_mul(86_400)?
+        .checked_add(u64::from(hh) * 3600 + u64::from(mm) * 60 + u64::from(ss))
 }
 
 fn is_mobile_public_suffix(domain: &str) -> bool {

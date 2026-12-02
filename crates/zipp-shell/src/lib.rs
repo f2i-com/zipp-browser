@@ -102,6 +102,10 @@ pub struct WindowShellProvider {
     needs_paint: Arc<std::sync::atomic::AtomicBool>,
     /// Shared with the window's [`View`]: true while OS pointer lock is active.
     pointer_locked: Arc<std::sync::atomic::AtomicBool>,
+    /// Shared with the window's [`View`]: true while `View::redraw()` is executing
+    /// so in-frame requests update `needs_resolve`/`needs_paint` without queuing a
+    /// redundant back-to-back OS `RedrawRequested`.
+    in_redraw: Arc<std::sync::atomic::AtomicBool>,
 }
 /// What was last copied in this program: the clipboard where the machine has
 /// none of its own.
@@ -156,17 +160,19 @@ impl WindowShellProvider {
             Arc::new(std::sync::atomic::AtomicBool::new(true)),
             Arc::new(std::sync::atomic::AtomicBool::new(true)),
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
         )
     }
 
-    /// Wraps a window handle, sharing the view's resolve, paint, and pointer-lock flags.
+    /// Wraps a window handle, sharing the view's resolve, paint, pointer-lock, and redraw flags.
     pub fn with_flags(
         window: Arc<dyn Window>,
         needs_resolve: Arc<std::sync::atomic::AtomicBool>,
         needs_paint: Arc<std::sync::atomic::AtomicBool>,
         pointer_locked: Arc<std::sync::atomic::AtomicBool>,
+        in_redraw: Arc<std::sync::atomic::AtomicBool>,
     ) -> Self {
-        Self { window, needs_resolve, needs_paint, pointer_locked }
+        Self { window, needs_resolve, needs_paint, pointer_locked, in_redraw }
     }
 }
 
@@ -174,11 +180,20 @@ impl ShellProvider for WindowShellProvider {
     fn request_redraw(&self) {
         self.needs_resolve.store(true, std::sync::atomic::Ordering::Release);
         self.needs_paint.store(true, std::sync::atomic::Ordering::Release);
-        self.window.request_redraw();
+        if !self.in_redraw.load(std::sync::atomic::Ordering::Acquire) {
+            self.window.request_redraw();
+        }
     }
     fn request_paint(&self) {
         self.needs_paint.store(true, std::sync::atomic::Ordering::Release);
-        self.window.request_redraw();
+        if !self.in_redraw.load(std::sync::atomic::Ordering::Acquire) {
+            self.window.request_redraw();
+        }
+    }
+    fn request_animation_tick(&self) {
+        if !self.in_redraw.load(std::sync::atomic::Ordering::Acquire) {
+            self.window.request_redraw();
+        }
     }
     fn set_cursor(&self, icon: CursorIcon) {
         self.window.set_cursor(Cursor::Icon(icon));

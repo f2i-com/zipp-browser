@@ -56,6 +56,11 @@ fn map(t: &Transform, x: f32, y: f32) -> Point {
 }
 
 impl SegPath {
+    fn clear(&mut self) {
+        self.segs.clear();
+        self.current = None;
+        self.start = None;
+    }
     fn move_to(&mut self, p: Point) {
         self.segs.push(Seg::Move(p));
         self.current = Some(p);
@@ -341,11 +346,40 @@ pub(crate) fn host_call(ctx: &mut dyn HostCtx, args: &[String]) -> Result<String
         &[]
     };
     let mut reply = Reply::default();
-    for cmd in &cmds {
-        if let Err(e) = run(context, cmd, payload, &mut reply) {
-            let op = cmd.get(0).and_then(Json::as_str).unwrap_or("?");
-            reply.error = Some(format!("{op}: {e}"));
+    let scope = crate::async_fetch::current_scope();
+    let mut i = 0;
+    while i < cmds.len() {
+        let op = cmds[i].get(0).and_then(Json::as_str).unwrap_or("");
+        if matches!(op, "reset" | "create" | "gradient" | "stop" | "pattern" | "drawImage") {
+            if let Err(e) = run(context, &cmds[i], payload, &mut reply) {
+                reply.error = Some(format!("{op}: {e}"));
+            }
+            i += 1;
+            continue;
         }
+        // Hoist the `CANVASES` RefCell borrow + HashMap lookup across runs of
+        // standard drawing commands so 100-command frames do 1 lookup, not 100.
+        CANVASES.with(|c| {
+            let mut canvases = c.borrow_mut();
+            while i < cmds.len() {
+                let cmd = &cmds[i];
+                let op = cmd.get(0).and_then(Json::as_str).unwrap_or("");
+                if matches!(op, "reset" | "create" | "gradient" | "stop" | "pattern" | "drawImage") {
+                    break;
+                }
+                match canvases.get_mut(&(scope, context)) {
+                    Some(canvas) => {
+                        if let Err(e) = run_on_canvas(canvas, op, cmd, payload, None, &mut reply) {
+                            reply.error = Some(format!("{op}: {e}"));
+                        }
+                    }
+                    None => {
+                        reply.error = Some(format!("{op}: no such canvas"));
+                    }
+                }
+                i += 1;
+            }
+        });
     }
     if let Some(error) = reply.error {
         crate::blog!("[CANVAS] {error}");
@@ -769,14 +803,18 @@ impl Canvas2D {
     /// Stroke a device-space path in the user space of the moment.
     fn stroke_skia_path(&mut self, path: &Path) {
         let t = self.state.transform;
+        let stroke = self.stroke();
+        let style = self.state.stroke.clone();
+        if t.is_identity() {
+            self.with_paint(&style, |pixmap, paint, clip| pixmap.stroke_path(path, paint, &stroke, t, clip));
+            return;
+        }
         let Some(inverse) = t.invert() else {
             return;
         };
         let Some(user) = path.clone().transform(inverse) else {
             return;
         };
-        let stroke = self.stroke();
-        let style = self.state.stroke.clone();
         self.with_paint(&style, |pixmap, paint, clip| pixmap.stroke_path(&user, paint, &stroke, t, clip));
     }
 
@@ -886,13 +924,30 @@ impl Canvas2D {
     }
 
     fn frame(&self) -> Result<Frame, String> {
-        let mut rgba = read_pixels(&self.pixmap, 0, 0, self.pixmap.width() as i32, self.pixmap.height() as i32)?;
+        let src = self.pixmap.data();
+        let mut rgba = crate::canvas::take_buffer(src.len());
+        rgba.copy_from_slice(src);
         if self.opaque {
-            for px in rgba.chunks_exact_mut(4) {
+            let (chunks, rem) = rgba.as_chunks_mut::<16>();
+            for chunk in chunks {
+                chunk[3] = 255;
+                chunk[7] = 255;
+                chunk[11] = 255;
+                chunk[15] = 255;
+            }
+            for px in rem.chunks_exact_mut(4) {
                 px[3] = 255;
             }
         }
-        Ok(Frame { flid: self.flid, width: self.pixmap.width(), height: self.pixmap.height(), rgba })
+        Ok(Frame {
+            flid: self.flid,
+            width: self.pixmap.width(),
+            height: self.pixmap.height(),
+            rgba,
+            is_opaque: self.opaque,
+            is_premultiplied: true,
+            flip_y: false,
+        })
     }
 }
 
@@ -1025,7 +1080,7 @@ fn run(context: u32, cmd: &Json, payload: &[u8], reply: &mut Reply) -> Result<()
     let op = cmd.get(0).and_then(Json::as_str).unwrap_or("");
     let num = |i: usize| cmd.get(i).and_then(Json::as_f64).unwrap_or(0.0);
     let n = |i: usize| num(i) as f32;
-    let text_arg = |i: usize| cmd.get(i).and_then(Json::as_str).unwrap_or("").to_string();
+    let str_arg = |i: usize| cmd.get(i).and_then(Json::as_str).unwrap_or("");
     match op {
         "reset" => {
             CANVASES.with(|c| c.borrow_mut().retain(|(s, _), _| *s != scope));
@@ -1041,16 +1096,24 @@ fn run(context: u32, cmd: &Json, payload: &[u8], reply: &mut Reply) -> Result<()
             return Ok(());
         }
         "gradient" => {
-            let kind = match text_arg(2).as_str() {
+            let id = num(1) as u32;
+            let kind = match str_arg(2) {
                 "linear" => GradientKind::Linear(n(3), n(4), n(5), n(6)),
                 "radial" => GradientKind::Radial(n(3), n(4), n(5), n(6), n(7), n(8)),
                 _ => GradientKind::Conic,
             };
-            GRADIENTS.with(|g| g.borrow_mut().insert((scope, num(1) as u32), Gradient { kind, stops: Vec::new() }));
+            GRADIENTS.with(|g| {
+                let mut map = g.borrow_mut();
+                if map.len() >= 512 {
+                    let cutoff = id.saturating_sub(256);
+                    map.retain(|&(s, gid), _| s != scope || gid >= cutoff);
+                }
+                map.insert((scope, id), Gradient { kind, stops: Vec::new() });
+            });
             return Ok(());
         }
         "stop" => {
-            let color = parse_color(&text_arg(3)).ok_or("not a colour")?;
+            let color = parse_color(str_arg(3)).ok_or("not a colour")?;
             GRADIENTS.with(|g| {
                 if let Some(g) = g.borrow_mut().get_mut(&(scope, num(1) as u32)) {
                     let at = n(2).clamp(0.0, 1.0);
@@ -1061,9 +1124,17 @@ fn run(context: u32, cmd: &Json, payload: &[u8], reply: &mut Reply) -> Result<()
             return Ok(());
         }
         "pattern" => {
+            let id = num(1) as u32;
             let pixmap = source(scope, cmd.get(2).unwrap_or(&Json::Null))?;
-            let repeat = text_arg(3) != "no-repeat";
-            PATTERNS.with(|p| p.borrow_mut().insert((scope, num(1) as u32), PatternSource { pixmap, repeat }));
+            let repeat = str_arg(3) != "no-repeat";
+            PATTERNS.with(|p| {
+                let mut map = p.borrow_mut();
+                if map.len() >= 512 {
+                    let cutoff = id.saturating_sub(256);
+                    map.retain(|&(s, pid), _| s != scope || pid >= cutoff);
+                }
+                map.insert((scope, id), PatternSource { pixmap, repeat });
+            });
             return Ok(());
         }
         _ => {}
@@ -1076,8 +1147,23 @@ fn run(context: u32, cmd: &Json, payload: &[u8], reply: &mut Reply) -> Result<()
     CANVASES.with(|c| {
         let mut canvases = c.borrow_mut();
         let canvas = canvases.get_mut(&(scope, context)).ok_or("no such canvas")?;
-        let state = &mut canvas.state;
-        match op {
+        run_on_canvas(canvas, op, cmd, payload, image, reply)
+    })
+}
+
+fn run_on_canvas(
+    canvas: &mut Canvas2D,
+    op: &str,
+    cmd: &Json,
+    payload: &[u8],
+    image: Option<Arc<Pixmap>>,
+    reply: &mut Reply,
+) -> Result<(), String> {
+    let num = |i: usize| cmd.get(i).and_then(Json::as_f64).unwrap_or(0.0);
+    let n = |i: usize| num(i) as f32;
+    let str_arg = |i: usize| cmd.get(i).and_then(Json::as_str).unwrap_or("");
+    let state = &mut canvas.state;
+    match op {
             "resize" => {
                 let opaque = canvas.opaque;
                 *canvas = Canvas2D::new(canvas.flid, num(1), num(2), opaque);
@@ -1111,7 +1197,7 @@ fn run(context: u32, cmd: &Json, payload: &[u8], reply: &mut Reply) -> Result<()
                     }
                     parse_color(s).map(Style::Color)
                 };
-                match text_arg(1).as_str() {
+                match str_arg(1) {
                     "fillStyle" => {
                         if let Some(style) = style() {
                             state.fill = style;
@@ -1179,7 +1265,7 @@ fn run(context: u32, cmd: &Json, payload: &[u8], reply: &mut Reply) -> Result<()
                 }
                 state.dash = if dash.iter().all(|d| *d >= 0.0) && dash.iter().any(|d| *d > 0.0) { dash } else { Vec::new() };
             }
-            "beginPath" => canvas.path = SegPath::default(),
+            "beginPath" => canvas.path.clear(),
             "moveTo" | "lineTo" | "quadraticCurveTo" | "bezierCurveTo" | "closePath" | "arc" | "ellipse" | "rect"
             | "roundRect" | "arcTo" => {
                 let t = state.transform;
@@ -1231,7 +1317,7 @@ fn run(context: u32, cmd: &Json, payload: &[u8], reply: &mut Reply) -> Result<()
             }
             "fillText" | "strokeText" => {
                 let max = cmd.get(4).and_then(Json::as_f64).map(|m| m as f32);
-                let (_, _, _, user) = text(state, &text_arg(1), n(2), n(3), max);
+                let (_, _, _, user) = text(state, str_arg(1), n(2), n(3), max);
                 if op == "fillText" {
                     let t = state.transform;
                     if let Some(p) = user.to_path().and_then(|p| p.transform(t)) {
@@ -1244,7 +1330,7 @@ fn run(context: u32, cmd: &Json, payload: &[u8], reply: &mut Reply) -> Result<()
                 }
             }
             "measureText" => {
-                let (width, ascent, descent, path) = text(state, &text_arg(1), 0.0, 0.0, None);
+                let (width, ascent, descent, path) = text(state, str_arg(1), 0.0, 0.0, None);
                 let ink = path.to_path().map(|p| p.bounds());
                 reply.result = serde_json::json!({
                     "width": width,
@@ -1348,9 +1434,8 @@ fn run(context: u32, cmd: &Json, payload: &[u8], reply: &mut Reply) -> Result<()
             }
             "present" => crate::canvas::push_frame(canvas.frame()?),
             _ => return Err("unsupported".to_string()),
-        }
-        Ok(())
-    })
+    }
+    Ok(())
 }
 
 /// A 2D canvas's whole picture, straight alpha: `[width, height, bytes]`.

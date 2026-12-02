@@ -302,16 +302,25 @@
     ctx._uniforms = Object.create(null);
     ctx._ext = Object.create(null);
     ctx._enabled = Object.create(null);
+    ctx._enabled[GL.DITHER] = true;
     ctx._packAlignment = 4;
     ctx._bound = Object.create(null);
     ctx._textures = Object.create(null);
     ctx._activeTexture = GL.TEXTURE0;
+    ctx._viewport = null;
+    ctx._scissor = null;
+    ctx._clearColor = null;
+    ctx._colorMask = null;
+    ctx._depthMask = null;
+    ctx._depthFunc = null;
+    ctx._cullFace = null;
+    ctx._frontFace = null;
     __zippCanvasContexts.push(ctx);
     // A page's first context lets go of the last page's (their numbers
     // start again from 1 on every page).
     if (ctx._ctx === 1) ctx._cmd(["reset"]);
     var a = ctx._attrs;
-    ctx._cmd(["create", canvas._id, canvas.width, canvas.height, version, a.antialias !== false, a.alpha !== false]);
+    ctx._cmd(["create", canvas._id, canvas.width, canvas.height, version, a.antialias !== false, a.alpha !== false, a.premultipliedAlpha !== false]);
   }
   function WebGLRenderingContext(canvas, attributes) { initContext(this, canvas, attributes, 1); }
   function WebGL2RenderingContext(canvas, attributes) { initContext(this, canvas, attributes, 2); }
@@ -461,8 +470,17 @@
 
   // Buffers. WebGL 2 adds a source offset and length, in elements.
   P.createBuffer = function () { var b = make(WebGLBuffer); this._cmd(["createBuffer", b._id]); return b; };
-  P.deleteBuffer = function (b) { if (b) this._cmd(["deleteBuffer", b._id]); };
-  P.bindBuffer = function (t, b) { this._bound[t] = b || null; this._cmd(["bindBuffer", t, idOf(b)]); };
+  P.deleteBuffer = function (b) {
+    if (!b) return;
+    for (var t in this._bound) { if (this._bound[t] === b) this._bound[t] = undefined; }
+    this._cmd(["deleteBuffer", b._id]);
+  };
+  P.bindBuffer = function (t, b) {
+    var next = b || null;
+    if (t !== GL.ELEMENT_ARRAY_BUFFER && this._bound[t] === next) return;
+    this._bound[t] = next;
+    this._cmd(["bindBuffer", t, idOf(next)]);
+  };
   P.isBuffer = function (b) { return !!b; };
   P.bufferData = function (t, data, usage, srcOffset, length) {
     if (typeof data === "number") { this._cmd(["bufferSize", t, data, usage]); return; }
@@ -488,7 +506,11 @@
   P.getShaderInfoLog = function (s) { return this._ask(["getShaderInfoLog", s._id]) || ""; };
   P.isShader = function (s) { return !!s; };
   P.createProgram = function () { var p = make(WebGLProgram); this._cmd(["createProgram", p._id]); return p; };
-  P.deleteProgram = function (p) { if (p) this._cmd(["deleteProgram", p._id]); };
+  P.deleteProgram = function (p) {
+    if (!p) return;
+    if (this._program === p) this._program = null;
+    this._cmd(["deleteProgram", p._id]);
+  };
   P.attachShader = function (p, s) { this._cmd(["attachShader", p._id, s._id]); };
   P.detachShader = function (p, s) { this._cmd(["detachShader", p._id, s._id]); };
   P.linkProgram = function (p) {
@@ -499,7 +521,12 @@
   P.validateProgram = function (p) { this._cmd(["validateProgram", p._id]); };
   P.getProgramParameter = function (p, pname) { return this._ask(["getProgramParameter", p._id, pname]); };
   P.getProgramInfoLog = function (p) { return this._ask(["getProgramInfoLog", p._id]) || ""; };
-  P.useProgram = function (p) { this._program = p; this._cmd(["useProgram", idOf(p)]); };
+  P.useProgram = function (p) {
+    var next = p || null;
+    if (this._program === next && next !== null) return;
+    this._program = next;
+    this._cmd(["useProgram", idOf(next)]);
+  };
   P.isProgram = function (p) { return !!p; };
   P.getAttribLocation = function (p, name) { return this._ask(["getAttribLocation", p._id, String(name)]); };
   P.bindAttribLocation = function (p, i, name) { this._cmd(["bindAttribLocation", p._id, i, String(name)]); };
@@ -508,7 +535,12 @@
     if (this._uniforms[key] !== undefined) return this._uniforms[key];
     var found = this._ask(["getUniformLocation", p._id, String(name)]);
     var loc = null;
-    if (found) { loc = make(WebGLUniformLocation); loc._program = p._id; loc._name = String(name); }
+    if (found) {
+      loc = make(WebGLUniformLocation);
+      loc._program = p._id;
+      loc._name = String(name);
+      loc._locId = typeof found === "number" ? found : 0;
+    }
     this._uniforms[key] = loc;
     return loc;
   };
@@ -539,7 +571,11 @@
   // out and parse back.
   function uniform(ctx, loc, kind, u8, transpose) {
     if (!loc) return;
-    ctx._cmd(["uniform", loc._program, loc._name, kind, ctx._bytes(u8), u8.length, !!transpose]);
+    if (loc._locId) {
+      ctx._cmd(["uniform", loc._locId, kind, ctx._bytes(u8), u8.length, !!transpose]);
+    } else {
+      ctx._cmd(["uniform", loc._program, loc._name, kind, ctx._bytes(u8), u8.length, !!transpose]);
+    }
   }
   P.uniform1f = function (loc, x) { if (!loc) return; _f32Scratch[0] = x; uniform(this, loc, "1f", _f32Views[0]); };
   P.uniform2f = function (loc, x, y) { if (!loc) return; _f32Scratch[0] = x; _f32Scratch[1] = y; uniform(this, loc, "2f", _f32Views[1]); };
@@ -563,12 +599,23 @@
   // Textures. Pixels come as bytes, as an image the host fetches and decodes
   // (`...Url`), or -- WebGL 2 -- from the bound PIXEL_UNPACK_BUFFER (`...Pbo`).
   P.createTexture = function () { var t = make(WebGLTexture); this._cmd(["createTexture", t._id]); return t; };
-  P.deleteTexture = function (t) { if (t) this._cmd(["deleteTexture", t._id]); };
-  P.bindTexture = function (target, t) {
-    this._textures[this._activeTexture + ":" + target] = t || null;
-    this._cmd(["bindTexture", target, idOf(t)]);
+  P.deleteTexture = function (t) {
+    if (!t) return;
+    for (var k in this._textures) { if (this._textures[k] === t) this._textures[k] = undefined; }
+    this._cmd(["deleteTexture", t._id]);
   };
-  P.activeTexture = function (unit) { this._activeTexture = unit; this._cmd(["activeTexture", unit]); };
+  P.bindTexture = function (target, t) {
+    var next = t || null;
+    var key = this._activeTexture + ":" + target;
+    if (this._textures[key] === next) return;
+    this._textures[key] = next;
+    this._cmd(["bindTexture", target, idOf(next)]);
+  };
+  P.activeTexture = function (unit) {
+    if (this._activeTexture === unit) return;
+    this._activeTexture = unit;
+    this._cmd(["activeTexture", unit]);
+  };
   P.isTexture = function (t) { return !!t; };
   P.texParameteri = function (t, p, v) { this._cmd(["texParameteri", t, p, v]); };
   P.texParameterf = function (t, p, v) { this._cmd(["texParameterf", t, p, v]); };
@@ -669,26 +716,72 @@
   var CAPABILITIES = {};
   [GL.BLEND, GL.CULL_FACE, GL.DEPTH_TEST, GL.DITHER, GL.POLYGON_OFFSET_FILL, GL.SAMPLE_ALPHA_TO_COVERAGE,
     GL.SAMPLE_COVERAGE, GL.SCISSOR_TEST, GL.STENCIL_TEST, 0x8c89].forEach(function (c) { CAPABILITIES[c] = true; });
-  P.enable = function (c) { this._enabled[c] = true; this._cmd(["enable", c]); };
-  P.disable = function (c) { this._enabled[c] = false; this._cmd(["disable", c]); };
+  P.enable = function (c) {
+    if (this._enabled[c] === true) return;
+    this._enabled[c] = true;
+    this._cmd(["enable", c]);
+  };
+  P.disable = function (c) {
+    if (this._enabled[c] === false) return;
+    this._enabled[c] = false;
+    this._cmd(["disable", c]);
+  };
   P.isEnabled = function (c) { return c === GL.DITHER ? this._enabled[c] !== false : !!this._enabled[c]; };
-  P.viewport = function (x, y, w, h) { this._viewport = [x, y, w, h]; this._cmd(["viewport", x, y, w, h]); };
-  P.scissor = function (x, y, w, h) { this._scissor = [x, y, w, h]; this._cmd(["scissor", x, y, w, h]); };
-  P.clearColor = function (r, g, b, a) { this._clearColor = [r, g, b, a]; this._cmd(["clearColor", r, g, b, a]); };
+  P.viewport = function (x, y, w, h) {
+    var v = this._viewport;
+    if (v && v[0] === x && v[1] === y && v[2] === w && v[3] === h) return;
+    this._viewport = [x, y, w, h];
+    this._cmd(["viewport", x, y, w, h]);
+  };
+  P.scissor = function (x, y, w, h) {
+    var v = this._scissor;
+    if (v && v[0] === x && v[1] === y && v[2] === w && v[3] === h) return;
+    this._scissor = [x, y, w, h];
+    this._cmd(["scissor", x, y, w, h]);
+  };
+  P.clearColor = function (r, g, b, a) {
+    var v = this._clearColor;
+    if (v && v[0] === r && v[1] === g && v[2] === b && v[3] === a) return;
+    this._clearColor = [r, g, b, a];
+    this._cmd(["clearColor", r, g, b, a]);
+  };
   P.clearDepth = function (d) { this._cmd(["clearDepth", d]); };
   P.clearStencil = function (s) { this._cmd(["clearStencil", s]); };
   P.clear = function (mask) { this._draw(["clear", mask]); };
-  P.colorMask = function (r, g, b, a) { this._cmd(["colorMask", !!r, !!g, !!b, !!a]); };
-  P.depthMask = function (f) { this._cmd(["depthMask", !!f]); };
-  P.depthFunc = function (f) { this._cmd(["depthFunc", f]); };
+  P.colorMask = function (r, g, b, a) {
+    r = !!r; g = !!g; b = !!b; a = !!a;
+    var v = this._colorMask;
+    if (v && v[0] === r && v[1] === g && v[2] === b && v[3] === a) return;
+    this._colorMask = [r, g, b, a];
+    this._cmd(["colorMask", r, g, b, a]);
+  };
+  P.depthMask = function (f) {
+    f = !!f;
+    if (this._depthMask === f) return;
+    this._depthMask = f;
+    this._cmd(["depthMask", f]);
+  };
+  P.depthFunc = function (f) {
+    if (this._depthFunc === f) return;
+    this._depthFunc = f;
+    this._cmd(["depthFunc", f]);
+  };
   P.depthRange = function (n, f) { this._cmd(["depthRange", n, f]); };
   P.blendFunc = function (s, d) { this._cmd(["blendFuncSeparate", s, d, s, d]); };
   P.blendFuncSeparate = function (a, b, c, d) { this._cmd(["blendFuncSeparate", a, b, c, d]); };
   P.blendEquation = function (m) { this._cmd(["blendEquationSeparate", m, m]); };
   P.blendEquationSeparate = function (a, b) { this._cmd(["blendEquationSeparate", a, b]); };
   P.blendColor = function (r, g, b, a) { this._cmd(["blendColor", r, g, b, a]); };
-  P.cullFace = function (m) { this._cmd(["cullFace", m]); };
-  P.frontFace = function (m) { this._cmd(["frontFace", m]); };
+  P.cullFace = function (m) {
+    if (this._cullFace === m) return;
+    this._cullFace = m;
+    this._cmd(["cullFace", m]);
+  };
+  P.frontFace = function (m) {
+    if (this._frontFace === m) return;
+    this._frontFace = m;
+    this._cmd(["frontFace", m]);
+  };
   P.lineWidth = function (w) { this._cmd(["lineWidth", w]); };
   P.polygonOffset = function (f, u) { this._cmd(["polygonOffset", f, u]); };
   P.stencilFunc = function (f, r, m) { this._cmd(["stencilFuncSeparate", GL.FRONT_AND_BACK, f, r, m]); };

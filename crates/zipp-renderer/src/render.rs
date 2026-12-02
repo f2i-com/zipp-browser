@@ -978,7 +978,11 @@ pub(super) fn to_peniko_image_with_extend(
             format: peniko::ImageFormat::Rgba8,
             width: image.width,
             height: image.height,
-            alpha_type: peniko::ImageAlphaType::Alpha,
+            alpha_type: if image.is_premultiplied {
+                peniko::ImageAlphaType::AlphaPremultiplied
+            } else {
+                peniko::ImageAlphaType::Alpha
+            },
         },
         sampler: ImageSampler {
             x_extend,
@@ -1083,14 +1087,26 @@ impl ElementCx<'_> {
 
             // Backgrounds & borders of inline elements, behind the glyphs. Inline
             // elements are parley style spans rather than Taffy nodes, so the
-            // ordinary box-painting path never reaches them.
-            crate::text::draw_inline_backgrounds(
-                scene,
-                text_layout.layout.lines(),
-                self.context.dom,
-                transform,
-                self.scale,
-            );
+            // ordinary box-painting path never reaches them. Skip completely when
+            // the inline root has no pseudo-elements and only plain text children.
+            let has_inline_elements = self.node.before.is_some()
+                || self.node.after.is_some()
+                || self.node.children.iter().any(|&cid| {
+                    self.context
+                        .dom
+                        .get_node(cid)
+                        .is_some_and(|c| !c.is_text_node())
+                });
+            if has_inline_elements {
+                crate::text::draw_inline_backgrounds(
+                    scene,
+                    text_layout.layout.lines(),
+                    self.context.dom,
+                    self.node.id,
+                    transform,
+                    self.scale,
+                );
+            }
 
             // Render text (with `text-overflow: ellipsis` and/or `-webkit-line-clamp`)
             let ellipsis_max_x = {
@@ -1597,10 +1613,13 @@ impl ElementCx<'_> {
 
             let x_scale = paint_size.width as f64 / image.width as f64;
             let y_scale = paint_size.height as f64 / image.height as f64;
-            let transform = self
+            let mut transform = self
                 .transform
                 .pre_translate(Vec2 { x, y })
                 .pre_scale_non_uniform(x_scale, y_scale);
+            if image.flip_y {
+                transform *= Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, image.height as f64]);
+            }
 
             scene.draw_image(to_peniko_image(image, quality).as_ref(), transform);
         }
@@ -3003,17 +3022,48 @@ fn raster_to_premultiplied_pixmap(raster: &RasterImageData) -> Option<tiny_skia:
     let mut pm = tiny_skia::Pixmap::new(w, h)?;
     let src = &bytes[..byte_len];
     let dst = pm.data_mut();
-    for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
-        let a = s[3] as u16;
-        if a == 255 {
-            d.copy_from_slice(s);
-        } else if a == 0 {
-            d.fill(0);
+    let stride = (w as usize) * 4;
+    if raster.is_premultiplied {
+        if raster.flip_y {
+            for y in 0..h as usize {
+                let src_row = (h as usize - 1 - y) * stride;
+                let dst_row = y * stride;
+                dst[dst_row..dst_row + stride].copy_from_slice(&src[src_row..src_row + stride]);
+            }
         } else {
-            d[0] = ((s[0] as u16 * a + 127) / 255) as u8;
-            d[1] = ((s[1] as u16 * a + 127) / 255) as u8;
-            d[2] = ((s[2] as u16 * a + 127) / 255) as u8;
-            d[3] = a as u8;
+            dst.copy_from_slice(src);
+        }
+    } else if raster.flip_y {
+        for y in 0..h as usize {
+            let src_row = &src[(h as usize - 1 - y) * stride..(h as usize - y) * stride];
+            let dst_row = &mut dst[y * stride..(y + 1) * stride];
+            for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                let a = s[3] as u16;
+                if a == 255 {
+                    d.copy_from_slice(s);
+                } else if a == 0 {
+                    d.fill(0);
+                } else {
+                    d[0] = ((s[0] as u16 * a + 127) / 255) as u8;
+                    d[1] = ((s[1] as u16 * a + 127) / 255) as u8;
+                    d[2] = ((s[2] as u16 * a + 127) / 255) as u8;
+                    d[3] = a as u8;
+                }
+            }
+        }
+    } else {
+        for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+            let a = s[3] as u16;
+            if a == 255 {
+                d.copy_from_slice(s);
+            } else if a == 0 {
+                d.fill(0);
+            } else {
+                d[0] = ((s[0] as u16 * a + 127) / 255) as u8;
+                d[1] = ((s[1] as u16 * a + 127) / 255) as u8;
+                d[2] = ((s[2] as u16 * a + 127) / 255) as u8;
+                d[3] = a as u8;
+            }
         }
     }
     Some(pm)

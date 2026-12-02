@@ -17,9 +17,6 @@ pub struct HtmlDocument {
     /// document element, so one the page later drops can be removed without
     /// touching attributes that came from the original markup (`lang`).
     js_root_attrs: Vec<String>,
-    /// The body was replaced since the last layout. Until the next frame lays
-    /// it out, its new nodes have no boxes, and a click there hit nothing.
-    layout_stale: bool,
 }
 
 impl Deref for HtmlDocument {
@@ -55,7 +52,7 @@ impl Document for HtmlDocument {
         // And find again what the pointer is over: the re-render forgot it,
         // and the next notches of a wheel turned over a scrolling box went to
         // the page instead.
-        if std::mem::take(&mut self.layout_stale) {
+        if std::mem::take(&mut self.inner.layout_stale) {
             let now = self.inner.animation_time;
             self.inner.resolve(now);
             if let Some((x, y)) = self.inner.last_pointer {
@@ -75,7 +72,7 @@ impl Document for HtmlDocument {
     }
 
     fn animation_frame(&mut self) -> bool {
-        if std::mem::take(&mut self.layout_stale) {
+        if std::mem::take(&mut self.inner.layout_stale) {
             let now = self.inner.animation_time;
             self.inner.resolve(now);
         }
@@ -103,7 +100,7 @@ impl Document for HtmlDocument {
     }
 
     fn run_tasks(&mut self) -> Option<std::time::Instant> {
-        if std::mem::take(&mut self.layout_stale) {
+        if std::mem::take(&mut self.inner.layout_stale) {
             let now = self.inner.animation_time;
             self.inner.resolve(now);
         }
@@ -206,7 +203,7 @@ impl HtmlDocument {
                     // interaction on a page ever works.
                     handler.document_rerendered(&mut self.inner);
                     self.inner.shell_provider.request_redraw();
-                    self.layout_stale = true;
+                    self.inner.layout_stale = true;
                 }
             }
             // Changes made since (the handler drops those made before a
@@ -220,7 +217,7 @@ impl HtmlDocument {
                 handler.document_rerendered(&mut self.inner);
             }
             self.inner.shell_provider.request_redraw();
-            self.layout_stale = true;
+            self.inner.layout_stale = true;
         }
     }
 }
@@ -280,6 +277,54 @@ fn apply_patches(doc: &mut BaseDocument, patches: Vec<crate::DomPatch>) -> bool 
                 };
                 replace_children(doc, node_id, &html);
                 remade = true;
+            }
+            crate::DomPatch::Text { flid, text } => {
+                let Some(&node_id) = doc.flid_to_node.get(&flid) else {
+                    continue;
+                };
+                let existing_children = doc
+                    .nodes
+                    .get(node_id)
+                    .map(|n| n.children.clone())
+                    .unwrap_or_default();
+                let single_text_id = if existing_children.len() == 1
+                    && doc
+                        .nodes
+                        .get(existing_children[0])
+                        .is_some_and(|c| c.is_text_node())
+                {
+                    Some(existing_children[0])
+                } else {
+                    None
+                };
+                let all_non_element = existing_children
+                    .iter()
+                    .all(|&cid| doc.nodes.get(cid).is_some_and(|c| !c.is_element()));
+                if let Some(tid) = single_text_id {
+                    let mut mutator = crate::DocumentMutator::new(doc);
+                    mutator.set_text_in_place(tid, &text);
+                } else if existing_children.is_empty() {
+                    if !text.is_empty() {
+                        let mut mutator = crate::DocumentMutator::new(doc);
+                        let tid = mutator.create_text_node(&text);
+                        mutator.append_children(node_id, &[tid]);
+                    }
+                } else if all_non_element {
+                    let mut mutator = crate::DocumentMutator::new(doc);
+                    mutator.remove_and_drop_all_children(node_id);
+                    if !text.is_empty() {
+                        let tid = mutator.create_text_node(&text);
+                        mutator.append_children(node_id, &[tid]);
+                    }
+                } else {
+                    let mut mutator = crate::DocumentMutator::new(doc);
+                    mutator.remove_and_drop_all_children(node_id);
+                    if !text.is_empty() {
+                        let tid = mutator.create_text_node(&text);
+                        mutator.append_children(node_id, &[tid]);
+                    }
+                    remade = true;
+                }
             }
         }
     }
@@ -468,7 +513,6 @@ impl HtmlDocument {
             inner: doc,
             event_handler: None,
             js_root_attrs: Vec::new(),
-            layout_stale: false,
         }
     }
 
@@ -483,5 +527,101 @@ impl HtmlDocument {
     /// Convert the [`HtmlDocument`] into it's inner [`BaseDocument`]
     pub fn into_inner(self) -> BaseDocument {
         self.into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dom_patch_text_updates_in_place_without_remake() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<!doctype html><html><body><strong style="display:block" data-flid="41">0 / 30</strong><p data-flid="40"><span data-flid="42">440 Hz</span></p><div data-flid="43"><b>old</b></div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        doc.inner.resolve(0.0);
+        let strong_id = doc.inner.flid_to_node[&41];
+        let p_id = doc.inner.flid_to_node[&40];
+        let span_id = doc.inner.flid_to_node[&42];
+        let orig_strong_text_id = doc.inner.nodes[strong_id].children[0];
+        let orig_text_id = doc.inner.nodes[span_id].children[0];
+        assert_eq!(
+            doc.inner.nodes[strong_id]
+                .element_data()
+                .unwrap()
+                .inline_layout_data
+                .as_deref()
+                .unwrap()
+                .text,
+            "0 / 30"
+        );
+        assert_eq!(
+            doc.inner.nodes[p_id]
+                .element_data()
+                .unwrap()
+                .inline_layout_data
+                .as_deref()
+                .unwrap()
+                .text,
+            "440 Hz"
+        );
+
+        let remade = apply_patches(
+            &mut doc.inner,
+            vec![
+                crate::DomPatch::Text {
+                    flid: 41,
+                    text: "27 / 30".to_string(),
+                },
+                crate::DomPatch::Text {
+                    flid: 42,
+                    text: "528 Hz".to_string(),
+                },
+            ],
+        );
+        assert!(!remade, "single text update must NOT trigger full document_rerendered");
+        assert_eq!(doc.inner.nodes[strong_id].children, vec![orig_strong_text_id]);
+        assert_eq!(doc.inner.nodes[span_id].children, vec![orig_text_id]);
+        assert_eq!(doc.inner.nodes[orig_strong_text_id].text_data().unwrap().content, "27 / 30");
+        assert_eq!(doc.inner.nodes[orig_text_id].text_data().unwrap().content, "528 Hz");
+        doc.inner.resolve(0.0);
+        assert!(!doc.inner.is_layout_stale());
+        // Parley inline layouts must actually rebuild for both block parents and
+        // inline-span descendants (not stay frozen at the initial "0 / 30" / "440 Hz").
+        assert_eq!(
+            doc.inner.nodes[strong_id]
+                .element_data()
+                .unwrap()
+                .inline_layout_data
+                .as_deref()
+                .unwrap()
+                .text,
+            "27 / 30"
+        );
+        assert_eq!(
+            doc.inner.nodes[p_id]
+                .element_data()
+                .unwrap()
+                .inline_layout_data
+                .as_deref()
+                .unwrap()
+                .text,
+            "528 Hz"
+        );
+
+        // Replacing element children with text must still report `remade = true`.
+        let remade_el = apply_patches(
+            &mut doc.inner,
+            vec![crate::DomPatch::Text {
+                flid: 43,
+                text: "plain".to_string(),
+            }],
+        );
+        assert!(remade_el, "dropping element children must signal remade = true");
+        let div_id = doc.inner.flid_to_node[&43];
+        assert_eq!(doc.inner.nodes[div_id].children.len(), 1);
+        let tid = doc.inner.nodes[div_id].children[0];
+        assert_eq!(doc.inner.nodes[tid].text_data().unwrap().content, "plain");
     }
 }

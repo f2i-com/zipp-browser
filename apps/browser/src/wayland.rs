@@ -886,7 +886,18 @@ impl State {
             _ => {}
         }
         w.shown = Some((width, height));
-        lock(&FRAMES).get_or_insert_with(HashMap::new).insert(window, crate::canvas::Frame { flid: 0, width, height, rgba });
+        lock(&FRAMES).get_or_insert_with(HashMap::new).insert(
+            window,
+            crate::canvas::Frame {
+                flid: 0,
+                width,
+                height,
+                rgba,
+                is_opaque: false,
+                is_premultiplied: false,
+                flip_y: false,
+            },
+        );
         crate::worker::wake();
     }
 

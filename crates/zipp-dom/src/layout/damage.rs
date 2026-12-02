@@ -64,6 +64,18 @@ impl BaseDocument {
         {
             damage.insert(CONSTRUCT_BOX | ONLY_RELAYOUT);
         }
+        let self_damage = damage;
+        if self_damage.intersects(CONSTRUCT_BOX | CONSTRUCT_FC)
+            && self.nodes[node_id].is_element()
+        {
+            self.oof_structure_dirty = true;
+            let dom_parent = self.nodes[node_id].parent;
+            if let Some(lp) = self.nodes[node_id].layout_parent.get()
+                && Some(lp) != dom_parent
+            {
+                self.dirty_oof_ancestors.push(lp);
+            }
+        }
 
         // Sync styles for existing `::before`/`::after` pseudo-elements and
         // `AnonymousBlock` wrappers (e.g. direct text inside `display: flex` /
@@ -210,8 +222,29 @@ impl BaseDocument {
             damage.insert(RestyleDamage::RELAYOUT);
         }
 
-        // Compute damage to propagate to parent
-        let damage_for_parent = damage; // & RestyleDamage::RELAYOUT;
+        // Compute damage to propagate to parent.
+        // Only bubble `CONSTRUCT_BOX | CONSTRUCT_FC` upward when:
+        // - this node itself was mutated/re-typed (`self_damage`), OR
+        // - this node is text / `display: inline` / `display: contents` / `display: none`
+        //   (or has never been laid out), so changes inside inline spans or text nodes
+        //   reach their enclosing block/inline formatting context root.
+        // Across a stable block/flex/grid/table container, downgrade `CONSTRUCT_BOX | CONSTRUCT_FC`
+        // to `CONSTRUCT_DESCENDENT` so `resolve_layout_children` descends directly to the dirty
+        // leaf without tearing down `<html>`/`<body>` or cascading across every fixed/absolute box.
+        let is_transparent_to_box_tree = !node.is_element()
+            || self_damage.intersects(CONSTRUCT_BOX | CONSTRUCT_FC)
+            || node.layout_children.borrow().is_none()
+            || node.primary_styles().is_none_or(|s| {
+                let d = s.clone_display();
+                d.is_none()
+                    || d.is_contents()
+                    || (d.outside() == DisplayOutside::Inline && d.inside() == DisplayInside::Flow)
+            });
+        let mut damage_for_parent = damage;
+        if !is_transparent_to_box_tree && damage_for_parent.intersects(CONSTRUCT_BOX | CONSTRUCT_FC) {
+            damage_for_parent.remove(CONSTRUCT_BOX | CONSTRUCT_FC);
+            damage_for_parent.insert(CONSTRUCT_DESCENDENT);
+        }
 
         // If the node or any of its children have been mutated or their layout styles
         // have changed, clear its layout cache (ONLY_RELAYOUT stays set until

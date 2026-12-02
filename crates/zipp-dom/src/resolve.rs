@@ -26,7 +26,7 @@ thread_local! {
 #[cfg(feature = "incremental")]
 use style::selector_parser::RestyleDamage;
 #[cfg(feature = "incremental")]
-use crate::layout::damage::LAYOUT_AFFECTING_DAMAGE;
+use crate::layout::damage::{LAYOUT_AFFECTING_DAMAGE, ONLY_RELAYOUT};
 use style::properties::generated::longhands::position::computed_value::T as Position;
 use taffy::AvailableSpace;
 
@@ -89,7 +89,32 @@ impl BaseDocument {
 
         // Propagate damage flags (from mutation and restyles) up and down the tree
         #[cfg(feature = "incremental")]
-        let accumulated_damage = self.propagate_damage_flags(root_node_id, RestyleDamage::empty());
+        let accumulated_damage = {
+            self.dirty_oof_ancestors.clear();
+            let mut acc = self.propagate_damage_flags(root_node_id, RestyleDamage::empty());
+            // If an out-of-flow node (whose `layout_parent` differs from its DOM `parent`)
+            // changed box/position, mark its containing block (`layout_parent`) and its
+            // ancestor chain with `CONSTRUCT_BOX` / `CONSTRUCT_DESCENDENT` so it re-collects cleanly.
+            let oof_ancs = std::mem::take(&mut self.dirty_oof_ancestors);
+            for anc_id in oof_ancs {
+                if let Some(node) = self.nodes.get_mut(anc_id) {
+                    node.insert_damage(CONSTRUCT_BOX | ONLY_RELAYOUT);
+                    node.cache.clear();
+                }
+                let mut cur = self.nodes.get(anc_id).and_then(|n| n.layout_parent.get());
+                while let Some(pid) = cur {
+                    if let Some(p) = self.nodes.get_mut(pid) {
+                        p.insert_damage(CONSTRUCT_DESCENDENT | ONLY_RELAYOUT);
+                        p.cache.clear();
+                        cur = p.layout_parent.get();
+                    } else {
+                        break;
+                    }
+                }
+                acc |= CONSTRUCT_BOX | ONLY_RELAYOUT;
+            }
+            acc
+        };
 
         // In incremental mode, skip the full layout pass when only paint damage exists
         // (e.g. color or background-color changes that don't affect geometry).
@@ -117,6 +142,7 @@ impl BaseDocument {
         if needs_layout {
             // Resolve layout (also updates hoisted stacking-context positions)
             self.resolve_layout();
+            self.layout_epoch = self.layout_epoch.wrapping_add(1);
         } else if needs_flush && !self.hoisted_stacking_roots.is_empty() {
             self.place_hoisted_boxes();
         }
@@ -126,6 +152,7 @@ impl BaseDocument {
             break;
         }
         }
+        self.layout_stale = false;
 
         // Clear all damage and dirty flags
         #[cfg(feature = "incremental")]
@@ -257,8 +284,19 @@ impl BaseDocument {
     pub fn resolve_layout_children(&mut self) {
         let root_node_id = self.root_node().id;
         let root_element_id = self.root_element().id;
-        resolve_layout_children_recursive(self, root_node_id);
-        reparent_out_of_flow_children(self, root_node_id, root_element_id);
+        // `propagate_damage_flags` starts at `root_element_id` (`<html>`), so
+        // the synthetic `Document` node (`root_node_id`) carries empty damage
+        // after the initial resolve; start recursion at `root_element_id` once
+        // the Document's `[<html>]` child list is already built.
+        if self.nodes[root_node_id].layout_children.borrow().is_none() {
+            resolve_layout_children_recursive(self, root_node_id);
+        } else {
+            resolve_layout_children_recursive(self, root_element_id);
+        }
+        if NON_INCREMENTAL || self.oof_structure_dirty {
+            reparent_out_of_flow_children(self, root_node_id, root_element_id);
+            self.oof_structure_dirty = false;
+        }
 
         // Hit-testing can land on an anonymous wrapper, so these ids may name
         // one the rebuild above just freed. Indexing a freed slot panics
@@ -358,10 +396,10 @@ impl BaseDocument {
                 *doc.nodes[node_id].layout_children.borrow_mut() = Some(layout_children);
 
                 damage.remove(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
-            } else {
+            } else if damage.contains(CONSTRUCT_DESCENDENT) {
                 let layout_children = doc.nodes[node_id].layout_children.borrow_mut().take();
                 if let Some(layout_children) = layout_children {
-                    // Recurse into previously computed layout children
+                    // Recurse into previously computed layout children (skipping undamaged subtrees).
                     for child_id in layout_children.iter().copied() {
                         resolve_layout_children_recursive(doc, child_id);
                         doc.nodes[child_id].layout_parent.set(Some(node_id));
@@ -369,6 +407,7 @@ impl BaseDocument {
 
                     *doc.nodes[node_id].layout_children.borrow_mut() = Some(layout_children);
                 }
+                damage.remove(CONSTRUCT_DESCENDENT);
             }
 
             doc.nodes[node_id].set_damage(damage);
