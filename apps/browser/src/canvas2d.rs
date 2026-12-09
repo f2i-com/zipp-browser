@@ -97,12 +97,25 @@ impl SegPath {
 
     fn to_path(&self) -> Option<Path> {
         let mut b = PathBuilder::new();
+        let ok = |p: Point| p.x.is_finite() && p.y.is_finite();
         for seg in &self.segs {
             match *seg {
-                Seg::Move(p) => b.move_to(p.x, p.y),
-                Seg::Line(p) => b.line_to(p.x, p.y),
-                Seg::Quad(c, p) => b.quad_to(c.x, c.y, p.x, p.y),
-                Seg::Cubic(c1, c2, p) => b.cubic_to(c1.x, c1.y, c2.x, c2.y, p.x, p.y),
+                Seg::Move(p) => {
+                    if !ok(p) { return None; }
+                    b.move_to(p.x, p.y);
+                }
+                Seg::Line(p) => {
+                    if !ok(p) { return None; }
+                    b.line_to(p.x, p.y);
+                }
+                Seg::Quad(c, p) => {
+                    if !ok(c) || !ok(p) { return None; }
+                    b.quad_to(c.x, c.y, p.x, p.y);
+                }
+                Seg::Cubic(c1, c2, p) => {
+                    if !ok(c1) || !ok(c2) || !ok(p) { return None; }
+                    b.cubic_to(c1.x, c1.y, c2.x, c2.y, p.x, p.y);
+                }
                 Seg::Close => b.close(),
             }
         }
@@ -113,11 +126,21 @@ impl SegPath {
     /// angle `a0` round to `a1`, joined to the path by a line.
     #[allow(clippy::too_many_arguments)]
     fn ellipse(&mut self, t: &Transform, cx: f32, cy: f32, rx: f32, ry: f32, rotation: f32, a0: f32, a1: f32, ccw: bool) {
+        if !(cx.is_finite() && cy.is_finite() && rx.is_finite() && ry.is_finite()
+            && rotation.is_finite() && a0.is_finite() && a1.is_finite())
+        {
+            return;
+        }
         let mut sweep = a1 - a0;
-        if !ccw {
+        if !sweep.is_finite() {
+            sweep = if ccw { -TAU } else { TAU };
+        } else if !ccw {
             sweep = if sweep >= TAU { TAU } else { sweep.rem_euclid(TAU) };
         } else {
             sweep = if -sweep >= TAU { -TAU } else { -(-sweep).rem_euclid(TAU) };
+        }
+        if !sweep.is_finite() {
+            return;
         }
         let (rs, rc) = rotation.sin_cos();
         let point = |a: f32| {
@@ -786,7 +809,11 @@ impl Canvas2D {
 
     fn fill_skia_path(&mut self, path: &Path, rule: FillRule) {
         let style = self.state.fill.clone();
-        self.with_paint(&style, |pixmap, paint, clip| pixmap.fill_path(path, paint, rule, Transform::identity(), clip));
+        self.with_paint(&style, |pixmap, paint, clip| {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                pixmap.fill_path(path, paint, rule, Transform::identity(), clip);
+            }));
+        });
     }
 
     fn stroke(&self) -> Stroke {
@@ -806,7 +833,11 @@ impl Canvas2D {
         let stroke = self.stroke();
         let style = self.state.stroke.clone();
         if t.is_identity() {
-            self.with_paint(&style, |pixmap, paint, clip| pixmap.stroke_path(path, paint, &stroke, t, clip));
+            self.with_paint(&style, |pixmap, paint, clip| {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    pixmap.stroke_path(path, paint, &stroke, t, clip);
+                }));
+            });
             return;
         }
         let Some(inverse) = t.invert() else {
@@ -815,10 +846,17 @@ impl Canvas2D {
         let Some(user) = path.clone().transform(inverse) else {
             return;
         };
-        self.with_paint(&style, |pixmap, paint, clip| pixmap.stroke_path(&user, paint, &stroke, t, clip));
+        self.with_paint(&style, |pixmap, paint, clip| {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                pixmap.stroke_path(&user, paint, &stroke, t, clip);
+            }));
+        });
     }
 
     fn axis_aligned_rect(&self, x: f32, y: f32, w: f32, h: f32) -> Option<tiny_skia::Rect> {
+        if !(x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite()) {
+            return None;
+        }
         let t = &self.state.transform;
         if t.kx != 0.0 || t.ky != 0.0 {
             return None;
@@ -827,6 +865,9 @@ impl Canvas2D {
         let x1 = t.sx * (x + w) + t.tx;
         let y0 = t.sy * y + t.ty;
         let y1 = t.sy * (y + h) + t.ty;
+        if !(x0.is_finite() && x1.is_finite() && y0.is_finite() && y1.is_finite()) {
+            return None;
+        }
         tiny_skia::Rect::from_ltrb(x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1))
     }
 
@@ -865,12 +906,16 @@ impl Canvas2D {
         let mask = match self.state.clip.as_deref() {
             Some(existing) => {
                 let mut mask = existing.clone();
-                mask.intersect_path(&path, rule, true, Transform::identity());
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    mask.intersect_path(&path, rule, true, Transform::identity());
+                }));
                 mask
             }
             None => {
                 let Some(mut mask) = Mask::new(self.pixmap.width(), self.pixmap.height()) else { return };
-                mask.fill_path(&path, rule, true, Transform::identity());
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    mask.fill_path(&path, rule, true, Transform::identity());
+                }));
                 mask
             }
         };
@@ -878,6 +923,9 @@ impl Canvas2D {
     }
 
     fn draw_image(&mut self, src: Arc<Pixmap>, n: &[f32]) {
+        if n.iter().any(|v| !v.is_finite()) {
+            return;
+        }
         let (iw, ih) = (src.width() as f32, src.height() as f32);
         let (sx, sy, sw, sh, dx, dy, dw, dh) = match n.len() {
             2 => (0.0, 0.0, iw, ih, n[0], n[1], iw, ih),
@@ -886,6 +934,10 @@ impl Canvas2D {
             _ => return,
         };
         if sw == 0.0 || sh == 0.0 || dw == 0.0 || dh == 0.0 {
+            return;
+        }
+        let (scale_x, scale_y) = (dw / sw, dh / sh);
+        if !scale_x.is_finite() || !scale_y.is_finite() {
             return;
         }
         // A part of the image is taken out first, so its edges do not bleed.
@@ -902,8 +954,13 @@ impl Canvas2D {
         let t = self.state.transform;
         let shader_t = t
             .pre_concat(Transform::from_translate(dx, dy))
-            .pre_concat(Transform::from_scale(dw / sw, dh / sh))
+            .pre_concat(Transform::from_scale(scale_x, scale_y))
             .pre_concat(Transform::from_translate(-sx, -sy));
+        if !(shader_t.sx.is_finite() && shader_t.sy.is_finite() && shader_t.kx.is_finite()
+            && shader_t.ky.is_finite() && shader_t.tx.is_finite() && shader_t.ty.is_finite())
+        {
+            return;
+        }
         let Some(path) = self.rect_path(dx, dy, dw, dh).to_path() else { return };
         let quality = if self.state.smoothing { FilterQuality::Bilinear } else { FilterQuality::Nearest };
         let paint = Paint {
@@ -913,13 +970,20 @@ impl Canvas2D {
             force_hq_pipeline: false,
         };
         let clip = self.state.clip.clone();
-        self.pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), clip.as_deref());
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), clip.as_deref());
+        }));
     }
 
     /// Whether (x, y), in canvas pixels, is in `path`.
     fn contains(&self, path: &Path, rule: FillRule, x: f32, y: f32) -> bool {
+        if !x.is_finite() || !y.is_finite() {
+            return false;
+        }
         let Some(mut mask) = Mask::new(1, 1) else { return false };
-        mask.fill_path(path, rule, false, Transform::from_translate(-x.floor(), -y.floor()));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            mask.fill_path(path, rule, false, Transform::from_translate(-x.floor(), -y.floor()));
+        }));
         mask.data()[0] > 0
     }
 
@@ -1014,31 +1078,42 @@ fn path_command(path: &mut SegPath, t: &Transform, cmd: &Json) {
         }
         "arcTo" => {
             let (x1, y1, x2, y2, r) = (n(1), n(2), n(3), n(4), n(5).max(0.0));
+            if !(x1.is_finite() && y1.is_finite() && x2.is_finite() && y2.is_finite() && r.is_finite()) {
+                return;
+            }
             let Some(inverse) = t.invert() else { return };
             let Some(current) = path.current else {
                 return path.move_to(map(t, x1, y1));
             };
             let p0 = map(&inverse, current.x, current.y);
-            let (v0x, v0y) = (p0.x - x1, p0.y - y1);
-            let (v2x, v2y) = (x2 - x1, y2 - y1);
-            let (l0, l2) = ((v0x * v0x + v0y * v0y).sqrt(), (v2x * v2x + v2y * v2y).sqrt());
+            // Compute tangent geometry in f64 to prevent f32 overflow (`1e20^2 -> inf -> NaN`).
+            let (x1d, y1d, x2d, y2d, rd) = (x1 as f64, y1 as f64, x2 as f64, y2 as f64, r as f64);
+            let (v0x, v0y) = (p0.x as f64 - x1d, p0.y as f64 - y1d);
+            let (v2x, v2y) = (x2d - x1d, y2d - y1d);
+            let (l0, l2) = (v0x.hypot(v0y), v2x.hypot(v2y));
             let cross = v0x * v2y - v0y * v2x;
-            if r == 0.0 || l0 == 0.0 || l2 == 0.0 || cross.abs() < 1e-6 {
+            if rd == 0.0 || l0 == 0.0 || l2 == 0.0 || !l0.is_finite() || !l2.is_finite() || !cross.is_finite() || cross.abs() < 1e-6 {
                 return path.line_to(map(t, x1, y1));
             }
             let (u0x, u0y, u2x, u2y) = (v0x / l0, v0y / l0, v2x / l2, v2y / l2);
             let angle = (u0x * u2x + u0y * u2y).clamp(-1.0, 1.0).acos();
-            let d = r / (angle / 2.0).tan();
-            let (t1x, t1y) = (x1 + u0x * d, y1 + u0y * d);
-            let (t2x, t2y) = (x1 + u2x * d, y1 + u2y * d);
+            let d = rd / (angle / 2.0).tan();
+            let (t1x, t1y) = (x1d + u0x * d, y1d + u0y * d);
+            let (t2x, t2y) = (x1d + u2x * d, y1d + u2y * d);
             let (bx, by) = (u0x + u2x, u0y + u2y);
-            let bl = (bx * bx + by * by).sqrt();
-            let h = r / (angle / 2.0).sin();
-            let (cx, cy) = (x1 + bx / bl * h, y1 + by / bl * h);
-            let a0 = (t1y - cy).atan2(t1x - cx);
-            let a1 = (t2y - cy).atan2(t2x - cx);
-            path.line_to(map(t, t1x, t1y));
-            path.ellipse(t, cx, cy, r, r, 0.0, a0, a1, cross > 0.0);
+            let bl = bx.hypot(by);
+            let h = rd / (angle / 2.0).sin();
+            if bl == 0.0 || !d.is_finite() || !h.is_finite() {
+                return path.line_to(map(t, x1, y1));
+            }
+            let (cx, cy) = (x1d + bx / bl * h, y1d + by / bl * h);
+            if !(cx.is_finite() && cy.is_finite() && t1x.is_finite() && t1y.is_finite()) {
+                return path.line_to(map(t, x1, y1));
+            }
+            let a0 = (t1y - cy).atan2(t1x - cx) as f32;
+            let a1 = (t2y - cy).atan2(t2x - cx) as f32;
+            path.line_to(map(t, t1x as f32, t1y as f32));
+            path.ellipse(t, cx as f32, cy as f32, r, r, 0.0, a0, a1, cross > 0.0);
         }
         "svg" => {
             let data = cmd.get(1).and_then(Json::as_str).unwrap_or("");
@@ -1182,8 +1257,23 @@ fn run_on_canvas(
                 let (w, h, opaque) = (canvas.pixmap.width(), canvas.pixmap.height(), canvas.opaque);
                 *canvas = Canvas2D::new(canvas.flid, w as f64, h as f64, opaque);
             }
-            "setTransform" => state.transform = Transform::from_row(n(1), n(2), n(3), n(4), n(5), n(6)),
-            "transform" => state.transform = state.transform.pre_concat(Transform::from_row(n(1), n(2), n(3), n(4), n(5), n(6))),
+            "setTransform" => {
+                let (a, b, c, d, e, f) = (n(1), n(2), n(3), n(4), n(5), n(6));
+                if a.is_finite() && b.is_finite() && c.is_finite() && d.is_finite() && e.is_finite() && f.is_finite() {
+                    state.transform = Transform::from_row(a, b, c, d, e, f);
+                }
+            }
+            "transform" => {
+                let (a, b, c, d, e, f) = (n(1), n(2), n(3), n(4), n(5), n(6));
+                if a.is_finite() && b.is_finite() && c.is_finite() && d.is_finite() && e.is_finite() && f.is_finite() {
+                    let next = state.transform.pre_concat(Transform::from_row(a, b, c, d, e, f));
+                    if next.sx.is_finite() && next.sy.is_finite() && next.kx.is_finite()
+                        && next.ky.is_finite() && next.tx.is_finite() && next.ty.is_finite()
+                    {
+                        state.transform = next;
+                    }
+                }
+            }
             "set" => {
                 let value = cmd.get(2).unwrap_or(&Json::Null);
                 let s = value.as_str().unwrap_or("");
@@ -1310,9 +1400,13 @@ fn run_on_canvas(
                 };
                 let clip = canvas.state.clip.clone();
                 if let Some(rect) = canvas.axis_aligned_rect(x, y, w, h) {
-                    canvas.pixmap.fill_rect(rect, &paint, Transform::identity(), clip.as_deref());
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        canvas.pixmap.fill_rect(rect, &paint, Transform::identity(), clip.as_deref());
+                    }));
                 } else if let Some(path) = canvas.rect_path(x, y, w, h).to_path() {
-                    canvas.pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), clip.as_deref());
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        canvas.pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), clip.as_deref());
+                    }));
                 }
             }
             "fillText" | "strokeText" => {
@@ -1326,7 +1420,11 @@ fn run_on_canvas(
                 } else if let Some(p) = user.to_path() {
                     let (t, stroke) = (state.transform, canvas.stroke());
                     let style = canvas.state.stroke.clone();
-                    canvas.with_paint(&style, |pixmap, paint, clip| pixmap.stroke_path(&p, paint, &stroke, t, clip));
+                    canvas.with_paint(&style, |pixmap, paint, clip| {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            pixmap.stroke_path(&p, paint, &stroke, t, clip);
+                        }));
+                    });
                 }
             }
             "measureText" => {

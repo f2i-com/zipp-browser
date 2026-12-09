@@ -77,15 +77,31 @@ impl Document for HtmlDocument {
             self.inner.resolve(now);
         }
         let mut wants_more = false;
+        let frame_start = std::time::Instant::now();
+        let sub_frame_budget = std::time::Duration::from_millis(32);
         if let Some(handler) = self.event_handler.as_mut() {
-            wants_more |= handler.animation_frame(&mut self.inner);
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                handler.animation_frame(&mut self.inner)
+            }));
+            if let Ok(more) = res {
+                wants_more |= more;
+            }
             self.apply_pending_rerender();
         }
         let sub_ids: Vec<usize> = self.inner.sub_document_nodes.iter().copied().collect();
         for id in sub_ids {
+            if frame_start.elapsed() >= sub_frame_budget {
+                wants_more = true;
+                break;
+            }
             let mut sub_locked = None;
             if let Some(sub_doc) = self.inner.get_node_mut(id).and_then(|n| n.subdoc_mut()) {
-                wants_more |= sub_doc.animation_frame();
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    sub_doc.animation_frame()
+                }));
+                if let Ok(more) = res {
+                    wants_more |= more;
+                }
                 sub_locked = Some(sub_doc.inner().pointer_lock_node_id().is_some());
             }
             if let Some(is_locked) = sub_locked {
@@ -104,16 +120,31 @@ impl Document for HtmlDocument {
             let now = self.inner.animation_time;
             self.inner.resolve(now);
         }
+        let task_start = std::time::Instant::now();
+        let sub_task_budget = std::time::Duration::from_millis(32);
         let mut next = None;
         if let Some(handler) = self.event_handler.as_mut() {
-            next = handler.run_tasks(&mut self.inner);
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                handler.run_tasks(&mut self.inner)
+            }));
+            if let Ok(due) = res {
+                next = due;
+            }
             self.apply_pending_rerender();
         }
         let sub_ids: Vec<usize> = self.inner.sub_document_nodes.iter().copied().collect();
         for id in sub_ids {
+            if task_start.elapsed() >= sub_task_budget {
+                let yield_at = std::time::Instant::now() + std::time::Duration::from_millis(8);
+                next = Some(next.map_or(yield_at, |n| n.min(yield_at)));
+                break;
+            }
             let mut sub_locked = None;
             if let Some(sub_doc) = self.inner.get_node_mut(id).and_then(|n| n.subdoc_mut()) {
-                if let Some(due) = sub_doc.run_tasks() {
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    sub_doc.run_tasks()
+                }));
+                if let Ok(Some(due)) = res {
                     next = Some(next.map_or(due, |n| n.min(due)));
                 }
                 sub_locked = Some(sub_doc.inner().pointer_lock_node_id().is_some());
@@ -154,24 +185,16 @@ impl HtmlDocument {
             if let Some(html) = handler.take_pending_rerender() {
                 eprintln!("[RERENDER] Updating body ({} bytes)", html.len());
                 // Update only the body content, preserving <head> stylesheets.
-                // Find the <body> element in the current document.
-                let body_id = {
-                    let root = self.inner.root_element();
-                    let mut body = None;
-                    if let Some(children) = root.layout_children.borrow().as_ref() {
-                        for &child_id in children {
-                            if let Some(el) = self.inner.get_node(child_id)
-                                .and_then(|n| n.element_data())
-                            {
-                                if el.name.local.as_ref() == "body" {
-                                    body = Some(child_id);
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    body
-                };
+                // Find the <body> element in the DOM root's `children` (not `layout_children`,
+                // which may be empty before initial resolve or when `<body>` is `display: contents`).
+                let body_id = self.inner.try_root_element().and_then(|root| {
+                    root.children.iter().copied().find(|&child_id| {
+                        self.inner
+                            .get_node(child_id)
+                            .and_then(|n| n.element_data())
+                            .is_some_and(|el| el.name.local.as_ref() == "body")
+                    })
+                });
                 // The page's <html> attributes (its theme) must track the
                 // re-render too. A body-only swap left whatever the initial load
                 // put there in place forever, so dark mode could be turned on and
@@ -216,23 +239,29 @@ fn sync_root_attrs(
     js_root_attrs: &mut Vec<String>,
     attrs: Vec<(String, String)>,
 ) {
-    let root_id = doc.root_element().id;
+    let Some(root_id) = doc.try_root_element().map(|r| r.id) else {
+        return;
+    };
     let qual = |name: &str| {
         markup5ever::QualName::new(None, markup5ever::ns!(), markup5ever::LocalName::from(name))
     };
-    let current: Vec<(String, String)> = doc
+    let current: Vec<(markup5ever::QualName, String, String)> = doc
         .nodes
         .get(root_id)
         .and_then(|n| n.attrs())
-        .map(|list| list.iter().map(|a| (a.name.local.to_string(), a.value.clone())).collect())
+        .map(|list| {
+            list.iter()
+                .map(|a| (a.name.clone(), a.name.local.to_string(), a.value.clone()))
+                .collect()
+        })
         .unwrap_or_default();
     let mut mutator = crate::DocumentMutator::new(doc);
-    for (name, _) in &current {
+    for (qname, name, _) in &current {
         if name == "style" || name == "data-flid" {
             continue;
         }
         if !attrs.iter().any(|(n, _)| n == name) {
-            mutator.clear_attribute(root_id, qual(name));
+            mutator.clear_attribute(root_id, qname.clone());
         }
     }
     for stale in js_root_attrs.iter() {
@@ -240,12 +269,22 @@ fn sync_root_attrs(
             continue;
         }
         if !attrs.iter().any(|(n, _)| n == stale) {
-            mutator.clear_attribute(root_id, qual(stale));
+            let qname = current
+                .iter()
+                .find(|(_, n, _)| n == stale)
+                .map(|(q, _, _)| q.clone())
+                .unwrap_or_else(|| qual(stale));
+            mutator.clear_attribute(root_id, qname);
         }
     }
     for (name, value) in &attrs {
-        if !current.iter().any(|(n, v)| n == name && v == value) {
-            mutator.set_attribute(root_id, qual(name), value);
+        if !current.iter().any(|(_, n, v)| n == name && v == value) {
+            let qname = current
+                .iter()
+                .find(|(_, n, _)| n == name)
+                .map(|(q, _, _)| q.clone())
+                .unwrap_or_else(|| qual(name));
+            mutator.set_attribute(root_id, qname, value);
         }
     }
     drop(mutator);
@@ -270,8 +309,10 @@ fn apply_patches(
                 let Some(current) = doc.nodes.get(node_id).and_then(|n| n.attrs()) else {
                     continue;
                 };
-                let current: Vec<(String, String)> =
-                    current.iter().map(|a| (a.name.local.to_string(), a.value.clone())).collect();
+                let current: Vec<(markup5ever::QualName, String, String)> = current
+                    .iter()
+                    .map(|a| (a.name.clone(), a.name.local.to_string(), a.value.clone()))
+                    .collect();
                 // A text field's value that its editor already shows (what
                 // was just typed into it) is only noted: setting it would put
                 // the editor's text again, and the caret at its end.
@@ -287,21 +328,31 @@ fn apply_patches(
                             return true;
                         }
                         if let Some(el) = doc.nodes[node_id].element_data_mut() {
-                            el.attrs.set(qual(name), value);
+                            let qname = current
+                                .iter()
+                                .find(|(_, n, _)| n == name)
+                                .map(|(q, _, _)| q.clone())
+                                .unwrap_or_else(|| qual(name));
+                            el.attrs.set(qname, value);
                         }
                         noted = true;
                         false
                     })
                     .collect();
                 let mut mutator = crate::DocumentMutator::new(doc);
-                for (name, _) in &current {
+                for (qname, name, _) in &current {
                     if !(attrs.iter().any(|(n, _)| n == name) || (noted && name == "value")) {
-                        mutator.clear_attribute(node_id, qual(name));
+                        mutator.clear_attribute(node_id, qname.clone());
                     }
                 }
                 for (name, value) in &attrs {
-                    if !current.iter().any(|(n, v)| n == name && v == value) {
-                        mutator.set_attribute(node_id, qual(name), value);
+                    if !current.iter().any(|(_, n, v)| n == name && v == value) {
+                        let qname = current
+                            .iter()
+                            .find(|(_, n, _)| n == name)
+                            .map(|(q, _, _)| q.clone())
+                            .unwrap_or_else(|| qual(name));
+                        mutator.set_attribute(node_id, qname, value);
                     }
                 }
             }
@@ -336,7 +387,11 @@ fn apply_patches(
                     .all(|&cid| doc.nodes.get(cid).is_some_and(|c| !c.is_element()));
                 if let Some(tid) = single_text_id {
                     let mut mutator = crate::DocumentMutator::new(doc);
-                    mutator.set_text_in_place(tid, &text);
+                    if text.is_empty() {
+                        mutator.remove_and_drop_node(tid);
+                    } else {
+                        mutator.set_text_in_place(tid, &text);
+                    }
                 } else if existing_children.is_empty() {
                     if !text.is_empty() {
                         let mut mutator = crate::DocumentMutator::new(doc);
@@ -493,7 +548,7 @@ fn replace_children(doc: &mut BaseDocument, node_id: usize, html: &str) {
                     el_mut.attrs.set(
                         markup5ever::QualName::new(
                             None,
-                            markup5ever::ns!(html),
+                            markup5ever::ns!(),
                             mounted_src_attr.clone(),
                         ),
                         &mounted_val,
@@ -539,14 +594,15 @@ fn replace_children(doc: &mut BaseDocument, node_id: usize, html: &str) {
     if let Some(selector) = focused
         && let Ok(Some(node)) = doc.query_selector(&selector)
     {
-        doc.set_focus_to(node);
-        // (Its own editor is made at layout, from its text.)
+        // Restore the live editor BEFORE `set_focus_to` so `Node::focus()` sees
+        // `text_input_data()` and enables IME + cursor area immediately.
         if let Some(editor) = focused_editor
             && doc.text_field_initial_text(node) == editor.editor.raw_text()
             && let Some(el) = doc.nodes[node].element_data_mut()
         {
             el.special_data = crate::node::SpecialElementData::TextInput(editor);
         }
+        doc.set_focus_to(node);
     }
 }
 

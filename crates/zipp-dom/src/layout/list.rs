@@ -42,9 +42,9 @@ pub(super) fn collect_list_item_children(
             let node = &mut doc.nodes[child];
             node.element_data_mut().unwrap().list_item_data = Some(Box::new(layout));
             if reversed {
-                *index -= 1;
+                *index = index.saturating_sub(1);
             } else {
-                *index += 1;
+                *index = index.saturating_add(1);
             }
             let mut nested_idx = 1i64;
             collect_list_item_children(doc, &mut nested_idx, false, child);

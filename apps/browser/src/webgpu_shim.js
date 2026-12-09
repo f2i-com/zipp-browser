@@ -305,6 +305,7 @@ var __zippWebGPU = (function () {
     this._texture = null;
     this._used = false;
     __zippCanvasContexts.push(this);
+    if (typeof __zippCanvasCount === "number") __zippCanvasCount = __zippCanvasContexts.length;
   }
   CanvasContext.prototype = Object.create(GPUCanvasContext.prototype);
   CanvasContext.prototype.configure = function (config) {

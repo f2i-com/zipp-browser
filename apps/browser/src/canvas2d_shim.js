@@ -96,6 +96,7 @@
     this._s = fresh();
     this._stack = [];
     __zippCanvasContexts.push(this);
+    if (typeof __zippCanvasCount === "number") __zippCanvasCount = __zippCanvasContexts.length;
     // A page's first context lets go of the last page's canvases.
     if (this._ctx === 1) this._cmd(["reset"]);
     this._cmd(["create", canvas._id, canvas.width, canvas.height, this._attrs.alpha === false]);

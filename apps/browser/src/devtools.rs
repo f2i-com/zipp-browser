@@ -320,10 +320,25 @@ pub(crate) fn select_script(index: usize) {
 }
 
 pub(crate) fn generation() -> u64 {
-    let dt = STATE.lock().unwrap_or_else(|e| e.into_inner()).generation;
-    let mut g = dt.wrapping_add(console::generation().wrapping_mul(31));
-    if console::is_open() {
-        g = g.wrapping_add(browser_log::generation().wrapping_mul(131));
+    let badge_g = console::badge_generation();
+    if !console::is_open() {
+        return badge_g;
+    }
+    let (dt, tab) = {
+        let st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        (st.generation, st.tab)
+    };
+    let mut g = dt.wrapping_add(badge_g.wrapping_mul(17));
+    match tab {
+        Tab::Console => {
+            g = g.wrapping_add(console::generation().wrapping_mul(31));
+        }
+        Tab::Output => {
+            g = g.wrapping_add(browser_log::generation().wrapping_mul(131));
+        }
+        Tab::Elements | Tab::Source | Tab::Scripts => {
+            // Only rebuild non-log DevTools views when their own state changes.
+        }
     }
     g
 }

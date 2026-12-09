@@ -84,6 +84,7 @@ pub fn compute_canvas_damage(
     // dirty canvas so elements between two canvases are never double-blended.
     let mut allow_opaque = dirty_nodes.len() == 1;
 
+    let root_id = dom.try_root_element().map(|r| r.id);
     for &node_id in dirty_nodes {
         let Some(node) = dom.get_node(node_id) else {
             return CanvasDamage::Full;
@@ -94,14 +95,34 @@ pub fn compute_canvas_damage(
             let Some(n) = dom.get_node(cid) else {
                 break;
             };
+            if root_id.is_some_and(|rid| n.is_viewport_fixed(rid)) {
+                return CanvasDamage::Full;
+            }
             if n.layout_parent.get() != n.parent {
                 allow_opaque = false;
             }
             if let Some(st) = n.primary_styles() {
                 let eff = st.get_effects();
-                if zipp_dom::has_2d_transform(st.get_box())
+                let box_s = st.get_box();
+                let svg_s = st.get_svg();
+                let has_mask = svg_s
+                    .mask_image
+                    .0
+                    .iter()
+                    .any(|img| !matches!(img, style::values::generics::image::GenericImage::None));
+                let has_clip_path = !matches!(
+                    svg_s.clip_path,
+                    style::values::computed::basic_shape::ClipPath::None
+                );
+                let one_axis_overflow = (box_s.overflow_x != style::computed_values::overflow_x::T::Visible)
+                    != (box_s.overflow_y != style::computed_values::overflow_y::T::Visible);
+                if zipp_dom::has_2d_transform(box_s)
                     || eff.opacity < 1.0
                     || !eff.filter.0.is_empty()
+                    || eff.mix_blend_mode != style::computed_values::mix_blend_mode::T::Normal
+                    || has_mask
+                    || matches!(st.clone_position(), style::computed_values::position::T::Sticky)
+                    || (cid != node_id && (has_clip_path || one_axis_overflow))
                 {
                     return CanvasDamage::Full;
                 }
@@ -126,10 +147,7 @@ pub fn compute_canvas_damage(
                                 pos.object_fit,
                                 style::computed_values::object_fit::T::Fill
                             )
-                            || !matches!(
-                                st.get_svg().clip_path,
-                                style::values::computed::basic_shape::ClipPath::None
-                            )
+                            || has_clip_path
                         {
                             allow_opaque = false;
                         }
@@ -186,25 +204,37 @@ pub fn compute_canvas_damage(
             }
         }
         let at = node.absolute_position(0.0, 0.0);
-        let lx = (at.x + node.scroll_offset.x as f32) as f64 - scroll.x + x_offset as f64;
-        let ly = (at.y + node.scroll_offset.y as f32) as f64 - scroll.y + y_offset as f64;
+        let lx = at.x as f64 - scroll.x + x_offset as f64;
+        let ly = at.y as f64 - scroll.y + y_offset as f64;
         let lw = node.final_layout.size.width as f64;
         let lh = node.final_layout.size.height as f64;
         if lw <= 0.0 || lh <= 0.0 {
             continue;
         }
+        // On fractional HiDPI coordinates (e.g. 1.25x / 1.5x), shrinking OpaqueRect
+        // inward via `.ceil()`/`.floor()` would leave a 1px frozen ring; fall back to
+        // full-coverage `CanvasDamage::Rect` when device edges are not integer-aligned.
+        let dev_x0 = lx * scale;
+        let dev_y0 = ly * scale;
+        let dev_x1 = (lx + lw) * scale;
+        let dev_y1 = (ly + lh) * scale;
+        let integer_aligned = (dev_x0 - dev_x0.round()).abs() < 1e-3
+            && (dev_y0 - dev_y0.round()).abs() < 1e-3
+            && (dev_x1 - dev_x1.round()).abs() < 1e-3
+            && (dev_y1 - dev_y1.round()).abs() < 1e-3;
+        if allow_opaque && !integer_aligned {
+            allow_opaque = false;
+        }
         if allow_opaque {
-            // Clamp strictly inside the exact integer content box (no ±2px inflation!)
-            // so every preserved pixel in `OpaqueRect` is 100% overwritten by the canvas.
-            x0 = x0.min((lx * scale).ceil());
-            y0 = y0.min((ly * scale).ceil());
-            x1 = x1.max(((lx + lw) * scale).floor());
-            y1 = y1.max(((ly + lh) * scale).floor());
+            x0 = x0.min(dev_x0.round());
+            y0 = y0.min(dev_y0.round());
+            x1 = x1.max(dev_x1.round());
+            y1 = y1.max(dev_y1.round());
         } else {
-            x0 = x0.min(lx * scale - 2.0);
-            y0 = y0.min(ly * scale - 2.0);
-            x1 = x1.max((lx + lw) * scale + 2.0);
-            y1 = y1.max((ly + lh) * scale + 2.0);
+            x0 = x0.min(dev_x0 - 2.0);
+            y0 = y0.min(dev_y0 - 2.0);
+            x1 = x1.max(dev_x1 + 2.0);
+            y1 = y1.max(dev_y1 + 2.0);
         }
     }
 
@@ -223,6 +253,143 @@ pub fn compute_canvas_damage(
     } else {
         CanvasDamage::Rect(cx0, cy0, cx1, cy1)
     }
+}
+
+/// Determine whether a pure vertical viewport scroll can safely shift pixels in
+/// a contiguous full-width band `[band_top..band_bot]` (in device pixels) and
+/// repaint only the newly exposed strip.
+///
+/// Returns `Some((band_top, band_bot))` when every visible viewport-fixed element
+/// is a simple full-width opaque edge-anchored bar (such as browser chrome at the
+/// top or a full-width fixed footer) and no sticky element, `backdrop-filter`, or
+/// `background-attachment: fixed` layer would be corrupted by shifting pixels.
+pub fn compute_scroll_blit_band(
+    dom: &BaseDocument,
+    scale: f64,
+    width: u32,
+    height: u32,
+    x_offset: u32,
+    y_offset: u32,
+) -> Option<(u32, u32)> {
+    if x_offset != 0
+        || y_offset != 0
+        || width == 0
+        || height < 128
+        || !scale.is_finite()
+        || scale <= 0.0
+    {
+        return None;
+    }
+    let root_id = dom.try_root_element()?.id;
+    let w_i = width as i32;
+    let h_i = height as i32;
+    let mut fixed_bars: Vec<(i32, i32)> = Vec::new();
+
+    for (node_id, node) in dom.tree().iter() {
+        if !node.flags.is_in_document() || !node.is_element() {
+            continue;
+        }
+        let Some(st) = node.primary_styles() else {
+            continue;
+        };
+        if st.clone_display().is_none() {
+            continue;
+        }
+        let pos = st.clone_position();
+        if matches!(pos, style::computed_values::position::T::Sticky) {
+            return None;
+        }
+        let eff = st.get_effects();
+        if !eff.backdrop_filter.0.is_empty() {
+            return None;
+        }
+        let bg = st.get_background();
+        if bg.background_attachment.0.iter().any(|a| {
+            matches!(
+                a,
+                style::computed_values::background_attachment::single_value::T::Fixed
+            )
+        }) {
+            return None;
+        }
+        if node_id != root_id && node.is_viewport_fixed(root_id) {
+            let box_s = st.get_box();
+            if eff.opacity < 1.0
+                || !eff.box_shadow.0.is_empty()
+                || !eff.filter.0.is_empty()
+                || eff.mix_blend_mode != style::computed_values::mix_blend_mode::T::Normal
+                || zipp_dom::has_2d_transform(box_s)
+            {
+                return None;
+            }
+            let layout = &node.final_layout;
+            let raw_h = if box_s.overflow_y == style::computed_values::overflow_y::T::Visible {
+                layout.size.height.max(layout.content_size.height)
+            } else {
+                layout.size.height
+            };
+            if layout.size.width <= 0.0 || raw_h <= 0.0 {
+                continue;
+            }
+            let fx0 = (layout.location.x as f64 * scale).floor() as i32;
+            let fx1 = ((layout.location.x as f64 + layout.size.width as f64) * scale).ceil() as i32;
+            let fy0 = (layout.location.y as f64 * scale).floor() as i32;
+            let fy1 = ((layout.location.y as f64 + raw_h as f64) * scale).ceil() as i32;
+            if fy1 <= 0 || fy0 >= h_i || fx1 <= 0 || fx0 >= w_i {
+                continue;
+            }
+            // Only full-width opaque fixed bars can cleanly partition the viewport vertically.
+            if fx0 > 0 || fx1 < w_i {
+                return None;
+            }
+            let is_browser_chrome = node
+                .element_data()
+                .and_then(|e| e.id.as_deref())
+                .is_some_and(|id| id == "__zipp_chrome" || id == "__zipp_console");
+            if !is_browser_chrome {
+                let cur_color = st.clone_color();
+                let bg_alpha = st
+                    .clone_background_color()
+                    .resolve_to_absolute(&cur_color)
+                    .alpha;
+                if bg_alpha < 0.999 {
+                    return None;
+                }
+            }
+            fixed_bars.push((fy0.max(0), fy1.min(h_i)));
+        }
+    }
+
+    let mut band_top: i32 = 0;
+    let mut band_bot: i32 = h_i;
+    let mut remaining = fixed_bars;
+    loop {
+        let mut progressed = false;
+        let mut next = Vec::new();
+        for (fy0, fy1) in remaining {
+            if fy0 <= band_top && fy1 <= h_i / 2 {
+                if fy1 > band_top {
+                    band_top = fy1;
+                    progressed = true;
+                }
+            } else if fy1 >= band_bot && fy0 >= h_i / 2 {
+                if fy0 < band_bot {
+                    band_bot = fy0;
+                    progressed = true;
+                }
+            } else {
+                next.push((fy0, fy1));
+            }
+        }
+        remaining = next;
+        if !progressed {
+            break;
+        }
+    }
+    if !remaining.is_empty() || band_bot - band_top < 128 {
+        return None;
+    }
+    Some((band_top as u32, band_bot as u32))
 }
 
 /// Partial-scene repaint starting from `target_nodes` (such as updated opaque `<canvas>`
@@ -605,5 +772,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn audit_regression_meter_nan_utf8_color_wavy_cap_and_radial_outside_center() {
+        use crate::tinyskia::TinySkiaPainter;
+        use anyrender::PaintScene as _;
+        use zipp_dom::{DocumentConfig, html_parser::HtmlDocument, traits_src::shell::Viewport};
+
+        let html = r##"<!doctype html><html><head><style>
+            body { margin: 0; background: #fff; }
+            .rad { width: 80px; height: 80px; background: radial-gradient(circle at 200% 200%, #ff0000 0%, #0000ff 100%); }
+            .wavy { font-size: 16px; text-decoration: underline wavy #ff0000; width: 400px; }
+            .iso { isolation: isolate; width: 40px; height: 40px; background: #00ff00; }
+        </style></head><body>
+            <meter min="NaN" max="Infinity" value="0.5" low="NaN" high="NaN" optimum="NaN"></meter>
+            <input type="color" value="#€€">
+            <div class="rad"></div>
+            <div class="wavy">Wavy underline stress test</div>
+            <div class="iso"><div style="width:20px;height:20px;background:#0000ff;mix-blend-mode:multiply"></div></div>
+        </body></html>"##;
+
+        let mut doc = HtmlDocument::from_html(
+            html,
+            DocumentConfig {
+                viewport: Some(Viewport::new(300, 260, 1.0, Default::default())),
+                ..Default::default()
+            },
+        );
+        doc.resolve(0.0);
+        let mut painter = TinySkiaPainter::new(300, 260);
+        painter.reset();
+        super::paint_scene(&mut painter, &doc, 1.0, 300, 260, 0, 0);
+        assert_eq!(painter.pixmap.width(), 300);
+        assert_eq!(painter.pixmap.height(), 260);
     }
 }

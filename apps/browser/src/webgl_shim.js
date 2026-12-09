@@ -316,6 +316,7 @@
     ctx._cullFace = null;
     ctx._frontFace = null;
     __zippCanvasContexts.push(ctx);
+    if (typeof __zippCanvasCount === "number") __zippCanvasCount = __zippCanvasContexts.length;
     // A page's first context lets go of the last page's (their numbers
     // start again from 1 on every page).
     if (ctx._ctx === 1) ctx._cmd(["reset"]);

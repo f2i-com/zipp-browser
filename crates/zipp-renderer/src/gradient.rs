@@ -366,22 +366,19 @@ fn radial_gradient(
             * scale,
     );
 
+    let dx_near = width_px.abs().min((rect.width() - width_px).abs());
+    let dx_far = width_px.abs().max((rect.width() - width_px).abs());
+    let dy_near = height_px.abs().min((rect.height() - height_px).abs());
+    let dy_far = height_px.abs().max((rect.height() - height_px).abs());
+
     let gradient_scale: Option<Vec2> = match shape {
         GenericEndingShape::Circle(circle) => {
             let radius_px = match circle {
                 GenericCircle::Extent(extent) => match extent {
-                    ShapeExtent::FarthestSide => width_px
-                        .max(rect.width() - width_px)
-                        .max(height_px.max(rect.height() - height_px)),
-                    ShapeExtent::ClosestSide => width_px
-                        .min(rect.width() - width_px)
-                        .min(height_px.min(rect.height() - height_px)),
-                    ShapeExtent::FarthestCorner => width_px
-                        .max(rect.width() - width_px)
-                        .hypot(height_px.max(rect.height() - height_px)),
-                    ShapeExtent::ClosestCorner => width_px
-                        .min(rect.width() - width_px)
-                        .hypot(height_px.min(rect.height() - height_px)),
+                    ShapeExtent::FarthestSide => dx_far.max(dy_far),
+                    ShapeExtent::ClosestSide => dx_near.min(dy_near),
+                    ShapeExtent::FarthestCorner => dx_far.hypot(dy_far),
+                    ShapeExtent::ClosestCorner => dx_near.hypot(dy_near),
                     _ => 0.0,
                 },
                 GenericCircle::Radius(radius) => radius.0.px() as f64 * scale,
@@ -391,20 +388,14 @@ fn radial_gradient(
         GenericEndingShape::Ellipse(ellipse) => match ellipse {
             GenericEllipse::Extent(extent) => match extent {
                 ShapeExtent::FarthestCorner | ShapeExtent::FarthestSide => {
-                    let mut radii = Vec2::new(
-                        width_px.max(rect.width() - width_px),
-                        height_px.max(rect.height() - height_px),
-                    );
+                    let mut radii = Vec2::new(dx_far, dy_far);
                     if *extent == ShapeExtent::FarthestCorner {
                         radii *= 2.0_f64.sqrt();
                     }
                     Some(radii)
                 }
                 ShapeExtent::ClosestCorner | ShapeExtent::ClosestSide => {
-                    let mut radii = Vec2::new(
-                        width_px.min(rect.width() - width_px),
-                        height_px.min(rect.height() - height_px),
-                    );
+                    let mut radii = Vec2::new(dx_near, dy_near);
                     if *extent == ShapeExtent::ClosestCorner {
                         radii *= 2.0_f64.sqrt();
                     }
@@ -434,7 +425,72 @@ fn radial_gradient(
                 repeating,
             );
             let rep_scale = if repeating && gradient.stops.len() >= 2 {
-                (last_offset - first_offset) as f64
+                let span = (last_offset - first_offset).max(1e-6);
+                // `resolve_length_color_stops` already normalized stops to `[0, 1]` over `span`.
+                // When `first_offset != 0`, rotate periodic stops by `phase = (first_offset / span) mod 1`
+                // so `r = first_offset` samples stop 0.0 and `r = last_offset` samples stop 1.0.
+                let phase = (first_offset / span).rem_euclid(1.0);
+                if phase > 1e-4 && (1.0 - phase) > 1e-4 {
+                    let orig = gradient.stops.clone();
+                    let cut = 1.0 - phase;
+                    let sample_orig = |u: f32| -> DynamicColor {
+                        if u <= orig[0].offset {
+                            return orig[0].color;
+                        }
+                        if u >= orig.last().unwrap().offset {
+                            return orig.last().unwrap().color;
+                        }
+                        for pair in orig.windows(2) {
+                            if u >= pair[0].offset && u <= pair[1].offset {
+                                let d = pair[1].offset - pair[0].offset;
+                                if d <= 1e-6 {
+                                    return pair[1].color;
+                                }
+                                let t = (u - pair[0].offset) / d;
+                                let a = pair[0].color.to_alpha_color::<color::Srgb>().components;
+                                let b = pair[1].color.to_alpha_color::<color::Srgb>().components;
+                                let pa = [a[0] * a[3], a[1] * a[3], a[2] * a[3], a[3]];
+                                let pb = [b[0] * b[3], b[1] * b[3], b[2] * b[3], b[3]];
+                                let p = [
+                                    pa[0] + (pb[0] - pa[0]) * t,
+                                    pa[1] + (pb[1] - pa[1]) * t,
+                                    pa[2] + (pb[2] - pa[2]) * t,
+                                    pa[3] + (pb[3] - pa[3]) * t,
+                                ];
+                                let al = p[3].clamp(0.0, 1.0);
+                                let rgba = if al > 1e-6 {
+                                    [p[0] / al, p[1] / al, p[2] / al, al]
+                                } else {
+                                    [0.0; 4]
+                                };
+                                return DynamicColor::from_alpha_color(Color::new(rgba));
+                            }
+                        }
+                        orig.last().unwrap().color
+                    };
+                    let seam_color = sample_orig(cut);
+                    let mut rotated: Vec<peniko::ColorStop> = Vec::with_capacity(orig.len() + 2);
+                    rotated.push(peniko::ColorStop { color: seam_color, offset: 0.0 });
+                    for s in orig.iter() {
+                        if s.offset > cut && s.offset <= 1.0 {
+                            rotated.push(peniko::ColorStop {
+                                color: s.color,
+                                offset: (s.offset - cut).clamp(0.0, 1.0),
+                            });
+                        }
+                    }
+                    for s in orig.iter() {
+                        if s.offset >= 0.0 && s.offset < cut {
+                            rotated.push(peniko::ColorStop {
+                                color: s.color,
+                                offset: (s.offset + phase).clamp(0.0, 1.0),
+                            });
+                        }
+                    }
+                    rotated.push(peniko::ColorStop { color: seam_color, offset: 1.0 });
+                    gradient.stops = rotated.as_slice().into();
+                }
+                span as f64
             } else {
                 1.0
             };

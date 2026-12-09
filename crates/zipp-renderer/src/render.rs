@@ -683,7 +683,8 @@ impl<'dom> DocumentPainter<'dom> {
             styles.get_box().isolation,
             style::computed_values::isolation::T::Isolate
         );
-        let needs_group = has_opacity || blend_mix != peniko::Mix::Normal || is_isolated;
+        let needs_blend_group = has_opacity || blend_mix != peniko::Mix::Normal;
+        let needs_isolated_offscreen = is_isolated && blend_mix == peniko::Mix::Normal;
 
         let mask_data = if self_visible {
             let (vx0, vy0, vx1, vy1) = self.vp_bounds;
@@ -726,12 +727,15 @@ impl<'dom> DocumentPainter<'dom> {
         let unclipped = cx.frame.border_box.inflate(1.0e5, 1.0e5);
         self.layer_manager.maybe_with_blend_layer(
             scene,
-            needs_group,
+            needs_blend_group,
             blend_mix,
             opacity,
             cx.transform,
             &unclipped,
             |scene| {
+                if needs_isolated_offscreen {
+                    scene.push_isolated_layer();
+                }
                 if mask_data.is_some() {
                     scene.push_mask_layer();
                 }
@@ -859,6 +863,9 @@ impl<'dom> DocumentPainter<'dom> {
                 }
                 if let Some((mask_pm, mx, my, luminance)) = mask_data {
                     scene.pop_mask_layer(&mask_pm, mx, my, luminance);
+                }
+                if needs_isolated_offscreen {
+                    scene.pop_isolated_layer();
                 }
             },
         );
@@ -1175,12 +1182,11 @@ impl ElementCx<'_> {
                 let mut y0 = corners.iter().map(|p| p.y).fold(f64::INFINITY, f64::min).floor() as i32;
                 let mut x1 = corners.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max).ceil() as i32;
                 let mut y1 = corners.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max).ceil() as i32;
-                let vp_x0 = (self.context.initial_x * self.scale).floor() as i32;
-                let vp_y0 = (self.context.initial_y * self.scale).floor() as i32;
-                x0 = x0.max(vp_x0);
-                y0 = y0.max(vp_y0);
-                x1 = x1.min(vp_x0.saturating_add(self.context.width as i32));
-                y1 = y1.min(vp_y0.saturating_add(self.context.height as i32));
+                let (vp_x0, vp_y0, vp_x1, vp_y1) = self.context.vp_bounds;
+                x0 = x0.max(vp_x0.floor() as i32);
+                y0 = y0.max(vp_y0.floor() as i32);
+                x1 = x1.min(vp_x1.ceil() as i32);
+                y1 = y1.min(vp_y1.ceil() as i32);
                 if let Some((cx0, cy0, cx1, cy1)) = scene.clip_bounds() {
                     x0 = x0.max(cx0.floor() as i32);
                     y0 = y0.max(cy0.floor() as i32);
@@ -1414,15 +1420,34 @@ impl ElementCx<'_> {
 
         let mut clip_layers: Vec<(Affine, BezPath)> = Vec::new();
         let mut acc_pos = self.pos;
+        let root_overflow_visible = tree
+            .get(root_id)
+            .and_then(|r| r.primary_styles())
+            .is_some_and(|rs| {
+                let rb = rs.get_box();
+                matches!(rb.overflow_x, Overflow::Visible)
+                    && matches!(rb.overflow_y, Overflow::Visible)
+            });
+        let vp_scroll = self.context.dom.viewport_scroll();
+        let vp_dims = (
+            self.context.width as f64 / self.scale.max(1e-6),
+            self.context.height as f64 / self.scale.max(1e-6),
+        );
         for &anc_id in &chain {
             let Some(anc) = tree.get(anc_id) else {
                 break;
             };
+            let (sticky_dx, sticky_dy) = anc.sticky_offset(vp_scroll, vp_dims);
             let anc_pos = Point {
-                x: acc_pos.x + anc.final_layout.location.x as f64,
-                y: acc_pos.y + anc.final_layout.location.y as f64,
+                x: acc_pos.x + anc.final_layout.location.x as f64 + sticky_dx,
+                y: acc_pos.y + anc.final_layout.location.y as f64 + sticky_dy,
             };
+            let is_body_propagated = root_overflow_visible
+                && anc
+                    .element_data()
+                    .is_some_and(|el| el.name.local.as_ref() == "body");
             if anc_id != root_id
+                && !is_body_propagated
                 && let Some(st) = anc.primary_styles()
             {
                 let b = st.get_box();
@@ -3353,7 +3378,7 @@ fn rasterize_css_mask(
                         blend_mode: tiny_skia::BlendMode::SourceOver,
                         quality: tiny_skia::FilterQuality::Bilinear,
                     };
-                    p.pixmap.draw_pixmap(0, 0, pm, &paint, ts_tf, None);
+                    p.draw_pixmap_clipped(pm, &paint, ts_tf);
                 };
                 let x_start = if matches!(repeat.0, BackgroundRepeatKeyword::NoRepeat) {
                     tx

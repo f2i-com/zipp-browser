@@ -279,35 +279,41 @@ impl ElementCx<'_> {
             .node
             .attr(local_name!("min"))
             .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite())
             .unwrap_or(0.0);
         let max = self
             .node
             .attr(local_name!("max"))
             .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite())
             .unwrap_or(1.0)
             .max(min);
         let val = self
             .node
             .attr(local_name!("value"))
             .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite())
             .unwrap_or(0.0)
             .clamp(min, max);
         let low = self
             .node
             .attr(local_name!("low"))
             .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite())
             .unwrap_or(min)
             .clamp(min, max);
         let high = self
             .node
             .attr(local_name!("high"))
             .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite())
             .unwrap_or(max)
             .clamp(low, max);
         let optimum = self
             .node
             .attr(local_name!("optimum"))
             .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite())
             .unwrap_or((min + max) * 0.5)
             .clamp(min, max);
 
@@ -351,6 +357,9 @@ impl ElementCx<'_> {
 
 fn parse_hex_color(s: &str) -> Option<Color> {
     let hex = s.trim().strip_prefix('#')?;
+    if !hex.is_ascii() {
+        return None;
+    }
     if hex.len() == 6 {
         let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
         let g = u8::from_str_radix(&hex[2..4], 16).ok()?;

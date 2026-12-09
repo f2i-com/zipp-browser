@@ -55,11 +55,11 @@ impl TabHistory {
     }
 
     pub fn go(&mut self, delta: isize) -> Option<String> {
-        let next = self.index as isize + delta;
-        if next < 0 || (next as usize) >= self.entries.len() {
+        let next = self.index.checked_add_signed(delta)?;
+        if next >= self.entries.len() {
             return None;
         }
-        self.index = next as usize;
+        self.index = next;
         Some(self.entries[self.index].clone())
     }
 

@@ -241,12 +241,13 @@ pub(crate) fn handle_pointermove<F: FnMut(DomEvent)>(
             y: node.final_layout.padding.top + node.final_layout.border.top,
         };
         if !text_input_data.is_multiline {
-            let layout = text_input_data.editor.try_layout().unwrap();
-            let content_box_height = node.final_layout.content_box_height();
-            let input_height = layout.height() / layout.scale();
-            let y_offset = ((content_box_height - input_height) / 2.0).max(0.0);
+            if let Some(layout) = text_input_data.editor.try_layout() {
+                let content_box_height = node.final_layout.content_box_height();
+                let input_height = layout.height() / layout.scale();
+                let y_offset = ((content_box_height - input_height) / 2.0).max(0.0);
 
-            content_box_offset.y += y_offset;
+                content_box_offset.y += y_offset;
+            }
         }
 
         let x = (hit.x - content_box_offset.x) as f64 * doc.viewport.scale_f64();
@@ -332,11 +333,12 @@ pub(crate) fn handle_pointerdown(
                         y: node.final_layout.padding.top + node.final_layout.border.top,
                     };
                     if !text_input_data.is_multiline {
-                        let layout = text_input_data.editor.try_layout().unwrap();
-                        let content_box_height = node.final_layout.content_box_height();
-                        let input_height = layout.height() / layout.scale();
-                        let y_offset = ((content_box_height - input_height) / 2.0).max(0.0);
-                        content_box_offset.y += y_offset;
+                        if let Some(layout) = text_input_data.editor.try_layout() {
+                            let content_box_height = node.final_layout.content_box_height();
+                            let input_height = layout.height() / layout.scale();
+                            let y_offset = ((content_box_height - input_height) / 2.0).max(0.0);
+                            content_box_offset.y += y_offset;
+                        }
                     }
                     ClickTarget::TextInput { content_box_offset }
                 } else {
@@ -408,10 +410,15 @@ pub(crate) fn handle_pointerup<F: FnMut(DomEvent)>(
     mut dispatch_event: F,
 ) {
     if doc.devtools().highlight_hover {
-        let mut node = doc.get_node(target).unwrap();
+        let Some(mut node) = doc.get_node(target) else {
+            doc.devtools_mut().highlight_hover = false;
+            return;
+        };
         if event.button == MouseEventButton::Secondary {
-            if let Some(parent_id) = node.layout_parent.get() {
-                node = doc.get_node(parent_id).unwrap();
+            if let Some(parent_id) = node.layout_parent.get()
+                && let Some(parent_node) = doc.get_node(parent_id)
+            {
+                node = parent_node;
             }
         }
         doc.debug_log_node(node.id);
@@ -464,7 +471,10 @@ pub(crate) fn handle_pointerup<F: FnMut(DomEvent)>(
     if do_click && event.button == MouseEventButton::Auxiliary {
         let mut maybe_node_id = Some(target);
         while let Some(node_id) = maybe_node_id {
-            if let Some(el) = doc.nodes[node_id].data.downcast_element()
+            let Some(node) = doc.nodes.get(node_id) else {
+                break;
+            };
+            if let Some(el) = node.data.downcast_element()
                 && el.name.local == local_name!("a")
                 && let Some(href) = el.attr(local_name!("href"))
             {
@@ -476,7 +486,7 @@ pub(crate) fn handle_pointerup<F: FnMut(DomEvent)>(
                 }
                 break;
             }
-            maybe_node_id = doc.nodes[node_id].parent;
+            maybe_node_id = node.parent;
         }
     }
 
@@ -535,6 +545,17 @@ fn handle_click_inner(
             };
 
             if let SpecialElementData::TextInput(_) = el.special_data {
+                if !allow_label {
+                    // Activated via `<label>`: focus the bound text input / textarea.
+                    generate_focus_events(
+                        doc,
+                        &mut |doc| {
+                            doc.set_focus_to(node_id);
+                        },
+                        dispatch_event,
+                    );
+                    doc.shell_provider.request_redraw();
+                }
                 break 'matched true;
             }
 
@@ -547,7 +568,18 @@ fn handle_click_inner(
 
             match el.name.local {
                 local_name!("input") if input_type == Some("checkbox") => {
-                    let is_checked = BaseDocument::toggle_checkbox(el);
+                    doc.snapshot_state(node_id);
+                    let is_checked = doc
+                        .nodes
+                        .get_mut(node_id)
+                        .and_then(|n| n.data.downcast_element_mut())
+                        .map(BaseDocument::toggle_checkbox)
+                        .unwrap_or(false);
+                    if let Some(n) = doc.nodes.get_mut(node_id) {
+                        n.insert_damage(crate::layout::damage::ALL_DAMAGE);
+                        n.mark_ancestors_dirty();
+                    }
+                    doc.shell_provider.request_redraw();
                     let value = if is_checked { "true".to_owned() } else { "false".to_owned() };
                     dispatch_event(DomEvent::new(
                         node_id,
@@ -570,13 +602,21 @@ fn handle_click_inner(
                     let was_checked = el.checkbox_input_checked().unwrap_or(false);
                     if let Some(radio_set) = el.attr(local_name!("name")).map(str::to_string) {
                         BaseDocument::toggle_radio(doc, radio_set, node_id);
-                    } else if let Some(checked) = doc
-                        .get_node_mut(node_id)
-                        .and_then(|n| n.element_data_mut())
-                        .and_then(|e| e.checkbox_input_checked_mut())
-                    {
-                        *checked = true;
+                    } else {
+                        doc.snapshot_state(node_id);
+                        if let Some(checked) = doc
+                            .get_node_mut(node_id)
+                            .and_then(|n| n.element_data_mut())
+                            .and_then(|e| e.checkbox_input_checked_mut())
+                        {
+                            *checked = true;
+                        }
+                        if let Some(n) = doc.nodes.get_mut(node_id) {
+                            n.insert_damage(crate::layout::damage::ALL_DAMAGE);
+                            n.mark_ancestors_dirty();
+                        }
                     }
+                    doc.shell_provider.request_redraw();
 
                     if !was_checked {
                         let value = "true".to_owned();
@@ -598,6 +638,17 @@ fn handle_click_inner(
                         dispatch_event,
                     );
 
+                    break 'matched true;
+                }
+                local_name!("select") if !allow_label => {
+                    generate_focus_events(
+                        doc,
+                        &mut |doc| {
+                            doc.set_focus_to(node_id);
+                        },
+                        dispatch_event,
+                    );
+                    doc.shell_provider.request_redraw();
                     break 'matched true;
                 }
                 // Clicking labels triggers click, and possibly input event, of associated input
@@ -669,7 +720,6 @@ fn handle_click_inner(
                 }
                 #[cfg(feature = "file_input")]
                 local_name!("input") if input_type == Some("file") => {
-                    use crate::qual_name;
                     let multiple = el.attr(local_name!("multiple")).is_some();
                     // `webkitdirectory`: a folder, and every file in it.
                     let folder = el.attr(markup5ever::LocalName::from("webkitdirectory")).is_some();
@@ -689,8 +739,10 @@ fn handle_click_inner(
 
                     let el = doc.nodes[node_id].data.downcast_element_mut().unwrap();
                     if let Some(file) = files.first() {
-                        el.attrs
-                            .set(qual_name!("value", html), &file.to_string_lossy());
+                        el.attrs.set(
+                            markup5ever::QualName::new(None, markup5ever::ns!(), local_name!("value")),
+                            &file.to_string_lossy(),
+                        );
                     }
                     let text_content = match files.len() {
                         0 => "No Files Selected".to_string(),

@@ -18,15 +18,14 @@ use crate::{BaseDocument, events::pointer::handle_wheel};
 #[inline]
 fn adjust_coords_for_subdocument(
     coords: &mut PointerCoords,
-    offset: Point<f32>,
+    inv_content_transform: kurbo::Affine,
     viewport_scroll: Point<f64>,
 ) {
-    // `offset` is the sub-document container's position in parent document space,
-    // and `coords.page_*` is the pointer in parent document space. Subtracting
-    // gives the pointer's viewport-local position inside the sub-document even
-    // when the parent document is scrolled.
-    let local_x = coords.page_x - offset.x;
-    let local_y = coords.page_y - offset.y;
+    // Map parent document-space `page_*` through the inverse of the iframe's full
+    // border-box + content-box transform (handling scroll, fixed/sticky, scale, rotation).
+    let p = inv_content_transform * kurbo::Point::new(coords.page_x as f64, coords.page_y as f64);
+    let local_x = p.x as f32;
+    let local_y = p.y as f32;
     coords.client_x = local_x;
     coords.client_y = local_y;
     coords.page_x = local_x + viewport_scroll.x as f32;
@@ -41,14 +40,29 @@ pub(crate) fn handle_dom_event<F: FnMut(DomEvent)>(
     let target_node_id = event.target;
 
     // Handle forwarding event sub-document (guard against nodes removed by earlier handlers)
-    let Some(node) = doc.nodes.get_mut(target_node_id) else {
+    let parent_vp_scroll = doc.viewport_scroll();
+    let parent_vp_size = doc.stylist.device().au_viewport_size();
+    let parent_vp_dims = (
+        parent_vp_size.width.to_f32_px() as f64,
+        parent_vp_size.height.to_f32_px() as f64,
+    );
+    let parent_root_id = doc.try_root_element().map(|r| r.id);
+    let Some(node) = doc.nodes.get(target_node_id) else {
         return;
     };
-    let (bx, by, _, _) = node.transformed_border_rect();
-    // Sub-documents are painted at their content box origin (inside border + padding).
-    let pos = Point {
-        x: bx as f32 + node.final_layout.content_box_x(),
-        y: by as f32 + node.final_layout.content_box_y(),
+    let content_transform = node.border_box_transform(parent_vp_scroll, parent_vp_dims, parent_root_id)
+        * kurbo::Affine::translate((
+            node.final_layout.content_box_x() as f64,
+            node.final_layout.content_box_y() as f64,
+        ));
+    let c = content_transform.as_coeffs();
+    let inv_content_transform = if (c[0] * c[3] - c[1] * c[2]).abs() > 1.0e-9 {
+        content_transform.inverse()
+    } else {
+        kurbo::Affine::translate((-c[4], -c[5]))
+    };
+    let Some(node) = doc.nodes.get_mut(target_node_id) else {
+        return;
     };
     let mut set_focus = false;
     if let Some(sub_doc) = node.subdoc_mut() {
@@ -56,16 +70,16 @@ pub(crate) fn handle_dom_event<F: FnMut(DomEvent)>(
         // TODO: eliminate clone
         let ui_event = match event.data.clone() {
             DomEventData::PointerMove(mut event) => {
-                adjust_coords_for_subdocument(&mut event.coords, pos, viewport_scroll);
+                adjust_coords_for_subdocument(&mut event.coords, inv_content_transform, viewport_scroll);
                 Some(UiEvent::PointerMove(event))
             }
             DomEventData::PointerDown(mut event) => {
-                adjust_coords_for_subdocument(&mut event.coords, pos, viewport_scroll);
+                adjust_coords_for_subdocument(&mut event.coords, inv_content_transform, viewport_scroll);
                 set_focus = true;
                 Some(UiEvent::PointerDown(event))
             }
             DomEventData::PointerUp(mut event) => {
-                adjust_coords_for_subdocument(&mut event.coords, pos, viewport_scroll);
+                adjust_coords_for_subdocument(&mut event.coords, inv_content_transform, viewport_scroll);
                 set_focus = true;
                 Some(UiEvent::PointerUp(event))
             }
@@ -105,7 +119,7 @@ pub(crate) fn handle_dom_event<F: FnMut(DomEvent)>(
             DomEventData::Change(_) => None,
             DomEventData::Submit(_) => None,
             DomEventData::Wheel(mut data) => {
-                adjust_coords_for_subdocument(&mut data.coords, pos, viewport_scroll);
+                adjust_coords_for_subdocument(&mut data.coords, inv_content_transform, viewport_scroll);
                 Some(UiEvent::Wheel(data))
             }
             DomEventData::Scroll(_) => None,

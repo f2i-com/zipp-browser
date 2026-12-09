@@ -64,7 +64,7 @@ winit = { workspace = true }
 # Consumed through its `embed` module (persistent VM + native JIT + Wasmtime
 # `wasm-jit`). CI caches compiled `zipp-vm` artifacts keyed by ZIPP release tag
 # so `zipp-browser` builds do not rebuild ZIPP when the ZIPP tag is unchanged.
-zipp-vm = { git = "https://github.com/f2i-com/zipp.org", tag = "v0.0.45", default-features = false, features = ["jit", "wasm-jit"] }
+zipp-vm = { git = "https://github.com/f2i-com/zipp.org", tag = "v0.0.48", default-features = false, features = ["jit", "wasm-jit", "instrument"] }
 
 # Linebender
 linebender_resource_handle = { workspace = true }

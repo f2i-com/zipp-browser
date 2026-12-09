@@ -5,16 +5,28 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// A frame read back from a canvas: its element's `data-flid`, size and RGBA.
+/// A frame read back from a canvas: its element's `data-flid`, size, RGBA, and
+/// alpha/orientation flags so TinySkia avoids double-premultiplying WebGL pixels.
 pub(crate) struct Frame {
     pub flid: u32,
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+    pub is_opaque: bool,
+    pub is_premultiplied: bool,
+    pub flip_y: bool,
 }
 
-/// A frame a canvas is showing: its size and pixels.
-pub(crate) type Shown = (u32, u32, Arc<Vec<u8>>);
+/// A frame a canvas is showing: its size, pixels, and compositing flags.
+#[derive(Clone)]
+pub(crate) struct Shown {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Arc<Vec<u8>>,
+    pub is_opaque: bool,
+    pub is_premultiplied: bool,
+    pub flip_y: bool,
+}
 
 thread_local! {
     static FRAMES: RefCell<Vec<Frame>> = const { RefCell::new(Vec::new()) };
@@ -43,7 +55,14 @@ pub(crate) fn take_frames() -> Vec<(u32, Shown)> {
         frames
             .into_iter()
             .map(|f| {
-                let frame = (f.width, f.height, Arc::new(f.rgba));
+                let frame = Shown {
+                    width: f.width,
+                    height: f.height,
+                    rgba: Arc::new(f.rgba),
+                    is_opaque: f.is_opaque,
+                    is_premultiplied: f.is_premultiplied,
+                    flip_y: f.flip_y,
+                };
                 shown.insert(f.flid, frame.clone());
                 (f.flid, frame)
             })
@@ -56,7 +75,8 @@ pub(crate) fn shown_frames() -> Vec<(u32, Shown)> {
     SHOWN.with(|s| s.borrow().iter().map(|(&flid, frame)| (flid, frame.clone())).collect())
 }
 
-/// A new page: nothing it has is showing anything yet.
+/// A new page: clear both pending and shown canvas frames on this thread.
 pub(crate) fn forget_shown() {
+    FRAMES.with(|f| f.borrow_mut().clear());
     SHOWN.with(|s| s.borrow_mut().clear());
 }

@@ -76,6 +76,14 @@ thread_local! {
     static GL_THREAD: RefCell<Option<Sender<Batch>>> = const { RefCell::new(None) };
 }
 
+/// Drop the current thread's WebGL worker sender so its GL thread exits cleanly
+/// and releases all EGL contexts/surfaces (`Drop for Host` + `Drop for Platform`).
+pub(crate) fn reset_all() {
+    GL_THREAD.with(|t| {
+        *t.borrow_mut() = None;
+    });
+}
+
 /// `__zippHostCall("gl", context, batch, payloadLength)`.
 pub(crate) fn host_call(
     ctx: &mut dyn HostCtx,
@@ -176,6 +184,15 @@ struct Host {
     contexts: HashMap<u32, Context>,
 }
 
+impl Drop for Host {
+    fn drop(&mut self) {
+        let keys: Vec<u32> = self.contexts.keys().copied().collect();
+        for key in keys {
+            self.delete(key);
+        }
+    }
+}
+
 /// One canvas's GL context and the WebGL objects in it, by the page's numbers.
 struct Context {
     raw: RawContext,
@@ -194,6 +211,8 @@ struct Context {
     resolve: Option<(glow::Framebuffer, glow::Renderbuffer)>,
     /// `alpha: false`: the canvas is opaque whatever is drawn.
     opaque: bool,
+    /// `premultipliedAlpha` context creation attribute (defaults to `true`).
+    premultiplied_alpha: bool,
     buffers: HashMap<u32, glow::Buffer>,
     textures: HashMap<u32, glow::Texture>,
     shaders: HashMap<u32, glow::Shader>,
@@ -215,6 +234,7 @@ struct Context {
 struct PageState {
     draw_fb: Option<glow::Framebuffer>,
     read_fb: Option<glow::Framebuffer>,
+    canvas_read_buffer: u32,
     renderbuffer: Option<glow::Renderbuffer>,
     pack_buffer: Option<glow::Buffer>,
     unpack_buffer: Option<glow::Buffer>,
@@ -234,6 +254,7 @@ impl PageState {
         PageState {
             draw_fb: Some(canvas),
             read_fb: Some(canvas),
+            canvas_read_buffer: glow::COLOR_ATTACHMENT0,
             renderbuffer: None,
             pack_buffer: None,
             unpack_buffer: None,
@@ -283,6 +304,7 @@ impl Host {
     fn create(&mut self, context: u32, cmd: &Json) -> Result<(), String> {
         let n = |i: usize| cmd.get(i).and_then(Json::as_f64).unwrap_or(0.0);
         let flag = |i: usize| cmd.get(i).and_then(Json::as_bool).unwrap_or(false);
+        let premultiplied_alpha = cmd.get(7).and_then(Json::as_bool).unwrap_or(true);
         let (flid, width, height, version, antialias, alpha) =
             (n(1) as u32, n(2) as i32, n(3) as i32, n(4) as u32, flag(5), flag(6));
         // The page's numbers start again on every page: a context made under
@@ -290,66 +312,80 @@ impl Host {
         self.delete(context);
         unsafe {
             let raw = self.platform.create()?;
-            self.current = Some(context);
-            let platform = &self.platform;
-            let gl = glow::Context::from_loader_function(|name| platform.proc_address(name));
-            static FIRST: std::sync::Once = std::sync::Once::new();
-            FIRST.call_once(|| {
-                eprintln!(
-                    "[WEBGL] {} / OpenGL {}",
-                    gl.get_parameter_string(glow::RENDERER),
-                    gl.get_parameter_string(glow::VERSION)
-                )
-            });
-            let fbo = gl.create_framebuffer()?;
-            let color = gl.create_renderbuffer()?;
-            let depth = gl.create_renderbuffer()?;
-            let max_samples = gl.get_parameter_i32(glow::MAX_SAMPLES).clamp(0, 4);
-            let samples = if antialias && max_samples > 1 { max_samples } else { 0 };
-            let resolve = if samples > 0 { Some((gl.create_framebuffer()?, gl.create_renderbuffer()?)) } else { None };
-            let es = platform.es();
-            if !es {
-                for cap in [0x8861 /* POINT_SPRITE */, glow::PROGRAM_POINT_SIZE, glow::TEXTURE_CUBE_MAP_SEAMLESS, glow::FRAMEBUFFER_SRGB] {
-                    gl.enable(cap);
+            self.current = None;
+            let init_res: Result<Context, String> = (|| {
+                let platform = &self.platform;
+                let gl = glow::Context::from_loader_function(|name| platform.proc_address(name));
+                static FIRST: std::sync::Once = std::sync::Once::new();
+                FIRST.call_once(|| {
+                    eprintln!(
+                        "[WEBGL] {} / OpenGL {}",
+                        gl.get_parameter_string(glow::RENDERER),
+                        gl.get_parameter_string(glow::VERSION)
+                    )
+                });
+                let fbo = gl.create_framebuffer()?;
+                let color = gl.create_renderbuffer()?;
+                let depth = gl.create_renderbuffer()?;
+                let max_samples = gl.get_parameter_i32(glow::MAX_SAMPLES).clamp(0, 4);
+                let samples = if antialias && max_samples > 1 { max_samples } else { 0 };
+                let resolve = if samples > 0 { Some((gl.create_framebuffer()?, gl.create_renderbuffer()?)) } else { None };
+                let es = platform.es();
+                if !es {
+                    for cap in [0x8861 /* POINT_SPRITE */, glow::PROGRAM_POINT_SIZE, glow::TEXTURE_CUBE_MAP_SEAMLESS, glow::FRAMEBUFFER_SRGB] {
+                        gl.enable(cap);
+                    }
+                    if version >= 2 {
+                        gl.enable(glow::PRIMITIVE_RESTART_FIXED_INDEX);
+                    }
                 }
-                if version >= 2 {
-                    gl.enable(glow::PRIMITIVE_RESTART_FIXED_INDEX);
+                let mut ctx = Context {
+                    raw,
+                    gl,
+                    es,
+                    flid,
+                    width: 0,
+                    height: 0,
+                    fbo,
+                    color,
+                    depth,
+                    samples,
+                    resolve,
+                    opaque: !alpha,
+                    premultiplied_alpha,
+                    buffers: HashMap::new(),
+                    textures: HashMap::new(),
+                    shaders: HashMap::new(),
+                    programs: HashMap::new(),
+                    framebuffers: HashMap::new(),
+                    renderbuffers: HashMap::new(),
+                    vaos: HashMap::new(),
+                    samplers: HashMap::new(),
+                    queries: HashMap::new(),
+                    feedbacks: HashMap::new(),
+                    uniforms: HashMap::new(),
+                    flip_y: false,
+                    premultiply: false,
+                    state: PageState::new(fbo),
+                };
+                ctx.resize(width, height);
+                ctx.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+                ctx.gl.viewport(0, 0, ctx.width, ctx.height);
+                // Nothing the setup did is the page's error.
+                while ctx.gl.get_error() != glow::NO_ERROR {}
+                Ok(ctx)
+            })();
+            match init_res {
+                Ok(ctx) => {
+                    self.contexts.insert(context, ctx);
+                    self.current = Some(context);
+                }
+                Err(e) => {
+                    self.platform.make_current(None);
+                    self.platform.destroy(raw);
+                    return Err(e);
                 }
             }
-            let mut ctx = Context {
-                raw,
-                gl,
-                es,
-                flid,
-                width: 0,
-                height: 0,
-                fbo,
-                color,
-                depth,
-                samples,
-                resolve,
-                opaque: !alpha,
-                buffers: HashMap::new(),
-                textures: HashMap::new(),
-                shaders: HashMap::new(),
-                programs: HashMap::new(),
-                framebuffers: HashMap::new(),
-                renderbuffers: HashMap::new(),
-                vaos: HashMap::new(),
-                samplers: HashMap::new(),
-                queries: HashMap::new(),
-                feedbacks: HashMap::new(),
-                uniforms: HashMap::new(),
-                flip_y: false,
-                premultiply: false,
-                state: PageState::new(fbo),
-            };
-            ctx.resize(width, height);
-            ctx.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
-            ctx.gl.viewport(0, 0, ctx.width, ctx.height);
-            // Nothing the setup did is the page's error.
-            while ctx.gl.get_error() != glow::NO_ERROR {}
-            self.contexts.insert(context, ctx);
         }
         Ok(())
     }
@@ -385,7 +421,10 @@ impl Host {
                 reply.error = Some("no such context".into());
                 return reply;
             }
-            let ctx = self.contexts.get_mut(&context).unwrap();
+            let Some(ctx) = self.contexts.get_mut(&context) else {
+                reply.error = Some("no such context".into());
+                return reply;
+            };
             match unsafe { ctx.exec(op, cmd, payload, &mut reply) } {
                 Ok(result) => reply.result = result,
                 Err(e) => reply.error = Some(format!("{op}: {e}")),
@@ -564,20 +603,29 @@ impl Context {
     }
 
     /// Page bytes for a `width`x`height` upload, flipped if UNPACK_FLIP_Y
-    /// is set (padded out to whole rows first).
+    /// is set (respecting `UNPACK_SKIP_ROWS` so only the uploaded sub-rectangle flips).
     fn unpack_bytes(&self, data: &[u8], width: i32, height: i32, format: u32, ty: u32) -> Result<Vec<u8>, String> {
         let mut data = data.to_vec();
         if self.flip_y && height > 1 {
             let stride = self.row_stride(width, format, ty, false);
+            let skip_rows = self.state.pixel_store(glow::UNPACK_SKIP_ROWS).max(0) as usize;
             let rows = height as usize;
-            let total = stride
+            let skip_bytes = stride
+                .checked_mul(skip_rows)
+                .filter(|&n| n <= MAX_READ_BYTES)
+                .ok_or_else(|| "RangeError: texture upload size overflow".to_string())?;
+            let rect_bytes = stride
                 .checked_mul(rows)
                 .filter(|&n| n <= MAX_READ_BYTES)
                 .ok_or_else(|| "RangeError: texture upload size overflow".to_string())?;
-            if data.len() < total {
-                data.resize(total, 0);
+            let end_bytes = skip_bytes
+                .checked_add(rect_bytes)
+                .filter(|&n| n <= MAX_READ_BYTES)
+                .ok_or_else(|| "RangeError: texture upload size overflow".to_string())?;
+            if data.len() < end_bytes {
+                data.resize(end_bytes, 0);
             }
-            flip_rows(&mut data, stride, rows);
+            flip_rows(&mut data[skip_bytes..end_bytes], stride, rows);
         }
         Ok(data)
     }
@@ -645,6 +693,9 @@ impl Context {
         unsafe {
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, s.draw_fb);
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, s.read_fb);
+            if s.read_fb == Some(self.fbo) {
+                gl.read_buffer(s.canvas_read_buffer);
+            }
             gl.bind_renderbuffer(glow::RENDERBUFFER, s.renderbuffer);
             gl.bind_buffer(glow::PIXEL_PACK_BUFFER, s.pack_buffer);
             gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, s.unpack_buffer);
@@ -899,7 +950,13 @@ impl Context {
                     out = Json::String(log).to_string();
                 }
                 "createProgram" => { let p = self.gl.create_program()?; self.programs.insert(u(1), p); }
-                "deleteProgram" => { if let Some(p) = self.programs.remove(&u(1)) { self.gl.delete_program(p); } }
+                "deleteProgram" => {
+                    let program = u(1);
+                    if let Some(p) = self.programs.remove(&program) {
+                        self.gl.delete_program(p);
+                        self.uniforms.retain(|(prog, _), _| *prog != program);
+                    }
+                }
                 "attachShader" | "detachShader" => {
                     if let (Some(&p), Some(&s)) = (self.programs.get(&u(1)), self.shaders.get(&u(2))) {
                         if op == "attachShader" { self.gl.attach_shader(p, s) } else { self.gl.detach_shader(p, s) }
@@ -1252,7 +1309,13 @@ impl Context {
                     let buffers: Vec<u32> = nums(1).iter().map(|&b| canvas_buffer(b as u32)).collect();
                     self.gl.draw_buffers(&buffers);
                 }
-                "readBuffer" => self.gl.read_buffer(canvas_buffer(u(1))),
+                "readBuffer" => {
+                    let buf = canvas_buffer(u(1));
+                    if self.state.read_fb == Some(self.fbo) {
+                        self.state.canvas_read_buffer = buf;
+                    }
+                    self.gl.read_buffer(buf);
+                }
                 "blitFramebuffer" => {
                     let resolved = self.begin_resolved_read();
                     self.gl.blit_framebuffer(int(1), int(2), int(3), int(4), int(5), int(6), int(7), int(8), u(9), u(10));
@@ -1431,6 +1494,15 @@ impl Context {
                         self.gl.read_pixels(x, y, w, h, format, ty, glow::PixelPackData::Slice(Some(&mut buf)));
                         self.gl.bind_buffer(glow::PIXEL_PACK_BUFFER, self.state.pack_buffer);
                         self.end_resolved_read(resolved);
+                        if self.opaque
+                            && self.state.read_fb == Some(self.fbo)
+                            && format == glow::RGBA
+                            && ty == glow::UNSIGNED_BYTE
+                        {
+                            for px in buf.chunks_exact_mut(4) {
+                                px[3] = 255;
+                            }
+                        }
                         out = len.to_string();
                         reply.bytes = Some(buf);
                     }
@@ -1455,6 +1527,7 @@ impl Context {
                     let mut rgba = vec![0u8; byte_len];
                     let gl = &self.gl;
                     gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(source));
+                    gl.read_buffer(glow::COLOR_ATTACHMENT0);
                     gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
                     gl.pixel_store_i32(glow::PACK_ALIGNMENT, 1);
                     gl.pixel_store_i32(glow::PACK_ROW_LENGTH, 0);
@@ -1468,7 +1541,15 @@ impl Context {
                             px[3] = 255;
                         }
                     }
-                    reply.frame = Some(Frame { flid: self.flid, width: self.width as u32, height: self.height as u32, rgba });
+                    reply.frame = Some(Frame {
+                        flid: self.flid,
+                        width: self.width as u32,
+                        height: self.height as u32,
+                        rgba,
+                        is_opaque: self.opaque,
+                        is_premultiplied: self.premultiplied_alpha,
+                        flip_y: false,
+                    });
                 }
                 _ => return Err("unsupported".into()),
             }
@@ -1660,8 +1741,27 @@ mod egl {
         create_context: unsafe extern "C" fn(Display, Config, RawContext, *const i32) -> RawContext,
         make_current: unsafe extern "C" fn(Display, Surface, Surface, RawContext) -> u32,
         destroy_context: unsafe extern "C" fn(Display, RawContext) -> u32,
+        destroy_surface: unsafe extern "C" fn(Display, Surface) -> u32,
+        terminate: unsafe extern "C" fn(Display) -> u32,
         get_error: unsafe extern "C" fn() -> i32,
         gles_major: i32,
+    }
+
+    impl Drop for Platform {
+        fn drop(&mut self) {
+            unsafe {
+                let none = std::ptr::null_mut();
+                let _ = (self.make_current)(self.display, none, none, none);
+                if !self.surface.is_null() {
+                    let _ = (self.destroy_surface)(self.display, self.surface);
+                    self.surface = none;
+                }
+                if !self.display.is_null() {
+                    let _ = (self.terminate)(self.display);
+                    self.display = none;
+                }
+            }
+        }
     }
 
     impl Platform {
@@ -1745,6 +1845,8 @@ mod egl {
                     create_context: sym!("eglCreateContext"),
                     make_current: sym!("eglMakeCurrent"),
                     destroy_context: sym!("eglDestroyContext"),
+                    destroy_surface: sym!("eglDestroySurface"),
+                    terminate: sym!("eglTerminate"),
                     get_error,
                     display,
                     config,

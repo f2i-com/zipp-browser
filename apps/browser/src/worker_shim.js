@@ -62,6 +62,58 @@ if (typeof Reflect === "object" && Reflect && typeof Reflect.has === "function")
     return __zippIn(key, target);
   };
 }
+var __origSetProto = Object.setPrototypeOf;
+var __reProtoProps = ["source", "flags", "global", "ignoreCase", "multiline", "dotAll", "unicode", "sticky"];
+var __objToStrFn = Object.prototype.toString;
+function __preserveRegExpSetProto(obj, proto) {
+  if (
+    obj &&
+    proto &&
+    proto !== RegExp.prototype &&
+    __objToStrFn.call(obj) === "[object RegExp]" &&
+    __objToStrFn.call(proto) === "[object RegExp]"
+  ) {
+    var saved = [];
+    for (var i = 0; i < __reProtoProps.length; i++) saved[i] = obj[__reProtoProps[i]];
+    var res = __origSetProto.call(Object, obj, proto);
+    for (var j = 0; j < __reProtoProps.length; j++) {
+      if (saved[j] !== undefined && obj[__reProtoProps[j]] === undefined) {
+        try {
+          Object.defineProperty(obj, __reProtoProps[j], {
+            value: saved[j],
+            configurable: true,
+            enumerable: false,
+            writable: false
+          });
+        } catch (e) {}
+      }
+    }
+    return res;
+  }
+  return __origSetProto.call(Object, obj, proto);
+}
+if (typeof __origSetProto === "function") {
+  Object.setPrototypeOf = function setPrototypeOf(obj, proto) {
+    return __preserveRegExpSetProto(obj, proto);
+  };
+}
+function __zippSetProto(obj, proto) {
+  if (obj === null || obj === undefined) {
+    throw new TypeError("Cannot set properties of " + obj + " (setting '__proto__')");
+  }
+  if (
+    (typeof obj === "object" || typeof obj === "function") &&
+    proto &&
+    proto !== RegExp.prototype &&
+    __objToStrFn.call(obj) === "[object RegExp]" &&
+    __objToStrFn.call(proto) === "[object RegExp]"
+  ) {
+    __preserveRegExpSetProto(obj, proto);
+    return proto;
+  }
+  obj.__proto__ = proto;
+  return proto;
+}
 
 // Unique listener identity (works around zipp-vm closure `===` collision).
 var __nextLid = 1;
@@ -788,7 +840,8 @@ if (typeof Symbol === "function" && Symbol.iterator) {
   FormData.prototype[Symbol.iterator] = FormData.prototype.entries;
 }
 
-var location = new URL('__WORKER_URL__');
+var __workerBootUrl = (typeof __zippHostCall === "function" && (function () { try { return __zippHostCall("worker_url"); } catch (e) { return ""; } })()) || '__WORKER_URL__';
+var location = new URL(__workerBootUrl);
 location.toString = function () { return this.href; };
 var navigator = {
   userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Zipp",
@@ -1152,19 +1205,28 @@ function __zippWorkerNextTimer() {
   }
   return next;
 }
-// Run the timers that are due, earliest first; how many ran.
+// Run at most one due timer (earliest first) so `worker.rs::settle` can flush
+// microtasks between callbacks and check `inbox` / `Terminate` without starvation.
 function __zippWorkerRunTimers() {
-  var now = Date.now(), due = [];
-  for (var id in __timers) if (__timers[id][0] <= now) due.push(id);
-  due.sort(function (a, b) { return __timers[a][0] - __timers[b][0] || __timers[a][4] - __timers[b][4]; });
-  for (var i = 0; i < due.length; i++) {
-    var t = __timers[due[i]];
-    if (!t) continue;
-    if (t[3]) t[0] = now + t[3]; else delete __timers[due[i]];
-    try { t[1].apply(self, t[2]); }
-    catch (e) { __zippWorkerReportError(e); }
+  var now = Date.now(), bestId = null, best = null;
+  for (var id in __timers) {
+    var t = __timers[id];
+    if (t[0] <= now && (!best || t[0] < best[0] || (t[0] === best[0] && t[4] < best[4]))) {
+      bestId = id;
+      best = t;
+    }
   }
-  return due.length;
+  if (!best) return 0;
+  if (!best[3]) delete __timers[bestId];
+  else best[0] = now + best[3];
+  try { best[1].apply(self, best[2]); }
+  catch (e) { __zippWorkerReportError(e); }
+  // Re-anchor repeating intervals after the callback returns so slow callbacks
+  // do not queue catch-up bursts that starve messages or Terminate.
+  if (best[3] && __timers[bestId] === best) {
+    best[0] = Date.now() + best[3];
+  }
+  return 1;
 }
 
 // ---- fetch --------------------------------------------------------------------
@@ -1424,13 +1486,15 @@ var fetch = function (input, init) {
       var r = JSON.parse(__zippHostCall("http", method, url, body, ct, credentials, JSON.stringify(hdrObj), optsJson));
       var bytes;
       if (r.bodyId) {
-        var len = Number(__zippHostCall("take_fetch_body", String(r.bodyId))) || 0;
+        var len = Number(__zippHostCall("take_fetch_body", String(r.bodyId)));
         if (len > 0) {
           if (__zippHostBytes.length < len) __zippHostBytes = new Uint8Array(Math.max(len, __zippHostBytes.length * 2));
           __zippHostCall("take_bytes");
           bytes = __zippHostBytes.slice(0, len);
-        } else {
+        } else if (len === 0) {
           bytes = new Uint8Array(0);
+        } else {
+          bytes = new TextEncoder().encode(r.body || "");
         }
       } else {
         bytes = new TextEncoder().encode(r.body || "");
@@ -1446,7 +1510,21 @@ var importScripts = function () {
     var url = new URL(String(arguments[i]), location.href).href;
     var r = JSON.parse(__zippHostCall("http", "GET", url, "", ""));
     if (!r.ok) throw new Error("importScripts: " + url + " answered " + r.status);
-    (0, eval)(r.body);
+    var code = "";
+    if (r.bodyId) {
+      var len = Number(__zippHostCall("take_fetch_body", String(r.bodyId)));
+      if (len > 0) {
+        if (__zippHostBytes.length < len) __zippHostBytes = new Uint8Array(Math.max(len, __zippHostBytes.length * 2));
+        __zippHostCall("take_bytes");
+        code = new TextDecoder().decode(__zippHostBytes.slice(0, len));
+      } else if (len < 0) {
+        code = r.body || "";
+      }
+    } else {
+      code = r.body || "";
+    }
+    var prepared = __zippHostCall("prepare_script", code);
+    (0, eval)(prepared);
   }
 };
 

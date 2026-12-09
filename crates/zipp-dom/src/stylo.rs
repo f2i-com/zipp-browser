@@ -819,7 +819,12 @@ impl selectors::Element for DomNode<'_> {
 
 #[inline]
     fn is_empty(&self) -> bool {
-        self.dom_children().next().is_none()
+        // Selectors Level 4: `:empty` ignores comment nodes and empty text nodes.
+        self.dom_children().all(|child| match &child.data {
+            NodeData::Comment => true,
+            NodeData::Text(t) => t.content.is_empty(),
+            _ => false,
+        })
     }
 
 #[inline]
@@ -905,6 +910,9 @@ impl<'a> TElement for DomNode<'a> {
     fn state(&self) -> ElementState {
         let mut state = self.element_state;
         if let Some(elem) = self.data.downcast_element() {
+            if elem.checkbox_input_checked() == Some(true) {
+                state.insert(ElementState::CHECKED);
+            }
             let local = &elem.name.local;
             let has_attrs = !elem.attrs.is_empty();
             if has_attrs

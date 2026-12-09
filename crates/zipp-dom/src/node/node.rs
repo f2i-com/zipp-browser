@@ -1457,11 +1457,26 @@ impl Node {
             } else {
                 0.0
             };
-        let mut x = x - eff_loc_x + self.scroll_offset.x as f32;
-        let mut y = y - eff_loc_y + self.scroll_offset.y as f32;
+        let mut x = x - eff_loc_x;
+        let mut y = y - eff_loc_y;
         let size = self.final_layout.size;
 
-        // Single primary_styles() borrow for visibility, pointer-events, and 2D transform.
+        let mut clips_x = false;
+        let mut clips_y = false;
+        let is_root_el = root_element_id == Some(self.id);
+        let is_body_propagated = !is_root_el
+            && self
+                .element_data()
+                .is_some_and(|el| el.name.local.as_ref() == "body")
+            && root_element_id
+                .and_then(|rid| self.try_with(rid))
+                .and_then(|r| r.primary_styles())
+                .is_some_and(|rs| {
+                    rs.clone_overflow_x() == style::computed_values::overflow_x::T::Visible
+                        && rs.clone_overflow_y() == style::computed_values::overflow_y::T::Visible
+                });
+
+        // Single primary_styles() borrow for visibility, pointer-events, overflow, and 2D transform.
         if let Some(style) = self.primary_styles() {
             if matches!(
                 style.clone_visibility(),
@@ -1472,8 +1487,13 @@ impl Node {
                 self_visible = false;
             }
             self_pointer_events_none = style.clone_pointer_events() == PointerEvents::None;
+            if !is_root_el && !is_body_propagated {
+                clips_x = style.clone_overflow_x() != style::computed_values::overflow_x::T::Visible;
+                clips_y = style.clone_overflow_y() != style::computed_values::overflow_y::T::Visible;
+            }
 
-            // Undo this element's CSS transform before testing against its box.
+            // Undo this element's CSS transform before testing against its box (and BEFORE
+            // applying local `scroll_offset`, which lives in post-transform local space).
             let reference_box = euclid::Rect::new(
                 euclid::Point2D::new(CSSPixelLength::new(0.0), CSSPixelLength::new(0.0)),
                 euclid::Size2D::new(
@@ -1493,63 +1513,39 @@ impl Node {
                 }
             }
         }
-        let matches_self = !(x < 0.0
-            || x > size.width + self.scroll_offset.x as f32
-            || y < 0.0
-            || y > size.height + self.scroll_offset.y as f32);
+        let matches_self = x >= 0.0 && x <= size.width && y >= 0.0 && y <= size.height;
 
-        let content_size = self.final_layout.content_size;
-        let matches_content = !(x < 0.0
-            || x > content_size.width + self.scroll_offset.x as f32
-            || y < 0.0
-            || y > content_size.height + self.scroll_offset.y as f32);
+        // Enforce overflow clipping along any non-visible axis against the padding box
+        // (matching `zipp-renderer`), so scrolled-out or clipped children cannot steal clicks.
+        let border = self.final_layout.border;
+        let clipped_for_children = (clips_x
+            && (x < border.left || x > size.width - border.right))
+            || (clips_y && (y < border.top || y > size.height - border.bottom));
 
-        let matches_hoisted_content = match &self.stacking_context {
-            Some(sc) => {
-                let content_area = sc.content_area;
-                let scroll_pad_x = if root_element_id == Some(self.id) {
-                    viewport_scroll.x.abs() as f32
-                } else {
-                    0.0
-                };
-                let scroll_pad_y = if root_element_id == Some(self.id) {
-                    viewport_scroll.y.abs() as f32
-                } else {
-                    0.0
-                };
-                x >= content_area.left + self.scroll_offset.x as f32 - scroll_pad_x
-                    && x <= content_area.right + self.scroll_offset.x as f32 + scroll_pad_x
-                    && y >= content_area.top + self.scroll_offset.y as f32 - scroll_pad_y
-                    && y <= content_area.bottom + self.scroll_offset.y as f32 + scroll_pad_y
-            }
-            None => false,
-        };
-
-        if !matches_self && !matches_content && !matches_hoisted_content {
+        if clipped_for_children && !matches_self {
             return None;
         }
 
-        if self.flags.is_inline_root() {
-            let content_box_offset = taffy::Point {
-                x: self.final_layout.padding.left + self.final_layout.border.left,
-                y: self.final_layout.padding.top + self.final_layout.border.top,
-            };
-            x -= content_box_offset.x;
-            y -= content_box_offset.y;
-        }
+        // Children live in local border-box coordinates shifted by `self.scroll_offset`.
+        // Do NOT subtract `padding + border` for inline roots here: inline boxes, floats,
+        // and adopted abspos children all store `final_layout.location` relative to the
+        // inline root's border box.
+        let child_x = x + self.scroll_offset.x as f32;
+        let child_y = y + self.scroll_offset.y as f32;
 
-        // Positive z_index hoisted children
-        if matches_hoisted_content {
+        if !clipped_for_children {
+            // Positive z_index hoisted children (do not early-cull via `sc.content_area`,
+            // which omits overflowing dropdowns, transforms, and non-root sticky offsets).
             if let Some(hoisted) = &self.stacking_context {
                 for hoisted_child in hoisted.pos_z_hoisted_children().rev() {
-                    let x = x - hoisted_child.position.x;
-                    let y = y - hoisted_child.position.y;
+                    let hx = child_x - hoisted_child.position.x;
+                    let hy = child_y - hoisted_child.position.y;
                     let Some(child) = self.try_with(hoisted_child.node_id) else {
                         continue;
                     };
                     if let Some(hit) = child.hit_with_viewport(
-                        x,
-                        y,
+                        hx,
+                        hy,
                         viewport_scroll,
                         viewport_size,
                         root_element_id,
@@ -1558,38 +1554,36 @@ impl Node {
                     }
                 }
             }
-        }
 
-        // Call `.hit_with_viewport()` on each child in turn. If any return `Some` then return that value. Else return `Some(self.id)`.
-        for child_id in self.paint_children.borrow().iter().flatten().rev() {
-            // Skip ids left over from before a body swap rather than unwrapping
-            // on a freed node -- see `try_with`.
-            let Some(child) = self.try_with(*child_id) else {
-                continue;
-            };
-            if let Some(hit) = child.hit_with_viewport(
-                x,
-                y,
-                viewport_scroll,
-                viewport_size,
-                root_element_id,
-            ) {
-                return Some(hit);
+            // Call `.hit_with_viewport()` on each child in turn.
+            for child_id in self.paint_children.borrow().iter().flatten().rev() {
+                // Skip ids left over from before a body swap rather than unwrapping
+                // on a freed node -- see `try_with`.
+                let Some(child) = self.try_with(*child_id) else {
+                    continue;
+                };
+                if let Some(hit) = child.hit_with_viewport(
+                    child_x,
+                    child_y,
+                    viewport_scroll,
+                    viewport_size,
+                    root_element_id,
+                ) {
+                    return Some(hit);
+                }
             }
-        }
 
-        // Negative z_index hoisted children
-        if matches_hoisted_content {
+            // Negative z_index hoisted children
             if let Some(hoisted) = &self.stacking_context {
                 for hoisted_child in hoisted.neg_z_hoisted_children().rev() {
-                    let x = x - hoisted_child.position.x;
-                    let y = y - hoisted_child.position.y;
+                    let hx = child_x - hoisted_child.position.x;
+                    let hy = child_y - hoisted_child.position.y;
                     let Some(child) = self.try_with(hoisted_child.node_id) else {
                         continue;
                     };
                     if let Some(hit) = child.hit_with_viewport(
-                        x,
-                        y,
+                        hx,
+                        hy,
                         viewport_scroll,
                         viewport_size,
                         root_element_id,
@@ -1598,19 +1592,29 @@ impl Node {
                     }
                 }
             }
-        }
 
-        // Inline children
-        if self.flags.is_inline_root() {
-            let element_data = &self.element_data().unwrap();
-            if let Some(ild) = element_data.inline_layout_data.as_ref() {
+            // Inline text children (Parley layout coordinates are relative to content box + `v_offset`)
+            if self.flags.is_inline_root()
+                && let Some(element_data) = self.element_data()
+                && let Some(ild) = element_data.inline_layout_data.as_ref()
+            {
+                let content_x = child_x - (self.final_layout.padding.left + self.final_layout.border.left);
+                let content_y = child_y - (self.final_layout.padding.top + self.final_layout.border.top);
                 let layout = &ild.layout;
                 let scale = layout.scale();
+                let text_y = content_y - ild.v_offset;
+                let text_w = layout.full_width().max(layout.width()) / scale;
+                let text_h = layout.height() / scale;
 
-                if let Some((cluster, _side)) =
-                    Cluster::from_point_exact(layout, x * scale, y * scale)
+                if content_x >= 0.0
+                    && text_y >= 0.0
+                    && content_x <= text_w
+                    && text_y <= text_h
+                    && let Some((cluster, _side)) =
+                        Cluster::from_point_exact(layout, content_x * scale, text_y * scale)
+                    && let Some(glyph) = cluster.glyphs().next()
                 {
-                    let style_index = cluster.glyphs().next()?.style_index();
+                    let style_index = glyph.style_index();
                     let node_id = layout.styles()[style_index].brush.id;
                     let inline_unhittable = self.try_with(node_id).is_some_and(|n| {
                         let styled = if n.primary_styles().is_some() {
@@ -1629,8 +1633,8 @@ impl Node {
                     if !inline_unhittable {
                         return Some(HitResult {
                             node_id,
-                            x,
-                            y,
+                            x: content_x,
+                            y: content_y,
                             is_text: true,
                         });
                     }
@@ -1640,10 +1644,18 @@ impl Node {
 
         // Self (this node)
         if matches_self && self_visible && !self_pointer_events_none {
+            let (rx, ry) = if self.flags.is_inline_root() {
+                (
+                    child_x - (self.final_layout.padding.left + self.final_layout.border.left),
+                    child_y - (self.final_layout.padding.top + self.final_layout.border.top),
+                )
+            } else {
+                (child_x, child_y)
+            };
             return Some(HitResult {
                 node_id: self.id,
-                x,
-                y,
+                x: rx,
+                y: ry,
                 is_text: false,
             });
         }
@@ -1680,7 +1692,8 @@ impl Node {
         let scale = layout.scale();
 
         // Use Parley's cluster hit testing (from_point is more forgiving than from_point_exact)
-        let (cluster, side) = Cluster::from_point(layout, x * scale, y * scale)?;
+        let (cluster, side) =
+            Cluster::from_point(layout, x * scale, (y - inline_layout.v_offset) * scale)?;
 
         // Determine byte offset based on which side of the cluster was clicked
         // For LTR text: left side = start of cluster, right side = end of cluster
@@ -1705,16 +1718,76 @@ impl Node {
         Some(offset)
     }
 
-    /// Computes the Document-relative coordinates of the `Node`
+    /// Computes the Document-relative coordinates of the `Node` (subtracting only
+    /// ancestor scroll offsets, never `self.scroll_offset`).
     pub fn absolute_position(&self, x: f32, y: f32) -> crate::util::Point<f32> {
-        let x = x + self.final_layout.location.x - self.scroll_offset.x as f32;
-        let y = y + self.final_layout.location.y - self.scroll_offset.y as f32;
+        let mut x = x + self.final_layout.location.x;
+        let mut y = y + self.final_layout.location.y;
+        let mut cur = self.layout_parent.get();
+        while let Some(pid) = cur {
+            let Some(p) = self.try_with(pid) else {
+                break;
+            };
+            x += p.final_layout.location.x - p.scroll_offset.x as f32;
+            y += p.final_layout.location.y - p.scroll_offset.y as f32;
+            cur = p.layout_parent.get();
+        }
+        crate::util::Point { x, y }
+    }
 
-        // Recurse up the layout hierarchy
-        self.layout_parent
-            .get()
-            .map(|i| self.with(i).absolute_position(x, y))
-            .unwrap_or(crate::util::Point { x, y })
+    /// Computes the full 2D affine mapping this node's local border-box coordinates
+    /// into document space, matching `hit_with_viewport` (including ancestor scroll
+    /// offsets, `position: fixed`/`sticky`, and CSS 2D transforms).
+    pub fn border_box_transform(
+        &self,
+        viewport_scroll: crate::Point<f64>,
+        viewport_size: (f64, f64),
+        root_element_id: Option<usize>,
+    ) -> kurbo::Affine {
+        let mut chain = Vec::new();
+        let mut cur = Some(self.id);
+        while let Some(id) = cur {
+            chain.push(id);
+            cur = self.try_with(id).and_then(|n| n.layout_parent.get());
+        }
+        chain.reverse();
+
+        let mut transform = kurbo::Affine::IDENTITY;
+        let last_idx = chain.len().saturating_sub(1);
+        for (idx, id) in chain.into_iter().enumerate() {
+            let Some(n) = self.try_with(id) else {
+                break;
+            };
+            let is_vp_fixed = root_element_id.is_some_and(|rid| n.is_viewport_fixed(rid));
+            let (sticky_dx, sticky_dy) = n.sticky_offset(viewport_scroll, viewport_size);
+            let eff_x = f64::from(n.final_layout.location.x)
+                + sticky_dx
+                + if is_vp_fixed { viewport_scroll.x } else { 0.0 };
+            let eff_y = f64::from(n.final_layout.location.y)
+                + sticky_dy
+                + if is_vp_fixed { viewport_scroll.y } else { 0.0 };
+            transform *= kurbo::Affine::translate((eff_x, eff_y));
+
+            if let Some(styles) = n.primary_styles() {
+                let reference_box = euclid::Rect::new(
+                    euclid::Point2D::new(
+                        style::values::computed::CSSPixelLength::new(0.0),
+                        style::values::computed::CSSPixelLength::new(0.0),
+                    ),
+                    euclid::Size2D::new(
+                        style::values::computed::CSSPixelLength::new(n.final_layout.size.width),
+                        style::values::computed::CSSPixelLength::new(n.final_layout.size.height),
+                    ),
+                );
+                if let Some(t) = crate::resolve_2d_transform(styles.get_box(), reference_box, 1.0) {
+                    transform *= t;
+                }
+            }
+            if idx < last_idx {
+                transform *= kurbo::Affine::translate((-n.scroll_offset.x, -n.scroll_offset.y));
+            }
+        }
+        transform
     }
 
     /// Computes the Document-relative axis-aligned bounding box of this node's

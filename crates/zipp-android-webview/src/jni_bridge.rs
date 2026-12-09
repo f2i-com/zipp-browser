@@ -1,21 +1,21 @@
 //! Android JNI bindings for `com.softn.android.SoftnNative`.
 //!
-//! All calls are wrapped in `std::panic::catch_unwind` so a Rust panic never
-//! crashes the Android ART process without logging.
+//! Every `SoftnMobileEngine` lives on its own thread-pinned `crate::actor`
+//! worker addressed by a monotonic positive `jlong` handle in a global
+//! `RwLock<HashMap<i64, Arc<EngineActor>>>` registry — preventing raw-pointer
+//! use-after-free on `nativeDestroy`, cross-thread `!Send` UB, `thread_local!`
+//! canvas/WebGL corruption, and mutex poisoning. All JNI entry points are
+//! additionally wrapped in `std::panic::catch_unwind`.
 
 use std::path::PathBuf;
-use std::sync::Mutex;
 
 use jni::objects::{JByteArray, JByteBuffer, JClass, JString};
 use jni::sys::{jboolean, jfloat, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 use serde_json::json;
 
-use crate::engine::{HostDeviceInfo, InteractionResult, SoftnMobileEngine};
-
-struct EngineHandle {
-    engine: Mutex<SoftnMobileEngine>,
-}
+use crate::actor;
+use crate::engine::{HostDeviceInfo, InteractionResult};
 
 fn init_android_logging() {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -45,8 +45,9 @@ fn jstr(env: &mut JNIEnv, s: &str) -> jstring {
         .unwrap_or(std::ptr::null_mut())
 }
 
-fn result_to_json(res: &InteractionResult) -> String {
-    serde_json::to_string(res).unwrap_or_else(|_| "{}".to_string())
+fn result_to_json(res: Option<InteractionResult>) -> String {
+    res.and_then(|r| serde_json::to_string(&r).ok())
+        .unwrap_or_else(|| "{}".to_string())
 }
 
 #[no_mangle]
@@ -79,20 +80,17 @@ pub extern "system" fn Java_com_softn_android_SoftnNative_nativeCreate(
             .and_then(|s| serde_json::from_str(&s.to_string_lossy()).ok())
             .unwrap_or_default();
 
-        match SoftnMobileEngine::load_bundle(
-            &bytes,
-            &data_dir_path,
+        match actor::create(
+            bytes,
+            data_dir_path,
             width.clamp(1, 8192) as u32,
             height.clamp(1, 8192) as u32,
             clamp_density(density),
             host_info,
         ) {
-            Ok(engine) => {
-                log::info!("SoftN Mobile Engine booted: {}", engine.bundle_info_json());
-                let boxed = Box::new(EngineHandle {
-                    engine: Mutex::new(engine),
-                });
-                Box::into_raw(boxed) as jlong
+            Ok((handle, info)) => {
+                log::info!("SoftN Mobile Engine booted (handle={handle}): {info}");
+                handle as jlong
             }
             Err(err) => {
                 log::error!("SoftN Mobile Engine boot failed: {err}");
@@ -115,18 +113,16 @@ pub extern "system" fn Java_com_softn_android_SoftnNative_nativeResize(
     height: jint,
     density: jfloat,
 ) {
-    if handle == 0 {
+    if handle <= 0 {
         return;
     }
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let h = unsafe { &*(handle as *const EngineHandle) };
-        if let Ok(mut eng) = h.engine.lock() {
-            eng.resize(
-                width.clamp(1, 8192) as u32,
-                height.clamp(1, 8192) as u32,
-                clamp_density(density),
-            );
-        }
+        actor::resize(
+            handle,
+            width.clamp(1, 8192) as u32,
+            height.clamp(1, 8192) as u32,
+            clamp_density(density),
+        );
     }));
 }
 
@@ -137,7 +133,7 @@ pub extern "system" fn Java_com_softn_android_SoftnNative_nativeRender(
     handle: jlong,
     rgba_buffer: JByteBuffer,
 ) -> jboolean {
-    if handle == 0 {
+    if handle <= 0 {
         return JNI_FALSE;
     }
     let ok = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -151,14 +147,9 @@ pub extern "system" fn Java_com_softn_android_SoftnNative_nativeRender(
         if ptr.is_null() || cap == 0 {
             return false;
         }
+        // SAFETY: `rgba_buffer` is a valid direct ByteBuffer pinned for this JNI call.
         let slice = unsafe { std::slice::from_raw_parts_mut(ptr, cap) };
-        let h = unsafe { &*(handle as *const EngineHandle) };
-        if let Ok(mut eng) = h.engine.lock() {
-            eng.render_rgba(slice)
-        } else {
-            log::error!("nativeRender: engine mutex poisoned");
-            false
-        }
+        actor::render_rgba(handle, slice)
     })) {
         Ok(v) => v,
         Err(p) => {
@@ -188,15 +179,10 @@ pub extern "system" fn Java_com_softn_android_SoftnNative_nativeTap(
     y: jfloat,
 ) -> jstring {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if handle == 0 {
+        if handle <= 0 {
             return jstr(&mut env, "{}");
         }
-        let h = unsafe { &*(handle as *const EngineHandle) };
-        let out = if let Ok(mut eng) = h.engine.lock() {
-            result_to_json(&eng.on_tap(x, y))
-        } else {
-            "{}".to_string()
-        };
+        let out = result_to_json(actor::on_tap(handle, x, y));
         jstr(&mut env, &out)
     }))
     .unwrap_or(std::ptr::null_mut())
@@ -209,16 +195,11 @@ pub extern "system" fn Java_com_softn_android_SoftnNative_nativeScroll(
     handle: jlong,
     delta_y: jfloat,
 ) -> jboolean {
-    if handle == 0 {
+    if handle <= 0 {
         return JNI_FALSE;
     }
     let moved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let h = unsafe { &*(handle as *const EngineHandle) };
-        if let Ok(mut eng) = h.engine.lock() {
-            eng.on_scroll(delta_y)
-        } else {
-            false
-        }
+        actor::on_scroll(handle, delta_y)
     }))
     .unwrap_or(false);
     if moved {
@@ -236,16 +217,11 @@ pub extern "system" fn Java_com_softn_android_SoftnNative_nativeScroll2D(
     delta_x: jfloat,
     delta_y: jfloat,
 ) -> jboolean {
-    if handle == 0 {
+    if handle <= 0 {
         return JNI_FALSE;
     }
     let moved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let h = unsafe { &*(handle as *const EngineHandle) };
-        if let Ok(mut eng) = h.engine.lock() {
-            eng.on_scroll_2d(delta_x, delta_y)
-        } else {
-            false
-        }
+        actor::on_scroll_2d(handle, delta_x, delta_y)
     }))
     .unwrap_or(false);
     if moved {
@@ -263,16 +239,11 @@ pub extern "system" fn Java_com_softn_android_SoftnNative_nativePointerDown(
     x: jfloat,
     y: jfloat,
 ) -> jboolean {
-    if handle == 0 {
+    if handle <= 0 {
         return JNI_FALSE;
     }
     let captured = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let h = unsafe { &*(handle as *const EngineHandle) };
-        if let Ok(mut eng) = h.engine.lock() {
-            eng.on_pointer_down(x, y)
-        } else {
-            false
-        }
+        actor::on_pointer_down(handle, x, y)
     }))
     .unwrap_or(false);
     if captured {
@@ -291,15 +262,10 @@ pub extern "system" fn Java_com_softn_android_SoftnNative_nativePointerMove(
     y: jfloat,
 ) -> jstring {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if handle == 0 {
+        if handle <= 0 {
             return jstr(&mut env, "{}");
         }
-        let h = unsafe { &*(handle as *const EngineHandle) };
-        let out = if let Ok(mut eng) = h.engine.lock() {
-            result_to_json(&eng.on_pointer_move(x, y))
-        } else {
-            "{}".to_string()
-        };
+        let out = result_to_json(actor::on_pointer_move(handle, x, y));
         jstr(&mut env, &out)
     }))
     .unwrap_or(std::ptr::null_mut())
@@ -314,15 +280,10 @@ pub extern "system" fn Java_com_softn_android_SoftnNative_nativePointerUp(
     y: jfloat,
 ) -> jstring {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if handle == 0 {
+        if handle <= 0 {
             return jstr(&mut env, "{}");
         }
-        let h = unsafe { &*(handle as *const EngineHandle) };
-        let out = if let Ok(mut eng) = h.engine.lock() {
-            result_to_json(&eng.on_pointer_up(x, y))
-        } else {
-            "{}".to_string()
-        };
+        let out = result_to_json(actor::on_pointer_up(handle, x, y));
         jstr(&mut env, &out)
     }))
     .unwrap_or(std::ptr::null_mut())
@@ -337,15 +298,10 @@ pub extern "system" fn Java_com_softn_android_SoftnNative_nativeSelectOption(
     index: jint,
 ) -> jstring {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if handle == 0 {
+        if handle <= 0 {
             return jstr(&mut env, "{}");
         }
-        let h = unsafe { &*(handle as *const EngineHandle) };
-        let out = if let Ok(mut eng) = h.engine.lock() {
-            result_to_json(&eng.on_select_option(flid as u32, index))
-        } else {
-            "{}".to_string()
-        };
+        let out = result_to_json(actor::on_select_option(handle, flid as u32, index));
         jstr(&mut env, &out)
     }))
     .unwrap_or(std::ptr::null_mut())
@@ -359,19 +315,14 @@ pub extern "system" fn Java_com_softn_android_SoftnNative_nativeTextInput(
     text: JString,
 ) -> jstring {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if handle == 0 {
+        if handle <= 0 {
             return jstr(&mut env, "{}");
         }
         let txt = env
             .get_string(&text)
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let h = unsafe { &*(handle as *const EngineHandle) };
-        let out = if let Ok(mut eng) = h.engine.lock() {
-            result_to_json(&eng.on_text_input(&txt))
-        } else {
-            "{}".to_string()
-        };
+        let out = result_to_json(actor::on_text_input(handle, txt));
         jstr(&mut env, &out)
     }))
     .unwrap_or(std::ptr::null_mut())
@@ -384,15 +335,10 @@ pub extern "system" fn Java_com_softn_android_SoftnNative_nativeSubmitIme(
     handle: jlong,
 ) -> jstring {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if handle == 0 {
+        if handle <= 0 {
             return jstr(&mut env, "{}");
         }
-        let h = unsafe { &*(handle as *const EngineHandle) };
-        let out = if let Ok(mut eng) = h.engine.lock() {
-            result_to_json(&eng.on_submit_ime())
-        } else {
-            "{}".to_string()
-        };
+        let out = result_to_json(actor::on_submit_ime(handle));
         jstr(&mut env, &out)
     }))
     .unwrap_or(std::ptr::null_mut())
@@ -408,19 +354,19 @@ pub extern "system" fn Java_com_softn_android_SoftnNative_nativeResolveDeviceCal
     payload_json: JString,
 ) -> jstring {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if handle == 0 {
+        if handle <= 0 {
             return jstr(&mut env, "{}");
         }
         let payload = env
             .get_string(&payload_json)
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let h = unsafe { &*(handle as *const EngineHandle) };
-        let out = if let Ok(mut eng) = h.engine.lock() {
-            result_to_json(&eng.resolve_device_call(request_id as u64, ok == JNI_TRUE, &payload))
-        } else {
-            "{}".to_string()
-        };
+        let out = result_to_json(actor::resolve_device_call(
+            handle,
+            request_id as u64,
+            ok == JNI_TRUE,
+            payload,
+        ));
         jstr(&mut env, &out)
     }))
     .unwrap_or(std::ptr::null_mut())
@@ -433,15 +379,11 @@ pub extern "system" fn Java_com_softn_android_SoftnNative_nativeDrainPendingCall
     handle: jlong,
 ) -> jstring {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if handle == 0 {
+        if handle <= 0 {
             return jstr(&mut env, "[]");
         }
-        let h = unsafe { &*(handle as *const EngineHandle) };
-        let out = if let Ok(eng) = h.engine.lock() {
-            serde_json::to_string(&eng.drain_pending_calls()).unwrap_or_else(|_| "[]".to_string())
-        } else {
-            "[]".to_string()
-        };
+        let calls = actor::drain_pending_calls(handle);
+        let out = serde_json::to_string(&calls).unwrap_or_else(|_| "[]".to_string());
         jstr(&mut env, &out)
     }))
     .unwrap_or(std::ptr::null_mut())
@@ -454,15 +396,10 @@ pub extern "system" fn Java_com_softn_android_SoftnNative_nativeTick(
     handle: jlong,
 ) -> jstring {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if handle == 0 {
+        if handle <= 0 {
             return jstr(&mut env, "{}");
         }
-        let h = unsafe { &*(handle as *const EngineHandle) };
-        let out = if let Ok(mut eng) = h.engine.lock() {
-            result_to_json(&eng.tick())
-        } else {
-            "{}".to_string()
-        };
+        let out = result_to_json(actor::tick(handle));
         jstr(&mut env, &out)
     }))
     .unwrap_or(std::ptr::null_mut())
@@ -475,15 +412,10 @@ pub extern "system" fn Java_com_softn_android_SoftnNative_nativeGetBundleInfo(
     handle: jlong,
 ) -> jstring {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if handle == 0 {
+        if handle <= 0 {
             return jstr(&mut env, &json!({}).to_string());
         }
-        let h = unsafe { &*(handle as *const EngineHandle) };
-        let out = if let Ok(eng) = h.engine.lock() {
-            eng.bundle_info_json()
-        } else {
-            "{}".to_string()
-        };
+        let out = actor::bundle_info_json(handle);
         jstr(&mut env, &out)
     }))
     .unwrap_or(std::ptr::null_mut())
@@ -496,15 +428,10 @@ pub extern "system" fn Java_com_softn_android_SoftnNative_nativeClearCache(
     handle: jlong,
 ) -> jstring {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if handle == 0 {
+        if handle <= 0 {
             return jstr(&mut env, r#"{"ok":false}"#);
         }
-        let h = unsafe { &*(handle as *const EngineHandle) };
-        let out = if let Ok(mut eng) = h.engine.lock() {
-            eng.clear_cache()
-        } else {
-            r#"{"ok":false}"#.to_string()
-        };
+        let out = actor::clear_cache(handle);
         jstr(&mut env, &out)
     }))
     .unwrap_or(std::ptr::null_mut())
@@ -517,15 +444,10 @@ pub extern "system" fn Java_com_softn_android_SoftnNative_nativeClearSiteData(
     handle: jlong,
 ) -> jstring {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if handle == 0 {
+        if handle <= 0 {
             return jstr(&mut env, r#"{"ok":false}"#);
         }
-        let h = unsafe { &*(handle as *const EngineHandle) };
-        let out = if let Ok(mut eng) = h.engine.lock() {
-            eng.clear_site_data()
-        } else {
-            r#"{"ok":false}"#.to_string()
-        };
+        let out = actor::clear_site_data(handle);
         jstr(&mut env, &out)
     }))
     .unwrap_or(std::ptr::null_mut())
@@ -537,10 +459,10 @@ pub extern "system" fn Java_com_softn_android_SoftnNative_nativeDestroy(
     _class: JClass,
     handle: jlong,
 ) {
-    if handle == 0 {
+    if handle <= 0 {
         return;
     }
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-        drop(Box::from_raw(handle as *mut EngineHandle));
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        actor::destroy(handle);
     }));
 }

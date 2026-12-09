@@ -12,17 +12,18 @@
 //! starts, as a page's is (esm.rs). Its console lines go to the page's console,
 //! marked as the worker's.
 //!
-//! `terminate()` stops a worker between tasks. zipp-vm cannot interrupt
-//! running script, so a worker stuck in a loop keeps its thread busy until the
-//! browser exits, though the page no longer hears from it.
+//! `terminate()` stops a worker immediately via `zipp-vm`'s cooperative abort
+//! flag (`js_sandbox::WatchdogSlot`), preempting runaway loops and releasing
+//! the worker thread cleanly.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use zipp_vm::embed::{HostCtx, JsValue, ScriptState, compile_script};
+use zipp_vm::embed::{HostCtx, JsValue, ScriptState};
 
 use crate::console::{self, Level};
 
@@ -40,11 +41,23 @@ pub(crate) enum FromWorker {
 struct Handle {
     to: Sender<ToWorker>,
     from: Receiver<FromWorker>,
+    /// Cooperative abort slot + termination flag so `terminate()` interrupts
+    /// even an infinite loop inside the worker VM immediately.
+    slot: Arc<crate::js_sandbox::WatchdogSlot>,
+    terminated: Arc<AtomicBool>,
     /// The page that started it (`new_page`).
     page: u64,
     /// Document scope (`async_fetch::current_scope()`) so top-level pages and
     /// embedded `<iframe>` sub-documents never steal each other's worker replies.
     scope: u64,
+}
+
+impl Handle {
+    fn stop(self) {
+        self.terminated.store(true, Ordering::Release);
+        self.slot.trigger_abort();
+        let _ = self.to.send(ToWorker::Terminate);
+    }
 }
 
 thread_local! {
@@ -58,8 +71,9 @@ thread_local! {
     /// Whether this thread's page may start workers: the window's may, not a
     /// page prerendered in the background, which would start them for nothing.
     static ALLOWED: Cell<bool> = const { Cell::new(false) };
-    /// On a worker's thread: where its messages go, and whether it closed itself.
+    /// On a worker's thread: where its messages go, its script URL, and whether it closed itself.
     static OUTBOX: RefCell<Option<Sender<FromWorker>>> = const { RefCell::new(None) };
+    static WORKER_URL: RefCell<String> = const { RefCell::new(String::new()) };
     static CLOSED: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -180,6 +194,10 @@ pub(crate) fn start(url: &str, module: bool) -> Result<u32, String> {
     crate::blog!("[WORKER] {id}: starting {url} ({})", if module { "module" } else { "classic" });
     let (to_tx, to_rx) = mpsc::channel();
     let (from_tx, from_rx) = mpsc::channel();
+    let sandbox = crate::js_sandbox::SandboxContext::new_worker(scope);
+    let slot = Arc::clone(&sandbox.slot);
+    let terminated = Arc::new(AtomicBool::new(false));
+    let terminated_bg = Arc::clone(&terminated);
     let url = url.to_string();
     std::thread::Builder::new()
         .name(format!("zipp-worker-{id}"))
@@ -187,11 +205,17 @@ pub(crate) fn start(url: &str, module: bool) -> Result<u32, String> {
         // stack, as the page's does (`run_zipp_js`).
         .stack_size(64 * 1024 * 1024)
         .spawn(move || {
+            let _scope_guard = crate::async_fetch::ScopeGuard::enter(scope);
             crate::set_thread_page(page);
-            run(&url, module, to_rx, from_tx)
+            run(&url, module, to_rx, from_tx, sandbox, terminated_bg)
         })
         .map_err(|e| format!("Error: cannot start a worker: {e}"))?;
-    WORKERS.with(|w| w.borrow_mut().insert(id, Handle { to: to_tx, from: from_rx, page: PAGE.get(), scope }));
+    WORKERS.with(|w| {
+        w.borrow_mut().insert(
+            id,
+            Handle { to: to_tx, from: from_rx, slot, terminated, page: PAGE.get(), scope },
+        )
+    });
     Ok(id)
 }
 
@@ -222,7 +246,7 @@ pub(crate) fn terminate(id: u32) {
         }
     });
     if let Some(handle) = removed {
-        let _ = handle.to.send(ToWorker::Terminate);
+        handle.stop();
     }
 }
 
@@ -234,7 +258,7 @@ pub(crate) fn terminate_page(page: u64) {
         ids.into_iter().filter_map(|id| w.remove(&id)).collect()
     });
     for handle in gone {
-        let _ = handle.to.send(ToWorker::Terminate);
+        handle.stop();
     }
 }
 
@@ -247,7 +271,7 @@ pub(crate) fn terminate_stale_pages() {
         ids.into_iter().filter_map(|id| w.remove(&id)).collect()
     });
     for handle in gone {
-        let _ = handle.to.send(ToWorker::Terminate);
+        handle.stop();
     }
 }
 
@@ -262,7 +286,7 @@ pub(crate) fn terminate_scope(scope: u64) {
         ids.into_iter().filter_map(|id| w.remove(&id)).collect()
     });
     for handle in gone {
-        let _ = handle.to.send(ToWorker::Terminate);
+        handle.stop();
     }
 }
 
@@ -279,12 +303,14 @@ pub(crate) fn has_active() -> bool {
     WORKERS.with(|w| !w.borrow().is_empty())
 }
 
-/// What workers owned by `scope` have sent since last asked.
+/// Pop at most one queued message from any worker owned by `scope`, leaving
+/// further messages buffered in the worker channels so interactive delivery
+/// can yield between messages instead of starving the UI.
 /// Also prunes self-closed/exited worker handles so `has_active*()` does not leak.
-pub(crate) fn take_messages_for(scope: u64) -> Vec<(u32, FromWorker)> {
+pub(crate) fn take_one_message_for(scope: u64) -> Option<(u32, FromWorker)> {
     WORKERS.with(|w| {
         let mut map = w.borrow_mut();
-        let mut out = Vec::new();
+        let mut found = None;
         let mut dead = Vec::new();
         for (&id, handle) in map.iter() {
             let matches = if scope == 0 {
@@ -295,77 +321,105 @@ pub(crate) fn take_messages_for(scope: u64) -> Vec<(u32, FromWorker)> {
             if !matches {
                 continue;
             }
-            loop {
-                match handle.from.try_recv() {
-                    Ok(message) => out.push((id, message)),
-                    Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        dead.push(id);
-                        break;
-                    }
+            match handle.from.try_recv() {
+                Ok(message) => {
+                    found = Some((id, message));
+                    break;
                 }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => dead.push(id),
             }
         }
         for id in dead {
             map.remove(&id);
         }
-        out
+        found
     })
 }
 
 /// A worker's thread: build its scope and script, run it, then answer
 /// messages and timers until it is terminated or closes itself.
-fn run(url: &str, module: bool, inbox: Receiver<ToWorker>, outbox: Sender<FromWorker>) {
+fn run(
+    url: &str,
+    module: bool,
+    inbox: Receiver<ToWorker>,
+    outbox: Sender<FromWorker>,
+    mut sandbox: crate::js_sandbox::SandboxContext,
+    terminated: Arc<AtomicBool>,
+) {
     console::record_this_thread();
     console::label_this_thread("worker");
     crate::devtools::record_this_thread();
     OUTBOX.with(|o| *o.borrow_mut() = Some(outbox.clone()));
+    WORKER_URL.with(|u| *u.borrow_mut() = url.to_string());
     let report = |message: String| {
         console::push(Level::Error, message.clone());
         let _ = outbox.send(FromWorker::Error(message));
         wake();
     };
-    let program = match program(url, module) {
-        Ok(program) => program,
+    if terminated.load(Ordering::Acquire) {
+        return;
+    }
+    let user_script = match load_worker_script(url, module) {
+        Ok(script) => script,
         Err(e) => return report(e),
     };
-    crate::blog!("[WORKER] {url}: compiling {} bytes", program.len());
+    crate::blog!("[WORKER] {url}: booting precompiled shim + {} bytes script", user_script.len());
     let t0 = std::time::Instant::now();
-    let mut state = match compile_script(&program) {
+    let mut state = match boot_worker_shim_state() {
         Ok(state) => state,
         Err(e) => return report(format!("SyntaxError: {e}")),
     };
+    sandbox.attach(&mut state, crate::js_sandbox::SliceBudget::worker_step().max_steps);
     state.set_host_call_ctx(Box::new(host_call));
     state.set_unhandled_rejection_sink(Box::new(|reason| {
         console::push(Level::Error, format!("Uncaught (in promise) {reason}"));
     }));
-    if let Err(e) = state.run_init() {
-        report(format!("Uncaught {e}"));
+    match sandbox.run_slice(&mut state, crate::js_sandbox::SliceBudget::worker_step(), |vm| {
+        vm.run_init()?;
+        vm.run_script(&user_script)
+    }) {
+        crate::js_sandbox::SliceOutcome::Ok(Err(e)) => report(format!("Uncaught {e}")),
+        crate::js_sandbox::SliceOutcome::Panicked | crate::js_sandbox::SliceOutcome::Quarantined => return,
+        _ => {}
     }
-    settle(&mut state);
+    if terminated.load(Ordering::Acquire) {
+        return;
+    }
+    settle(&mut state, &mut sandbox, &terminated);
     crate::blog!("[WORKER] {url}: running ({}ms to start)", t0.elapsed().as_millis());
-    while !CLOSED.get() {
-        let wait = match state.call_global("__zippWorkerNextTimer", &[]) {
-            Ok(JsValue::Number(ms)) if ms.is_finite() && ms >= 0.0 => {
+    while !CLOSED.get() && !terminated.load(Ordering::Acquire) && !sandbox.is_quarantined() {
+        let wait = match sandbox.run_slice(&mut state, crate::js_sandbox::SliceBudget::task(), |vm| {
+            vm.call_global("__zippWorkerNextTimer", &[])
+        }) {
+            crate::js_sandbox::SliceOutcome::Ok(Ok(JsValue::Number(ms))) if ms.is_finite() && ms >= 0.0 => {
                 Duration::from_millis(ms.min(3_600_000.0) as u64)
             }
+            crate::js_sandbox::SliceOutcome::Panicked | crate::js_sandbox::SliceOutcome::Quarantined => break,
             _ => Duration::from_secs(3600),
         };
         let mut received = None;
         match inbox.recv_timeout(wait) {
             Ok(ToWorker::Message(data)) => {
+                if terminated.load(Ordering::Acquire) {
+                    break;
+                }
                 received = Some(std::time::Instant::now());
                 if debug() {
                     crate::blog!("[WORKER] {url} <- {}", data.chars().take(200).collect::<String>());
                 }
-                if let Err(e) = state.call_global("__zippWorkerReceive", &[JsValue::String(data)]) {
-                    report(format!("Uncaught {e}"));
+                match sandbox.run_slice(&mut state, crate::js_sandbox::SliceBudget::worker_step(), |vm| {
+                    vm.call_global("__zippWorkerReceive", &[JsValue::String(data)])
+                }) {
+                    crate::js_sandbox::SliceOutcome::Ok(Err(e)) => report(format!("Uncaught {e}")),
+                    crate::js_sandbox::SliceOutcome::Panicked | crate::js_sandbox::SliceOutcome::Quarantined => break,
+                    _ => {}
                 }
             }
             Ok(ToWorker::Terminate) | Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {}
         }
-        settle(&mut state);
+        settle(&mut state, &mut sandbox, &terminated);
         // How long the message kept the worker: its handler, and the promises
         // and timers it set going.
         if let Some(received) = received.filter(|_| debug()) {
@@ -377,12 +431,10 @@ fn run(url: &str, module: bool, inbox: Receiver<ToWorker>, outbox: Sender<FromWo
     }
 }
 
-/// The worker's whole program: its scope, then its script -- a classic one
-/// as fetched, a module with its graph linked.
-fn program(url: &str, module: bool) -> Result<String, String> {
-    static WORKER_BASE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    let base = WORKER_BASE.get_or_init(|| {
-        let scope_tpl = crate::platform_shim(include_str!("worker_shim.js"));
+fn cached_worker_shim_program() -> Result<&'static zipp_vm::bytecode_ir::bytecode::Program, String> {
+    static WORKER_PROG: OnceLock<Result<zipp_vm::bytecode_ir::bytecode::Program, String>> = OnceLock::new();
+    match WORKER_PROG.get_or_init(|| {
+        let scope_tpl = crate::platform_shim_desktop(include_str!("worker_shim.js"));
         #[cfg(any(windows, target_os = "linux"))]
         let lazy_gpu = r#"
 (function(){
@@ -404,20 +456,39 @@ fn program(url: &str, module: bool) -> Result<String, String> {
             "{}\n{}\n{scope_tpl}\n{lazy_gpu}\n",
             include_str!("console_shim.js"),
             include_str!("clone.js"),
-        );
-        crate::strip_js_shim(&raw)
-    });
-    let prelude = base.replace("__WORKER_URL__", &crate::js_quoted(url));
+        )
+        .replace("__WORKER_URL__", "about:blank");
+        let stripped = crate::strip_js_shim(&raw);
+        crate::js_sandbox::guarded_compile("worker_shim_zbc", || {
+            crate::load_or_compile_zbc_program("worker_shim", &stripped)
+        })
+    }) {
+        Ok(p) => Ok(p),
+        Err(e) => Err(e.clone()),
+    }
+}
+
+fn boot_worker_shim_state() -> Result<ScriptState, String> {
+    let prog = cached_worker_shim_program()?;
+    crate::js_sandbox::guarded_compile("worker_shim_boot", || {
+        ScriptState::from_validated_program(prog.clone())
+    })
+}
+
+/// Fetch and prepare the worker's own script (classic or linked ES module graph).
+fn load_worker_script(url: &str, module: bool) -> Result<String, String> {
     if !module {
         let source = crate::fetch(url).map_err(|e| format!("worker script {url} failed to load: {e}"))?;
         crate::devtools::record_script(crate::devtools::ScriptKind::Worker, url, source.clone(), None);
-        let prepared = crate::js_opt::prepare_script_owned(source);
-        return Ok(format!("{prelude}\n;\n{prepared}"));
+        return Ok(crate::js_opt::prepare_script_owned(source));
     }
     let import_map = crate::esm::ImportMap::default();
     let resolve_module = |base: &str, spec: &str| import_map.resolve_specifier(base, spec, &crate::resolve);
-    let fetch_mod = |u: &str| crate::fetch_module_with_final_url(u).map(|(src, _)| src);
-    let linked = crate::esm::link_graph(&[url.to_string()], &fetch_mod, &resolve_module);
+    let linked = crate::esm::link_graph_with_redirects(
+        &[url.to_string()],
+        &crate::fetch_module_with_final_url,
+        &resolve_module,
+    );
     for (mod_url, mod_src) in &linked.loaded_modules {
         crate::devtools::record_script(crate::devtools::ScriptKind::Worker, mod_url, mod_src.clone(), None);
     }
@@ -430,16 +501,31 @@ fn program(url: &str, module: bool) -> Result<String, String> {
         return Err(format!("worker module {url} failed to load"));
     }
     let prepared = crate::js_opt::prepare_script_owned(linked.source);
-    Ok(format!("{prelude}\n{}\n{prepared}", crate::esm::MODULE_RUNTIME_JS))
+    Ok(format!("{}\n{prepared}", crate::esm::MODULE_RUNTIME_JS))
 }
 
 /// Run what is due -- promise jobs, timers -- until the worker is quiet, and
-/// pass on what it logged.
-fn settle(state: &mut ScriptState) {
-    let mut quiet = 0;
-    for _ in 0..200 {
-        state.run_microtasks();
-        let ran = matches!(state.call_global("__zippWorkerRunTimers", &[]), Ok(JsValue::Number(n)) if n > 0.0);
+/// pass on what it logged. Bounded and cooperatively interruptible on terminate.
+fn settle(
+    state: &mut ScriptState,
+    sandbox: &mut crate::js_sandbox::SandboxContext,
+    terminated: &AtomicBool,
+) {
+    let mut quiet = 0u32;
+    for _ in 0..64 {
+        if CLOSED.get() || terminated.load(Ordering::Acquire) || sandbox.is_quarantined() {
+            break;
+        }
+        let ran = match sandbox.run_slice(state, crate::js_sandbox::SliceBudget::worker_step(), |vm| {
+            vm.run_microtasks();
+            if CLOSED.get() || vm.resource_limit_error().is_some() {
+                return false;
+            }
+            matches!(vm.call_global("__zippWorkerRunTimers", &[]), Ok(JsValue::Number(n)) if n > 0.0)
+        }) {
+            crate::js_sandbox::SliceOutcome::Ok(r) => r,
+            _ => break,
+        };
         quiet = if ran { 0 } else { quiet + 1 };
         if quiet >= 2 {
             break;
@@ -449,7 +535,9 @@ fn settle(state: &mut ScriptState) {
         console::push(Level::Log, line);
     }
     for line in state.take_errput() {
-        console::push(Level::Error, line);
+        if !crate::js_sandbox::is_host_limit_message(&line) {
+            console::push(Level::Error, line);
+        }
     }
 }
 
@@ -464,6 +552,7 @@ fn host_call(ctx: &mut dyn HostCtx, kind: &str, args: &[String]) -> Result<Strin
         wake();
     };
     match kind {
+        "worker_url" => return Ok(WORKER_URL.with(|u| u.borrow().clone())),
         "worker_reply" => {
             let data = args.first().cloned().unwrap_or_default();
             if debug() {
@@ -476,6 +565,7 @@ fn host_call(ctx: &mut dyn HostCtx, kind: &str, args: &[String]) -> Result<Strin
         "worker_start" => return Err("Error: a worker cannot start workers yet".into()),
         "window_title"
         | "fullscreen"
+        | "pointer_lock"
         | "clipboard_read"
         | "clipboard_write"
         | "navigate"

@@ -145,9 +145,17 @@ pub(crate) fn pbkdf2_bytes(
     if iterations > 10_000_000 {
         return Err("OperationError: PBKDF2 iterations exceed safety cap".into());
     }
+    const MAX_PBKDF2_BYTES: usize = 1024 * 1024;
+    if out_len > MAX_PBKDF2_BYTES {
+        return Err("OperationError: PBKDF2 output length exceeds safety cap".into());
+    }
     let (hash_len, _) = hash_meta(algorithm)?;
-    let mut dk = Vec::with_capacity(out_len);
     let blocks = out_len.div_ceil(hash_len);
+    const MAX_PBKDF2_TOTAL_WORK: u64 = 10_000_000;
+    if (blocks as u64).saturating_mul(iterations as u64) > MAX_PBKDF2_TOTAL_WORK {
+        return Err("OperationError: PBKDF2 total work exceeds safety cap".into());
+    }
+    let mut dk = Vec::with_capacity(out_len);
     for block_idx in 1..=blocks {
         let mut msg = Vec::with_capacity(salt.len() + 4);
         msg.extend_from_slice(salt);

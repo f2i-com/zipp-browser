@@ -13,7 +13,10 @@ use crate::convert_events::{
 use crate::event::{ShellProxy, create_waker};
 use anyrender::WindowRenderer;
 use zipp_dom::Document;
-use zipp_renderer::{CanvasDamage, compute_canvas_damage, paint_scene, paint_scene_from_nodes};
+use zipp_renderer::{
+    CanvasDamage, compute_canvas_damage, compute_scroll_blit_band, paint_scene,
+    paint_scene_from_nodes,
+};
 use zipp_renderer::tinyskia::CachedFramePresenter;
 use zipp_dom::traits_src::events::{
     PointerEvent, PointerId, WheelDelta, WheelEvent, MouseEventButton,
@@ -107,8 +110,12 @@ pub struct View<Rend: WindowRenderer> {
     /// Whether the scheduled `next_animation_frame` requires a full Stylo/Taffy
     /// resolve (e.g. active CSS animations) rather than a paint-only frame.
     pub next_frame_needs_resolve: bool,
-    /// Last painted viewport scroll offset (for verifying canvas-only partial repaints).
+    /// Last painted viewport scroll offset (for verifying canvas-only partial repaints
+    /// and vertical scroll-blit deltas).
     last_viewport_scroll: (f64, f64),
+    /// Cached vertical scroll-blit band, invalidated whenever layout/style resolves
+    /// or the document/viewport changes.
+    cached_scroll_band: Option<CachedScrollBand>,
     /// Latest coalesced pointer move waiting to be flushed (collapses high-Hz mouse bursts).
     pending_pointer_move: Option<PointerEvent>,
     /// Coalesced wheel scroll delta waiting to be flushed before paint/interaction.
@@ -128,6 +135,14 @@ pub struct View<Rend: WindowRenderer> {
     // See https://github.com/rust-windowing/winit/issues/3406
     #[cfg(target_os = "ios")]
     pub ios_request_redraw: std::cell::Cell<bool>,
+}
+
+#[derive(Clone, Copy)]
+struct CachedScrollBand {
+    width: u32,
+    height: u32,
+    scale_bits: u64,
+    band: Option<(u32, u32)>,
 }
 
 pub(crate) fn format_window_title(title: &str) -> String {
@@ -227,6 +242,7 @@ where
             next_animation_frame: None,
             next_frame_needs_resolve: false,
             last_viewport_scroll: (f64::NAN, f64::NAN),
+            cached_scroll_band: None,
             pending_pointer_move: None,
             pending_wheel: None,
             had_input_since_tasks: false,
@@ -275,6 +291,8 @@ where
         let formatted = format_window_title(title.as_deref().map(str::trim).unwrap_or_default());
         self.window.set_title(&formatted);
 
+        self.last_viewport_scroll = (f64::NAN, f64::NAN);
+        self.cached_scroll_band = None;
         self.poll();
         self.request_redraw();
 
@@ -378,11 +396,13 @@ where
         // Resolve dom
         inner.resolve(animation_time);
 
-        // Resume renderer
+        // Resume renderer (include physical safe-area insets to match `with_viewport` and `Resized`)
         let (width, height) = inner.viewport().window_size;
         let scale = inner.viewport().scale_f64();
+        let full_w = width + self.safe_area_insets.left + self.safe_area_insets.right;
+        let full_h = height + self.safe_area_insets.top + self.safe_area_insets.bottom;
         self.renderer
-            .resume(Arc::new(self.window.clone()), width, height);
+            .resume(Arc::new(self.window.clone()), full_w, full_h);
         if !self.renderer.is_active() {
             crate::log_line("[shell] Renderer failed to resume");
             return;
@@ -492,16 +512,20 @@ where
         }
         self.in_redraw.store(true, Ordering::Release);
         let _redraw_guard = RedrawGuard(self.in_redraw.clone());
+        let pre_input_paint_req = self.needs_paint.swap(false, Ordering::AcqRel);
+        let had_pointer_move = self.pending_pointer_move.is_some();
+        let had_wheel_input = self.pending_wheel.is_some();
         self.flush_pending_input();
         #[cfg(target_os = "ios")]
         self.ios_request_redraw.set(false);
         let animation_time = self.current_animation_time();
         let is_visible = self.is_visible;
 
-        // Capture any external paint requests (wheel scroll, `<video>` frames, resize)
-        // BEFORE `animation_frame()` runs so we can tell a pure `<canvas>` animation tick
-        // apart from scroll/video repaints.
-        let external_paint_req = self.needs_paint.swap(false, Ordering::AcqRel);
+        // Capture any paint requests raised during input flush (wheel scroll,
+        // pointer hover/active repaint) or prior to input (video frames, resize).
+        let input_paint_req = self.needs_paint.swap(false, Ordering::AcqRel);
+        let external_paint_req = pre_input_paint_req || input_paint_req;
+        let non_scroll_paint_req = pre_input_paint_req || (input_paint_req && !had_wheel_input);
 
         // A page drawing frame by frame (a WebGL canvas) gets its next frame
         // when one is due, about every 16ms, whatever else asked for this
@@ -527,6 +551,7 @@ where
         let mut stepped_scroll = false;
         if need_resolve {
             inner.resolve(animation_time);
+            self.cached_scroll_band = None;
         } else {
             stepped_scroll = inner.step_scroll_animation();
         }
@@ -598,9 +623,77 @@ where
                 }
                 self.last_viewport_scroll = scroll_pair;
             } else {
-                self.renderer.render(|scene| {
-                    paint_scene(scene, &inner, scale, width, height, insets.left, insets.top)
-                });
+                let mut scroll_blitted = false;
+                let pure_vertical_scroll = !non_scroll_paint_req
+                    && !had_pointer_move
+                    && !anim_paint_req
+                    && !need_resolve
+                    && dirty_canvases.is_empty()
+                    && self.last_viewport_scroll.0.is_finite()
+                    && self.last_viewport_scroll.1.is_finite()
+                    && (scroll_pair.0 - self.last_viewport_scroll.0).abs() < 1e-6
+                    && (scroll_pair.1 - self.last_viewport_scroll.1).abs() > 1e-6;
+                if pure_vertical_scroll {
+                    let prev_y_px = self.last_viewport_scroll.1 * scale;
+                    let cur_y_px = scroll_pair.1 * scale;
+                    // Only shift cached pixels on integer device-pixel scroll positions
+                    // so subpixel glyph hinting never accumulates drift.
+                    if (prev_y_px - prev_y_px.round()).abs() < 0.02
+                        && (cur_y_px - cur_y_px.round()).abs() < 0.02
+                    {
+                        let dy_px = (cur_y_px.round() - prev_y_px.round()) as i32;
+                        let scale_bits = scale.to_bits();
+                        let band = match self.cached_scroll_band {
+                            Some(c)
+                                if c.width == width
+                                    && c.height == height
+                                    && c.scale_bits == scale_bits =>
+                            {
+                                c.band
+                            }
+                            _ => {
+                                let computed = compute_scroll_blit_band(
+                                    &inner,
+                                    scale,
+                                    width,
+                                    height,
+                                    insets.left,
+                                    insets.top,
+                                );
+                                self.cached_scroll_band = Some(CachedScrollBand {
+                                    width,
+                                    height,
+                                    scale_bits,
+                                    band: computed,
+                                });
+                                computed
+                            }
+                        };
+                        if let Some((band_top, band_bot)) = band {
+                            scroll_blitted = self.renderer.render_scroll_blit_y(
+                                band_top,
+                                band_bot,
+                                dy_px,
+                                |scene| {
+                                    paint_scene(
+                                        scene,
+                                        &inner,
+                                        scale,
+                                        width,
+                                        height,
+                                        insets.left,
+                                        insets.top,
+                                    )
+                                },
+                            );
+                        }
+                    }
+                }
+                if !scroll_blitted {
+                    self.renderer.render(|scene| {
+                        paint_scene(scene, &inner, scale, width, height, insets.left, insets.top)
+                    });
+                }
                 self.last_viewport_scroll = scroll_pair;
             }
         }
@@ -661,6 +754,8 @@ where
         drop(inner);
         if width > 0 && height > 0 {
             let insets = self.safe_area_insets;
+            self.cached_scroll_band = None;
+            self.last_viewport_scroll = (f64::NAN, f64::NAN);
             self.renderer.set_size(
                 width + insets.left + insets.right,
                 height + insets.top + insets.bottom,

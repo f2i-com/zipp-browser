@@ -387,6 +387,7 @@
       var rawList = node.__l && node.__l[ev.type];
       if (rawList) entries = entries.concat(rawList.slice());
       for (var j = 0; j < entries.length; j++) {
+        if (ev._immStopped) break;
         var ent = entries[j];
         if (ent.once && rawList) {
           var idx = rawList.indexOf(ent);
@@ -668,16 +669,16 @@
       else if (!canInject(val, s.keyPath)) throw err("DataError", "A generated key could not be inserted into the value.");
       else inject = true;
     }
-    var x = allIndexKeys(s, val);
     return request(tx, this, function () {
       var st = tx.db._db.stores[name], k = key;
       if (k === undefined) {
         if (st.gen > MAX_GEN) throw err("ConstraintError", "The key generator has reached its maximum.");
         k = st.gen++;
-        if (inject) { injectKey(tree, st.keyPath, k); x = allIndexKeys(st, C.back(tree)); }
+        if (inject) injectKey(tree, st.keyPath, k);
       } else if (st.autoIncrement && typeof k === "number" && k >= st.gen) {
         st.gen = Math.min(Math.floor(k) + 1, MAX_GEN + 1);
       }
+      var x = allIndexKeys(st, C.back(tree));
       var at = seek(st.recs, k), found = at < st.recs.length && cmp(st.recs[at].k, k) === 0;
       if (found && noOverwrite) throw err("ConstraintError", "Key already exists in the object store.");
       for (var n in st.indexes) {
@@ -849,7 +850,6 @@
     var store = this._store();
     store._writable();
     if (!this._got) throw err("InvalidStateError", "The cursor is being iterated or has iterated past its end.");
-    if (!(this instanceof IDBCursorWithValue)) throw err("InvalidStateError", "The cursor is a key cursor.");
     return store.delete(this._p);
   };
   function IDBCursorWithValue(source, direction, range) {

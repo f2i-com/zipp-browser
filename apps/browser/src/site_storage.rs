@@ -83,11 +83,21 @@ fn ephemeral_key(doc: &url::Url, kind: &str, name: &str) -> Result<String, Strin
 fn origin_key(doc: &url::Url) -> Option<String> {
     let name = match doc.scheme() {
         scheme @ ("http" | "https") => {
-            let host: String = doc
-                .host_str()?
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
-                .collect();
+            let raw_host = doc.host_str()?;
+            // Distinct prefix for IPv6 literals (`[::1]`) so they can never collide
+            // with underscore-containing hostnames after filesystem sanitization.
+            let host: String = if raw_host.starts_with('[') && raw_host.ends_with(']') {
+                let inner: String = raw_host[1..raw_host.len() - 1]
+                    .chars()
+                    .map(|c| if c.is_ascii_hexdigit() { c } else { '-' })
+                    .collect();
+                format!("ipv6-{inner}")
+            } else {
+                raw_host
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
+                    .collect()
+            };
             format!("{scheme}_{host}_{}", doc.port_or_known_default()?)
         }
         "file" => crate::app_storage_name().unwrap_or_else(|| {
@@ -176,6 +186,9 @@ pub fn read(doc: &url::Url, kind: &str, name: &str) -> Result<Option<String>, St
     }
     let path = file_for(doc, kind, name)?;
     let s = saver();
+    if let Some(waiting) = lock(&s.pending).get(&path) {
+        return Ok(waiting.clone());
+    }
     let _disk = lock(&s.disk);
     if let Some(waiting) = lock(&s.pending).get(&path) {
         return Ok(waiting.clone());
@@ -186,7 +199,7 @@ pub fn read(doc: &url::Url, kind: &str, name: &str) -> Result<Option<String>, St
 /// Keep `data` under `name`, or with `None` remove it.
 pub fn write(doc: &url::Url, kind: &str, name: &str, data: Option<String>) -> Result<(), String> {
     if let Some(ref v) = data
-        && v.len() > MAX_ORIGIN_BYTES
+        && name.len().saturating_add(v.len()) > MAX_ORIGIN_BYTES
     {
         return Err("QuotaExceededError: storage quota exceeded".into());
     }
@@ -200,9 +213,13 @@ pub fn write(doc: &url::Url, kind: &str, name: &str, data: Option<String>) -> Re
                 let current: usize = store
                     .iter()
                     .filter(|(k, _)| k.starts_with(&prefix) && *k != &key)
-                    .map(|(_, val)| val.len())
+                    .map(|(k, val)| k.len().saturating_sub(prefix.len()).saturating_add(val.len()))
                     .sum();
-                if current.saturating_add(v.len()) > MAX_ORIGIN_BYTES {
+                if current
+                    .saturating_add(name.len())
+                    .saturating_add(v.len())
+                    > MAX_ORIGIN_BYTES
+                {
                     return Err("QuotaExceededError: storage quota exceeded".into());
                 }
                 store.insert(key, v);
@@ -223,9 +240,13 @@ pub fn write(doc: &url::Url, kind: &str, name: &str, data: Option<String>) -> Re
                 let current: usize = store
                     .iter()
                     .filter(|(k, _)| k.starts_with(&prefix) && *k != &key)
-                    .map(|(_, val)| val.len())
+                    .map(|(k, val)| k.len().saturating_sub(prefix.len()).saturating_add(val.len()))
                     .sum();
-                if current.saturating_add(v.len()) > MAX_ORIGIN_BYTES {
+                if current
+                    .saturating_add(name.len())
+                    .saturating_add(v.len())
+                    > MAX_ORIGIN_BYTES
+                {
                     return Err("QuotaExceededError: storage quota exceeded".into());
                 }
                 store.insert(key, v);

@@ -129,9 +129,13 @@ impl BaseDocument {
             self.resolve_deferred_tasks();
         }
 
-        // Merge stylo into taffy (skip completely on no-op incremental resolves).
+        // Merge stylo into taffy and rebuild stacking contexts only when layout,
+        // stacking-context membership, or background/mask URLs changed. Pure
+        // REPAINT updates (color, background-color, active transform/opacity
+        // ticks) skip the full-tree walk completely.
         #[cfg(feature = "incremental")]
-        let needs_flush = needs_layout || !accumulated_damage.is_empty();
+        let needs_flush = needs_layout
+            || accumulated_damage.intersects(RestyleDamage::REBUILD_STACKING_CONTEXT);
         #[cfg(not(feature = "incremental"))]
         let needs_flush = true;
 
@@ -306,15 +310,38 @@ impl BaseDocument {
             &mut self.focus_node_id,
             &mut self.active_node_id,
             &mut self.mousedown_node_id,
+            &mut self.pointer_lock_node_id,
         ] {
             if id.is_some_and(|node_id| !self.nodes.contains(node_id)) {
                 *id = None;
             }
         }
+        if self
+            .text_selection
+            .anchor
+            .node_or_parent
+            .is_some_and(|nid| !self.nodes.contains(nid))
+            || self
+                .text_selection
+                .focus
+                .node_or_parent
+                .is_some_and(|nid| !self.nodes.contains(nid))
+        {
+            self.text_selection.clear();
+        }
 
         fn resolve_layout_children_recursive(doc: &mut BaseDocument, node_id: usize) {
-            let mut damage = doc.nodes[node_id].damage().unwrap_or(ALL_DAMAGE);
-            let _flags = doc.nodes[node_id].flags;
+            let Some(node) = doc.nodes.get(node_id) else {
+                return;
+            };
+            // Skip elements whose Stylo data was cleared (e.g. inside a newly
+            // `display: none` ancestor) so stale adopted out-of-flow references
+            // never attempt layout construction without ComputedValues.
+            if node.is_element() && node.primary_styles().is_none() {
+                return;
+            }
+            let mut damage = node.damage().unwrap_or(ALL_DAMAGE);
+            let _flags = node.flags;
 
             if NON_INCREMENTAL || damage.intersects(CONSTRUCT_FC | CONSTRUCT_BOX) {
                 // The last collection's anonymous wrappers are replaced by the
@@ -398,12 +425,25 @@ impl BaseDocument {
                 damage.remove(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
             } else if damage.contains(CONSTRUCT_DESCENDENT) {
                 let layout_children = doc.nodes[node_id].layout_children.borrow_mut().take();
-                if let Some(layout_children) = layout_children {
+                if let Some(mut layout_children) = layout_children {
                     // Recurse into previously computed layout children (skipping undamaged subtrees).
-                    for child_id in layout_children.iter().copied() {
+                    // Children (e.g. adopted out-of-flow pseudo-elements) may be freed during
+                    // recursion into a sibling subtree; prune any freed or newly unstyled keys.
+                    let snapshot = layout_children.clone();
+                    for child_id in snapshot {
+                        if !doc.nodes.contains(child_id) {
+                            continue;
+                        }
                         resolve_layout_children_recursive(doc, child_id);
-                        doc.nodes[child_id].layout_parent.set(Some(node_id));
+                        if let Some(child) = doc.nodes.get(child_id) {
+                            child.layout_parent.set(Some(node_id));
+                        }
                     }
+                    layout_children.retain(|&cid| {
+                        doc.nodes.get(cid).is_some_and(|n| {
+                            !n.is_element() || n.primary_styles().is_some()
+                        })
+                    });
 
                     *doc.nodes[node_id].layout_children.borrow_mut() = Some(layout_children);
                 }
@@ -659,7 +699,9 @@ fn reparent_out_of_flow_children(
     node_id: usize,
     root_element_id: usize,
 ) -> (Vec<EscapingBox>, Vec<EscapingBox>) {
-    let node = &doc.nodes[node_id];
+    let Some(node) = doc.nodes.get(node_id) else {
+        return (Vec::new(), Vec::new());
+    };
     let is_root = node.parent.is_none() || node.id == root_element_id;
 
     let (creates_fixed_cb, is_positioned) = node

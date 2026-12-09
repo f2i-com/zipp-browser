@@ -430,14 +430,7 @@ impl ElementCx<'_> {
             && c[0] > 0.0
             && c[3] > 0.0
         {
-            let vp_x0 = self.context.initial_x * self.scale;
-            let vp_y0 = self.context.initial_y * self.scale;
-            let (mut vx0, mut vy0, mut vx1, mut vy1) = (
-                vp_x0,
-                vp_y0,
-                vp_x0 + self.context.width as f64,
-                vp_y0 + self.context.height as f64,
-            );
+            let (mut vx0, mut vy0, mut vx1, mut vy1) = self.context.vp_bounds;
             if let Some((cx0, cy0, cx1, cy1)) = scene.clip_bounds() {
                 vx0 = vx0.max(cx0);
                 vy0 = vy0.max(cy0);
@@ -880,14 +873,7 @@ impl ElementCx<'_> {
             && c[0] > 0.0
             && c[3] > 0.0
         {
-            let vp_x0 = self.context.initial_x * self.scale;
-            let vp_y0 = self.context.initial_y * self.scale;
-            let (mut vx0, mut vy0, mut vx1, mut vy1) = (
-                vp_x0,
-                vp_y0,
-                vp_x0 + self.context.width as f64,
-                vp_y0 + self.context.height as f64,
-            );
+            let (mut vx0, mut vy0, mut vx1, mut vy1) = self.context.vp_bounds;
             if let Some((cx0, cy0, cx1, cy1)) = scene.clip_bounds() {
                 vx0 = vx0.max(cx0);
                 vy0 = vy0.max(cy0);

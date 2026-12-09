@@ -116,11 +116,12 @@ fn run_pipeline(source: &str, cfg: Config) -> Option<String> {
     } else {
         base
     };
-    // Work around `zipp-vm v0.0.44`'s `keyed_memo_slot` panic when `k in classInstance`
-    // populates `KSM_CLASS_PRESENT`/`KSM_CLASS_ABSENT` in `keyed_slot_memo` and a
-    // subsequent `o[k] = v` reads `slot` (which holds `version_of(cidx)`) as an index.
+    // Work around `zipp-vm` quirks in a single post-structural pass:
+    // 1. `k in o` -> `__zippIn(k, o)` (avoids `keyed_memo_slot` class-version panic).
+    // 2. `lhs.__proto__ = rhs` -> `__zippSetProto(lhs, rhs)` (preserves RegExp
+    //    prototype-chain getters while allowing nested transforms inside lhs/rhs).
     let cur = structural.as_deref().unwrap_or(source);
-    rewrite_in_operators(cur).or(structural)
+    rewrite_vm_compat(cur).or(structural)
 }
 
 fn is_ident_byte(b: u8) -> bool {
@@ -185,13 +186,86 @@ fn find_in_token(source: &str, left_end: usize, right_start: usize) -> Option<(u
     None
 }
 
-struct InRewriteVisitor<'a> {
+/// Locate the `.` token immediately preceding `prop_start` (skipping whitespace and comments)
+/// and the end of the `=` token immediately following `prop_end`.
+fn find_proto_assign_tokens(source: &str, obj_end: usize, prop_start: usize, prop_end: usize, rhs_start: usize) -> Option<(u32, u32)> {
+    let bytes = source.as_bytes();
+    // Walk backwards from `prop_start` down to `obj_end` to find `.` (skipping whitespace/comments).
+    let mut dot = prop_start.min(bytes.len());
+    let floor = obj_end.min(dot);
+    while dot > floor {
+        let b = bytes[dot - 1];
+        if b.is_ascii_whitespace() {
+            dot -= 1;
+            continue;
+        }
+        if dot >= floor + 2 && bytes[dot - 2] == b'*' && b == b'/' {
+            // Skip block comment backwards.
+            dot -= 2;
+            while dot >= floor + 2 && !(bytes[dot - 2] == b'/' && bytes[dot - 1] == b'*') {
+                dot -= 1;
+            }
+            if dot >= floor + 2 {
+                dot -= 2;
+                continue;
+            }
+            return None;
+        }
+        if b == b'.' {
+            dot -= 1;
+            break;
+        }
+        return None;
+    }
+    if bytes.get(dot) != Some(&b'.') {
+        return None;
+    }
+    // Walk forwards from `prop_end` to `rhs_start` to find `=`.
+    let limit = rhs_start.min(bytes.len());
+    let mut i = prop_end.min(limit);
+    while i < limit {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < limit {
+            if bytes[i + 1] == b'/' {
+                i += 2;
+                while i < limit && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes[i + 1] == b'*' {
+                i += 2;
+                while i + 1 < limit && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(limit);
+                continue;
+            }
+        }
+        if b == b'=' {
+            let mut after = i + 1;
+            while after < limit && bytes[after].is_ascii_whitespace() {
+                after += 1;
+            }
+            return Some((dot as u32, after as u32));
+        }
+        return None;
+    }
+    None
+}
+
+struct VmCompatRewriteVisitor<'a> {
     source: &'a str,
     edits: Vec<Edit>,
 }
 
-impl<'a> Visit<'a> for InRewriteVisitor<'a> {
+impl<'a> Visit<'a> for VmCompatRewriteVisitor<'a> {
     fn visit_binary_expression(&mut self, expr: &ox::BinaryExpression<'a>) {
+        let mut close_at = None;
         if expr.operator == ox::BinaryOperator::In
             && let Some((in_start, in_end)) = find_in_token(
                 self.source,
@@ -209,18 +283,60 @@ impl<'a> Visit<'a> for InRewriteVisitor<'a> {
                 end: in_end,
                 text: ",".to_string(),
             });
+            close_at = Some(expr.span.end);
+        }
+        oxc_ast_visit::walk::walk_binary_expression(self, expr);
+        if let Some(end) = close_at {
             self.edits.push(Edit {
-                start: expr.span.end,
-                end: expr.span.end,
+                start: end,
+                end,
                 text: ")".to_string(),
             });
         }
-        oxc_ast_visit::walk::walk_binary_expression(self, expr);
+    }
+
+    fn visit_assignment_expression(&mut self, it: &ox::AssignmentExpression<'a>) {
+        // Route `lhs.__proto__ = rhs` through `__zippSetProto` (skipping `super.__proto__`)
+        // while still walking `lhs` and `rhs` so nested `in` / `.__proto__ =` expressions work.
+        let mut close_at = None;
+        if matches!(it.operator, ox::AssignmentOperator::Assign)
+            && let ox::AssignmentTarget::StaticMemberExpression(mem) = &it.left
+            && mem.property.name == "__proto__"
+            && !matches!(mem.object, ox::Expression::Super(_))
+            && let Some((dot_pos, eq_end)) = find_proto_assign_tokens(
+                self.source,
+                mem.object.span().end as usize,
+                mem.property.span().start as usize,
+                mem.property.span().end as usize,
+                it.right.span().start as usize,
+            )
+        {
+            let span = it.span();
+            self.edits.push(Edit {
+                start: span.start,
+                end: span.start,
+                text: "(__zippSetProto((".to_string(),
+            });
+            self.edits.push(Edit {
+                start: dot_pos,
+                end: eq_end,
+                text: "),(".to_string(),
+            });
+            close_at = Some(span.end);
+        }
+        oxc_ast_visit::walk::walk_assignment_expression(self, it);
+        if let Some(end) = close_at {
+            self.edits.push(Edit {
+                start: end,
+                end,
+                text: ")))".to_string(),
+            });
+        }
     }
 }
 
-fn rewrite_in_operators(source: &str) -> Option<String> {
-    if !contains_in_keyword(source) {
+fn rewrite_vm_compat(source: &str) -> Option<String> {
+    if !contains_in_keyword(source) && !source.contains(".__proto__") {
         return None;
     }
     let allocator = Allocator::default();
@@ -228,7 +344,7 @@ fn rewrite_in_operators(source: &str) -> Option<String> {
     if !ret.errors.is_empty() {
         return None;
     }
-    let mut visitor = InRewriteVisitor {
+    let mut visitor = VmCompatRewriteVisitor {
         source,
         edits: Vec::new(),
     };
@@ -236,9 +352,10 @@ fn rewrite_in_operators(source: &str) -> Option<String> {
     if visitor.edits.is_empty() {
         return None;
     }
-    // Sort by `(start, end)` ascending so a zero-width `)` closing an inner `in`
-    // at byte `p..p` is emitted BEFORE an immediately-adjacent outer `in` token
-    // replacement at `p..p+2` (e.g. `"a"in"b"in c`).
+    // Stable sort by `(start, end)` ascending:
+    // - zero-width opening edits pushed pre-order stay outer-before-inner at equal `start`
+    // - zero-width closing edits pushed post-order stay inner-before-outer at equal `end`
+    // - a zero-width closing edit at `p..p` runs BEFORE an adjacent operator edit at `p..p+k`
     let mut edits = visitor.edits;
     edits.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| a.end.cmp(&b.end)));
     let extra: usize = edits.iter().map(|e| e.text.len()).sum();
@@ -700,31 +817,6 @@ impl<'a> Visit<'a> for OptVisitor<'a, '_> {
         oxc_ast_visit::walk::walk_try_statement(self, it);
     }
 
-    fn visit_assignment_expression(&mut self, it: &ox::AssignmentExpression<'a>) {
-        // Route `lhs.__proto__ = rhs` through `__zippSetProto` so RegExp
-        // prototype-chain subclassing (e.g. XRegExp in YouTube's Kevlar bundle)
-        // preserves `source`/`flags`/flag getters in `zipp-vm`.
-        if matches!(it.operator, ox::AssignmentOperator::Assign)
-            && let ox::AssignmentTarget::StaticMemberExpression(mem) = &it.left
-            && mem.property.name == "__proto__"
-        {
-            let span = it.span();
-            let obj_span = mem.object.span();
-            let rhs_span = it.right.span();
-            let obj_txt = &self.source[obj_span.start as usize..obj_span.end as usize];
-            let rhs_txt = &self.source[rhs_span.start as usize..rhs_span.end as usize];
-            if !obj_txt.contains(".__proto__") && !rhs_txt.contains(".__proto__") {
-                self.edits.push(Edit {
-                    start: span.start,
-                    end: span.end,
-                    text: format!("(__zippSetProto(({obj_txt}),({rhs_txt})))"),
-                });
-                return;
-            }
-        }
-        oxc_ast_visit::walk::walk_assignment_expression(self, it);
-    }
-
     fn visit_expression_statement(&mut self, it: &ox::ExpressionStatement<'a>) {
         // Hoist Three.js `StructuredUniform.setValue`: `u.setValue(gl, value[u.id], textures)`.
         if let ox::Expression::CallExpression(call) = &it.expression
@@ -962,12 +1054,24 @@ fn write_json_object(obj: &ox::ObjectExpression<'_>, out: &mut String) -> bool {
         let key_owned: String;
         let key: &str = match &prop.key {
             ox::PropertyKey::StaticIdentifier(id) => id.name.as_str(),
-            ox::PropertyKey::StringLiteral(s) => s.value.as_str(),
+            ox::PropertyKey::StringLiteral(s) => {
+                if s.lone_surrogates {
+                    return false;
+                }
+                s.value.as_str()
+            }
             ox::PropertyKey::NumericLiteral(n) if n.value.is_finite() => {
-                if n.value.fract() == 0.0 && n.value >= 0.0 && n.value <= 9_007_199_254_740_991.0 {
-                    key_owned = format!("{}", n.value as u64);
+                let v = n.value;
+                if v == 0.0 {
+                    key_owned = "0".to_string();
+                } else if v.fract() == 0.0 && v > 0.0 && v <= 9_007_199_254_740_991.0 {
+                    key_owned = format!("{}", v as u64);
                 } else {
-                    key_owned = n.value.to_string();
+                    let abs = v.abs();
+                    if !(1e-6..1e21).contains(&abs) {
+                        return false;
+                    }
+                    key_owned = v.to_string();
                 }
                 &key_owned
             }

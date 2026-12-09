@@ -834,6 +834,11 @@ impl SoftnMobileEngine {
         host_info: HostDeviceInfo,
     ) -> Result<Self, String> {
         canvas::forget_shown();
+        canvas2d::clear_all();
+        #[cfg(target_os = "android")]
+        crate::webgl::reset_all();
+        let width = width.clamp(1, 8192);
+        let height = height.clamp(1, 8192);
         let bundle = Arc::new(SoftnBundle::from_zip_bytes(bundle_bytes)?);
         let app_data_dir = data_root.join(&bundle.app_id);
         let _ = std::fs::create_dir_all(&app_data_dir);
@@ -993,9 +998,18 @@ impl SoftnMobileEngine {
         }
     }
 
+    /// Byte length of the RGBA8888 framebuffer (`width * height * 4`), checked against overflow.
+    pub fn rgba_byte_len(&self) -> Option<usize> {
+        (self.width as usize)
+            .checked_mul(self.height as usize)?
+            .checked_mul(4)
+    }
+
     /// Paint the laid-out DOM into RGBA8888 pixel bytes (`width * height * 4` bytes).
     pub fn render_rgba(&mut self, out_rgba: &mut [u8]) -> bool {
-        let expected = (self.width as usize) * (self.height as usize) * 4;
+        let Some(expected) = self.rgba_byte_len() else {
+            return false;
+        };
         if out_rgba.len() < expected {
             #[cfg(target_os = "android")]
             log::error!(
@@ -1030,8 +1044,16 @@ impl SoftnMobileEngine {
             self.full_repaint = false;
             self.dirty_canvas_nodes.clear();
         } else if !self.dirty_canvas_nodes.is_empty() {
-            match self.compute_canvas_damage_rect() {
-                CanvasDamage::Full => {
+            match zipp_renderer::compute_canvas_damage(
+                self.doc.as_ref(),
+                &self.dirty_canvas_nodes,
+                self.scale as f64,
+                self.width,
+                self.height,
+                0,
+                0,
+            ) {
+                zipp_renderer::CanvasDamage::Full => {
                     self.painter.reset();
                     zipp_renderer::paint_scene(
                         &mut self.painter,
@@ -1043,7 +1065,7 @@ impl SoftnMobileEngine {
                         0,
                     );
                 }
-                CanvasDamage::OpaqueRect(x0, y0, x1, y1) => {
+                zipp_renderer::CanvasDamage::OpaqueRect(x0, y0, x1, y1) => {
                     self.painter.reset_damage_preserve(x0, y0, x1, y1);
                     zipp_renderer::paint_scene_from_nodes(
                         &mut self.painter,
@@ -1056,7 +1078,7 @@ impl SoftnMobileEngine {
                         &self.dirty_canvas_nodes,
                     );
                 }
-                CanvasDamage::Rect(x0, y0, x1, y1) => {
+                zipp_renderer::CanvasDamage::Rect(x0, y0, x1, y1) => {
                     self.painter.reset_damage(x0, y0, x1, y1);
                     zipp_renderer::paint_scene(
                         &mut self.painter,
@@ -1068,7 +1090,7 @@ impl SoftnMobileEngine {
                         0,
                     );
                 }
-                CanvasDamage::Offscreen => {
+                zipp_renderer::CanvasDamage::Offscreen => {
                     // All updated canvases are currently scrolled out of the viewport;
                     // the cached framebuffer is already bit-for-bit up to date.
                 }
@@ -1090,80 +1112,6 @@ impl SoftnMobileEngine {
                 self.height
             );
             false
-        }
-    }
-
-    fn compute_canvas_damage_rect(&self) -> CanvasDamage {
-        let doc = self.doc.as_ref();
-        let scale = self.scale as f64;
-        let fw = self.width as f64;
-        let fh = self.height as f64;
-        let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-
-        let mut all_opaque = true;
-        for &node_id in &self.dirty_canvas_nodes {
-            let Some(node) = doc.get_node(node_id) else {
-                continue;
-            };
-            // Fall back to a full repaint if the canvas or any ancestor has a CSS transform,
-            // opacity group, or filter blur so compositing stays 100% exact.
-            let mut cur = Some(node_id);
-            while let Some(cid) = cur {
-                if let Some(n) = doc.get_node(cid) {
-                    if let Some(st) = n.primary_styles() {
-                        if !st.get_box().transform.0.is_empty()
-                            || st.get_effects().opacity < 1.0
-                            || !st.get_effects().filter.0.is_empty()
-                        {
-                            return CanvasDamage::Full;
-                        }
-                    }
-                    cur = n.parent;
-                } else {
-                    break;
-                }
-            }
-            if all_opaque {
-                let is_opaque = node
-                    .element_data()
-                    .and_then(|e| e.raster_image_data())
-                    .map(|img| {
-                        let bytes: &[u8] = img.data.as_ref();
-                        !bytes.is_empty()
-                            && bytes.chunks_exact(4).step_by(64).all(|px| px[3] == 255)
-                    })
-                    .unwrap_or(false);
-                if !is_opaque {
-                    all_opaque = false;
-                }
-            }
-            let at = node.absolute_position(0.0, 0.0);
-            let lx = (at.x + node.scroll_offset.x as f32) as f64 - self.scroll_x;
-            let ly = (at.y + node.scroll_offset.y as f32) as f64 - self.scroll_y;
-            let lw = node.final_layout.size.width as f64;
-            let lh = node.final_layout.size.height as f64;
-            if lw <= 0.0 || lh <= 0.0 {
-                continue;
-            }
-            x0 = x0.min(lx * scale - 2.0);
-            y0 = y0.min(ly * scale - 2.0);
-            x1 = x1.max((lx + lw) * scale + 2.0);
-            y1 = y1.max((ly + lh) * scale + 2.0);
-        }
-
-        if !x0.is_finite() {
-            return CanvasDamage::Offscreen;
-        }
-        let cx0 = x0.clamp(0.0, fw);
-        let cy0 = y0.clamp(0.0, fh);
-        let cx1 = x1.clamp(0.0, fw);
-        let cy1 = y1.clamp(0.0, fh);
-        if cx1 <= cx0 || cy1 <= cy0 {
-            CanvasDamage::Offscreen
-        } else if all_opaque && self.dirty_canvas_nodes.len() == 1 {
-            CanvasDamage::OpaqueRect(cx0, cy0, cx1, cy1)
-        } else {
-            CanvasDamage::Rect(cx0, cy0, cx1, cy1)
         }
     }
 
@@ -1981,13 +1929,6 @@ impl SoftnMobileEngine {
     }
 }
 
-enum CanvasDamage {
-    Full,
-    OpaqueRect(f64, f64, f64, f64),
-    Rect(f64, f64, f64, f64),
-    Offscreen,
-}
-
 fn show_canvas_frames(
     doc: &mut BaseDocument,
     flid_to_dom: &HashMap<u32, usize>,
@@ -1998,12 +1939,19 @@ fn show_canvas_frames(
         return Vec::new();
     }
     let mut updated = Vec::new();
-    for (flid, (width, height, rgba)) in frames {
+    for (flid, shown) in frames {
         let Some(&node_id) = flid_to_dom.get(&flid) else {
             continue;
         };
         if let Some(element) = doc.get_node_mut(node_id).and_then(|n| n.element_data_mut()) {
-            let image = RasterImageData::new(width, height, rgba);
+            let image = RasterImageData::from_blob(
+                shown.width,
+                shown.height,
+                Blob::new(shown.rgba),
+                shown.is_opaque,
+                shown.is_premultiplied,
+                shown.flip_y,
+            );
             element.special_data =
                 SpecialElementData::Image(Box::new(ImageData::Raster(image)));
             updated.push(node_id);
@@ -3398,7 +3346,10 @@ fn collect_head_css(raw_html: &str, bundle: &SoftnBundle) -> String {
 
     // 2. Inline <style>...</style> blocks
     let mut spos = 0usize;
-    while let Some(rel_idx) = lower[spos..].find("<style") {
+    while spos < raw_html.len() {
+        let Some(rel_idx) = lower[spos..].find("<style") else {
+            break;
+        };
         let abs = spos + rel_idx;
         let Some(open_end) = raw_html[abs..].find('>') else {
             break;
@@ -3407,9 +3358,13 @@ fn collect_head_css(raw_html: &str, bundle: &SoftnBundle) -> String {
         let Some(close_rel) = lower[content_start..].find("</style") else {
             break;
         };
-        css.push_str(&raw_html[content_start..content_start + close_rel]);
+        let close_start = content_start + close_rel;
+        css.push_str(&raw_html[content_start..close_start]);
         css.push('\n');
-        spos = content_start + close_rel + 8;
+        spos = lower[close_start..]
+            .find('>')
+            .map(|g| close_start + g + 1)
+            .unwrap_or(raw_html.len());
     }
 
     css
@@ -3514,11 +3469,18 @@ fn strip_script_tags(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
     let lower = html.to_ascii_lowercase();
     let mut pos = 0usize;
-    while let Some(idx) = lower[pos..].find("<script") {
+    while pos < html.len() {
+        let Some(idx) = lower[pos..].find("<script") else {
+            break;
+        };
         let abs = pos + idx;
         out.push_str(&html[pos..abs]);
-        if let Some(close) = lower[abs..].find("</script>") {
-            pos = abs + close + 9;
+        if let Some(close) = lower[abs..].find("</script") {
+            let close_start = abs + close;
+            pos = lower[close_start..]
+                .find('>')
+                .map(|g| close_start + g + 1)
+                .unwrap_or(html.len());
         } else {
             pos = html.len();
             break;
@@ -3537,7 +3499,10 @@ fn extract_scripts(raw_html: &str, bundle: &SoftnBundle) -> (Vec<String>, Vec<(S
     let mut pos = 0usize;
     let mut inline_seq = 0usize;
 
-    while let Some(rel_idx) = lower[pos..].find("<script") {
+    while pos < raw_html.len() {
+        let Some(rel_idx) = lower[pos..].find("<script") else {
+            break;
+        };
         let abs = pos + rel_idx;
         let Some(open_end) = raw_html[abs..].find('>') else {
             break;
@@ -3593,7 +3558,11 @@ fn extract_scripts(raw_html: &str, bundle: &SoftnBundle) -> (Vec<String>, Vec<(S
         }
 
         if let Some(cr) = close_rel {
-            pos = body_start + cr + 9;
+            let close_start = body_start + cr;
+            pos = lower[close_start..]
+                .find('>')
+                .map(|g| close_start + g + 1)
+                .unwrap_or(raw_html.len());
         } else {
             pos = body_start;
         }

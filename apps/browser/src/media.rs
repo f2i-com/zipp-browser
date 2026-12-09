@@ -521,12 +521,13 @@ fn open_source_reader(source: &MediaSource) -> windows::core::Result<IMFSourceRe
     Err(windows::core::Error::new(MF_E_UNSUPPORTED_FORMAT, "unsupported media URL scheme"))
 }
 
-/// Decode one RGB32 video frame from `reader`, returning `(timestamp_sec, rgba_image)`.
+/// Decode one RGB32 video frame from `reader`, returning `(timestamp_sec, rgba_image)`
+/// and updating `(width, height, stride)` if Media Foundation signals a media-type change.
 fn read_source_reader_frame(
     reader: &IMFSourceReader,
-    width: u32,
-    height: u32,
-    stride: i32,
+    width: &mut u32,
+    height: &mut u32,
+    stride: &mut i32,
 ) -> windows::core::Result<Option<(f64, RasterImageData)>> {
     let stream_idx = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
     loop {
@@ -543,6 +544,20 @@ fn read_source_reader_frame(
                 Some(&mut sample),
             )?;
         }
+        if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32) != 0
+            && let Ok(cur_type) = unsafe { reader.GetCurrentMediaType(stream_idx) }
+            && let Ok(packed_size) = unsafe { cur_type.GetUINT64(&MF_MT_FRAME_SIZE) }
+        {
+            let nw = (packed_size >> 32) as u32;
+            let nh = (packed_size & 0xFFFF_FFFF) as u32;
+            if nw > 0 && nh > 0 && nw <= MAX_VIDEO_DIMENSION && nh <= MAX_VIDEO_DIMENSION {
+                *width = nw;
+                *height = nh;
+                *stride = unsafe { cur_type.GetUINT32(&MF_MT_DEFAULT_STRIDE) }
+                    .map(|u| u as i32)
+                    .unwrap_or((nw * 4) as i32);
+            }
+        }
         if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
             return Ok(None);
         }
@@ -554,20 +569,20 @@ fn read_source_reader_frame(
         let mut cur_len = 0u32;
         unsafe { buffer.Lock(&mut ptr, None, Some(&mut cur_len))? };
 
-        let w = width as usize;
-        let h = height as usize;
+        let w = *width as usize;
+        let h = *height as usize;
         let row_bytes = w * 4;
         let abs_stride = (stride.unsigned_abs() as usize).max(row_bytes);
         let available = cur_len as usize;
         let mut rgba = vec![0u8; w * h * 4];
         if !ptr.is_null() && available >= row_bytes {
             let src_all = unsafe { std::slice::from_raw_parts(ptr as *const u8, available) };
-            let bottom_up = stride < 0;
+            let bottom_up = *stride < 0;
             for y in 0..h {
                 let src_y = if bottom_up { h - 1 - y } else { y };
                 let src_off = src_y.saturating_mul(abs_stride);
                 if src_off + row_bytes > available {
-                    break;
+                    continue;
                 }
                 let src = &src_all[src_off..src_off + row_bytes];
                 let dst = &mut rgba[y * row_bytes..(y + 1) * row_bytes];
@@ -581,7 +596,7 @@ fn read_source_reader_frame(
         }
         let _ = unsafe { buffer.Unlock() };
         let pts_sec = (ts_hns.max(0) as f64) / 10_000_000.0;
-        return Ok(Some((pts_sec, RasterImageData::new(width, height, Arc::new(rgba)))));
+        return Ok(Some((pts_sec, RasterImageData::new(*width, *height, Arc::new(rgba)))));
     }
 }
 
@@ -631,12 +646,12 @@ fn play_source_reader(
 
     let cur_type = unsafe { reader.GetCurrentMediaType(video_stream)? };
     let packed_size = unsafe { cur_type.GetUINT64(&MF_MT_FRAME_SIZE)? };
-    let width = (packed_size >> 32) as u32;
-    let height = (packed_size & 0xFFFF_FFFF) as u32;
+    let mut width = (packed_size >> 32) as u32;
+    let mut height = (packed_size & 0xFFFF_FFFF) as u32;
     if width == 0 || height == 0 || width > MAX_VIDEO_DIMENSION || height > MAX_VIDEO_DIMENSION {
         return Err(windows::core::Error::new(MF_E_UNSUPPORTED_FORMAT, "invalid video dimensions"));
     }
-    let stride = unsafe { cur_type.GetUINT32(&MF_MT_DEFAULT_STRIDE) }
+    let mut stride = unsafe { cur_type.GetUINT32(&MF_MT_DEFAULT_STRIDE) }
         .map(|u| u as i32)
         .unwrap_or((width * 4) as i32);
 
@@ -660,7 +675,7 @@ fn play_source_reader(
 
     // Decode Frame 0 immediately so both autoplaying and paused `<video controls>`
     // paint crisp decoded video pixels right away.
-    if let Ok(Some((pts, first_frame))) = read_source_reader_frame(&reader, width, height, stride) {
+    if let Ok(Some((pts, first_frame))) = read_source_reader_frame(&reader, &mut width, &mut height, &mut stride) {
         position = pts;
         *shared.frame.lock().unwrap_or_else(|e| e.into_inner()) = Some(first_frame);
     }
@@ -670,7 +685,8 @@ fn play_source_reader(
                    muted: bool,
                    volume: f64,
                    playback_rate: f64,
-                   position: f64| {
+                   position: f64,
+                   dims: (u32, u32)| {
         *shared.status.lock().unwrap_or_else(|e| e.into_inner()) = MediaStatus {
             paused,
             ended,
@@ -680,12 +696,12 @@ fn play_source_reader(
             ready_state: 4,
             position,
             duration,
-            video_size: Some((width, height)),
+            video_size: Some(dims),
             error: false,
         };
     };
 
-    publish(paused, ended, muted, volume, playback_rate, position);
+    publish(paused, ended, muted, volume, playback_rate, position, (width, height));
     shared.shell().request_redraw();
 
     let mut clock_origin = Instant::now();
@@ -722,7 +738,7 @@ fn play_source_reader(
                     let _ = unsafe { reader.SetCurrentPosition(&GUID::zeroed(), &pv) };
                     pending_frame = None;
                     ended = false;
-                    if let Ok(Some((pts, frame))) = read_source_reader_frame(&reader, width, height, stride) {
+                    if let Ok(Some((pts, frame))) = read_source_reader_frame(&reader, &mut width, &mut height, &mut stride) {
                         position = pts;
                         *shared.frame.lock().unwrap_or_else(|e| e.into_inner()) = Some(frame);
                     } else {
@@ -762,7 +778,7 @@ fn play_source_reader(
         if !paused && !ended {
             let media_now = clock_base_pts + clock_origin.elapsed().as_secs_f64() * playback_rate;
             if pending_frame.is_none() {
-                match read_source_reader_frame(&reader, width, height, stride) {
+                match read_source_reader_frame(&reader, &mut width, &mut height, &mut stride) {
                     Ok(Some(f)) => pending_frame = Some(f),
                     Ok(None) => {
                         if looping {
@@ -796,7 +812,7 @@ fn play_source_reader(
         }
 
         if new_frame || status_dirty {
-            publish(paused, ended, muted, volume, playback_rate, position);
+            publish(paused, ended, muted, volume, playback_rate, position, (width, height));
             shared.shell().request_paint();
         }
 

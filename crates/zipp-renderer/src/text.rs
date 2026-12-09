@@ -440,18 +440,28 @@ fn draw_decoration_segment(
             scene.stroke(&stroke, transform, brush, None, &line);
         }
         TextDecorationStyle::Wavy => {
+            const MAX_WAVES: usize = 4096;
             let amp = (size * 1.1).max(1.25);
             let half_period = (size * 2.4).max(3.0);
+            if !x.is_finite() || !y.is_finite() || !w.is_finite() || w <= 0.0 {
+                return;
+            }
+            let end_x = x + w;
             let mut path = BezPath::new();
             path.move_to((x, y));
             let mut cx = x;
             let mut dir = 1.0;
-            while cx < x + w {
-                let next_x = (cx + half_period).min(x + w);
+            let mut waves = 0usize;
+            while cx < end_x && waves < MAX_WAVES {
+                let next_x = (cx + half_period).min(end_x);
+                if next_x <= cx {
+                    break;
+                }
                 let mid_x = (cx + next_x) * 0.5;
                 path.quad_to((mid_x, y + amp * dir), (next_x, y));
                 cx = next_x;
                 dir = -dir;
+                waves += 1;
             }
             scene.stroke(&Stroke::new(size), transform, brush, None, &path);
         }

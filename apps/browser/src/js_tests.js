@@ -1519,6 +1519,97 @@ T("Cross-origin iframe contentWindow identity, load dispatch, and frame postMess
     return proxyOk && loaded && msgOk && detachedClosed;
 });
 
+T("Audit regression fixes: document.write, Range.deleteContents, TreeWalker REJECT, Response stream, clone Date(NaN), blank iframe isolation", function() {
+    // 1. document.write parses and inserts nodes using __parseHtmlNodes.
+    var dwBefore = document.body.children.length;
+    document.write('<div id="audit-dw"><em>written</em></div>');
+    var dwEl = document.getElementById("audit-dw");
+    var dwOk = dwEl !== null && dwEl.textContent === "written" && document.body.children.length > dwBefore;
+    if (dwEl) dwEl.remove();
+
+    // 2. Range.deleteContents removes nested cross-node ranges without `this` loss in walk().
+    var rHost = document.createElement("div");
+    rHost.innerHTML = "<p><span>Hello</span><b>Middle</b><i>World</i></p>";
+    document.body.appendChild(rHost);
+    var rng = document.createRange();
+    rng.setStart(rHost.firstChild.childNodes[0].firstChild, 2);
+    rng.setEnd(rHost.firstChild.childNodes[2].firstChild, 3);
+    rng.deleteContents();
+    var rangeOk = rHost.textContent === "Held" && rng.collapsed === true;
+    rHost.remove();
+
+    // 3. TreeWalker.nextNode skips multiple consecutive FILTER_REJECT siblings.
+    var twRoot = document.createElement("div");
+    twRoot.innerHTML = "<span class=\"rej\"><b>skip1</b></span><span class=\"rej\"><b>skip2</b></span><span class=\"ok\">hit</span>";
+    var tw = document.createTreeWalker(twRoot, NodeFilter.SHOW_ELEMENT, {
+        acceptNode: function (n) {
+            return n.className === "rej" ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
+        }
+    });
+    var twHit = tw.nextNode();
+    var twOk = twHit !== null && twHit.className === "ok" && tw.nextNode() === null;
+
+    // 4. Response(userReadableStream) marks bodyUsed=true when consumed via body.getReader().
+    var rs = new ReadableStream({
+        start: function (c) { c.enqueue(new Uint8Array([65, 66])); c.close(); }
+    });
+    var res = new Response(rs);
+    var beforeUsed = res.bodyUsed;
+    res.body.getReader();
+    var resStreamOk = beforeUsed === false && res.bodyUsed === true;
+
+    // 5. structuredClone preserves Date(NaN) and rolls back cleanly on DataCloneError.
+    var invalidDate = structuredClone(new Date(NaN));
+    var dateNanOk = (invalidDate instanceof Date) && isNaN(invalidDate.getTime());
+    var cloneThrew = false;
+    try { structuredClone({ buf: new Uint8Array(8192), bad: function () {} }); } catch (e) { cloneThrew = e && e.name === "DataCloneError"; }
+
+    // 6. Blank iframe contentWindow listeners are isolated from parent window.
+    var ifr = document.createElement("iframe");
+    document.body.appendChild(ifr);
+    var parentSaw = 0, childSaw = 0;
+    var pFn = function () { parentSaw++; };
+    window.addEventListener("audit-iso-ev", pFn);
+    ifr.contentWindow.addEventListener("audit-iso-ev", function () { childSaw++; });
+    ifr.contentWindow.dispatchEvent(new Event("audit-iso-ev"));
+    window.removeEventListener("audit-iso-ev", pFn);
+    ifr.remove();
+    var isoOk = childSaw === 1 && parentSaw === 0;
+
+    return dwOk && rangeOk && twOk && resStreamOk && dateNanOk && cloneThrew && isoOk;
+});
+
+A("Audit regression async: clearInterval in same tick and BroadcastChannel multi-receiver binary", async function() {
+    // 1. Timer A cancels interval B that became due in the exact same timer batch.
+    var intervalRan = 0;
+    var iv = 0;
+    var clearIvOk = await new Promise(function (resolve) {
+        setTimeout(function () { clearInterval(iv); }, 0);
+        iv = setInterval(function () { intervalRan++; }, 0);
+        setTimeout(function () { clearInterval(iv); resolve(intervalRan === 0); }, 20);
+    });
+
+    // 2. BroadcastChannel delivers large binary payload to multiple receivers cleanly.
+    var bcA = new BroadcastChannel("audit-bc");
+    var bcB = new BroadcastChannel("audit-bc");
+    var bcC = new BroadcastChannel("audit-bc");
+    var bcOk = await new Promise(function (resolve) {
+        var hits = 0;
+        var onMsg = function (e) {
+            if (e.data && e.data.byteLength === 5000 && e.data[4999] === 7) hits++;
+            if (hits === 2) resolve(true);
+        };
+        bcB.onmessage = onMsg;
+        bcC.onmessage = onMsg;
+        var big = new Uint8Array(5000); big[4999] = 7;
+        bcA.postMessage(big);
+        setTimeout(function () { resolve(hits === 2); }, 50);
+    });
+    bcA.close(); bcB.close(); bcC.close();
+
+    return clearIvOk && bcOk;
+});
+
 env.log("info", "");
 env.log("info", "=== JS TEST RESULTS: " + _p + "/" + (_p + _f) + " passed ===");
 if (_f > 0) { env.log("warn", _f + " failures:"); for (var i = 0; i < _e.length; i++) env.log("warn", "  " + _e[i]); }

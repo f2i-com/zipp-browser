@@ -211,6 +211,15 @@ struct Host {
     contexts: HashMap<(u64, u32), Context>,
 }
 
+impl Drop for Host {
+    fn drop(&mut self) {
+        let keys: Vec<(u64, u32)> = self.contexts.keys().copied().collect();
+        for key in keys {
+            self.delete(key);
+        }
+    }
+}
+
 /// One canvas's GL context and the WebGL objects in it, by the page's numbers.
 struct Context {
     raw: RawContext,
@@ -245,6 +254,10 @@ struct Context {
     /// Integer-indexed uniform locations (`1`-based IDs returned by `getUniformLocation`)
     /// so hot `uniform*` commands avoid per-call string hashing.
     uniform_locs: Vec<Option<glow::UniformLocation>>,
+    /// Deduplication map `(program, name) -> uniform_locs index` + free-list so repeated
+    /// `getUniformLocation` calls never leak unbounded slots.
+    uniform_loc_ids: HashMap<(u32, String), usize>,
+    uniform_loc_free: Vec<usize>,
     flip_y: bool,
     premultiply: bool,
     /// State the page set that resizing and reading back the canvas have to
@@ -339,66 +352,81 @@ impl Host {
         self.delete(key);
         unsafe {
             let raw = self.platform.create()?;
-            self.current = Some(key);
-            let platform = &self.platform;
-            let gl = glow::Context::from_loader_function(|name| platform.proc_address(name));
-            static FIRST: std::sync::Once = std::sync::Once::new();
-            FIRST.call_once(|| {
-                crate::blog!(
-                    "[WEBGL] {} / OpenGL {}",
-                    gl.get_parameter_string(glow::RENDERER),
-                    gl.get_parameter_string(glow::VERSION)
-                )
-            });
-            let fbo = gl.create_framebuffer()?;
-            let color = gl.create_renderbuffer()?;
-            let depth = gl.create_renderbuffer()?;
-            let resolve = if antialias { Some((gl.create_framebuffer()?, gl.create_renderbuffer()?)) } else { None };
-            let es = platform.es();
-            if !es {
-                for cap in [0x8861 /* POINT_SPRITE */, glow::PROGRAM_POINT_SIZE, glow::TEXTURE_CUBE_MAP_SEAMLESS, glow::FRAMEBUFFER_SRGB] {
-                    gl.enable(cap);
+            let init_res: Result<Context, String> = (|| {
+                let platform = &self.platform;
+                let gl = glow::Context::from_loader_function(|name| platform.proc_address(name));
+                static FIRST: std::sync::Once = std::sync::Once::new();
+                FIRST.call_once(|| {
+                    crate::blog!(
+                        "[WEBGL] {} / OpenGL {}",
+                        gl.get_parameter_string(glow::RENDERER),
+                        gl.get_parameter_string(glow::VERSION)
+                    )
+                });
+                let fbo = gl.create_framebuffer()?;
+                let color = gl.create_renderbuffer()?;
+                let depth = gl.create_renderbuffer()?;
+                let resolve = if antialias { Some((gl.create_framebuffer()?, gl.create_renderbuffer()?)) } else { None };
+                let es = platform.es();
+                if !es {
+                    for cap in [0x8861 /* POINT_SPRITE */, glow::PROGRAM_POINT_SIZE, glow::TEXTURE_CUBE_MAP_SEAMLESS, glow::FRAMEBUFFER_SRGB] {
+                        gl.enable(cap);
+                    }
+                    if version >= 2 {
+                        gl.enable(glow::PRIMITIVE_RESTART_FIXED_INDEX);
+                    }
                 }
-                if version >= 2 {
-                    gl.enable(glow::PRIMITIVE_RESTART_FIXED_INDEX);
+                let mut ctx = Context {
+                    raw,
+                    gl,
+                    es,
+                    flid,
+                    width: 0,
+                    height: 0,
+                    fbo,
+                    color,
+                    depth,
+                    samples: if antialias { 4 } else { 0 },
+                    resolve,
+                    opaque: !alpha,
+                    premultiplied_alpha,
+                    buffers: HashMap::new(),
+                    textures: HashMap::new(),
+                    shaders: HashMap::new(),
+                    programs: HashMap::new(),
+                    framebuffers: HashMap::new(),
+                    renderbuffers: HashMap::new(),
+                    vaos: HashMap::new(),
+                    samplers: HashMap::new(),
+                    queries: HashMap::new(),
+                    feedbacks: HashMap::new(),
+                    uniforms: HashMap::new(),
+                    uniform_locs: vec![None],
+                    uniform_loc_ids: HashMap::new(),
+                    uniform_loc_free: Vec::new(),
+                    flip_y: false,
+                    premultiply: false,
+                    state: PageState::new(fbo),
+                };
+                ctx.resize(width, height);
+                ctx.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+                ctx.gl.viewport(0, 0, ctx.width, ctx.height);
+                // Nothing the setup did is the page's error.
+                while ctx.gl.get_error() != glow::NO_ERROR {}
+                Ok(ctx)
+            })();
+            match init_res {
+                Ok(ctx) => {
+                    self.contexts.insert(key, ctx);
+                    self.current = Some(key);
+                }
+                Err(e) => {
+                    self.platform.make_current(None);
+                    self.platform.destroy(raw);
+                    self.current = None;
+                    return Err(e);
                 }
             }
-            let mut ctx = Context {
-                raw,
-                gl,
-                es,
-                flid,
-                width: 0,
-                height: 0,
-                fbo,
-                color,
-                depth,
-                samples: if antialias { 4 } else { 0 },
-                resolve,
-                opaque: !alpha,
-                premultiplied_alpha,
-                buffers: HashMap::new(),
-                textures: HashMap::new(),
-                shaders: HashMap::new(),
-                programs: HashMap::new(),
-                framebuffers: HashMap::new(),
-                renderbuffers: HashMap::new(),
-                vaos: HashMap::new(),
-                samplers: HashMap::new(),
-                queries: HashMap::new(),
-                feedbacks: HashMap::new(),
-                uniforms: HashMap::new(),
-                uniform_locs: vec![None],
-                flip_y: false,
-                premultiply: false,
-                state: PageState::new(fbo),
-            };
-            ctx.resize(width, height);
-            ctx.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
-            ctx.gl.viewport(0, 0, ctx.width, ctx.height);
-            // Nothing the setup did is the page's error.
-            while ctx.gl.get_error() != glow::NO_ERROR {}
-            self.contexts.insert(key, ctx);
         }
         Ok(())
     }
@@ -432,7 +460,11 @@ impl Host {
                 reply.error = Some("no such context".into());
                 return reply;
             }
-            let ctx = self.contexts.get_mut(&key).unwrap();
+            let Some(ctx) = self.contexts.get_mut(&key) else {
+                self.current = None;
+                reply.error = Some("no such context".into());
+                return reply;
+            };
             match unsafe { ctx.exec(op, cmd, payload, &mut reply) } {
                 Ok(result) => reply.result = result,
                 Err(e) => reply.error = Some(format!("{op}: {e}")),
@@ -625,16 +657,25 @@ impl Context {
         }
         let stride = self.row_stride(width, format, ty, false);
         let rows = height as usize;
-        let total = stride
+        let skip_rows = self.state.pixel_store(glow::UNPACK_SKIP_ROWS).max(0) as usize;
+        let skip_bytes = skip_rows
+            .checked_mul(stride)
+            .filter(|&n| n <= MAX_READ_BYTES)
+            .ok_or_else(|| "InvalidOperationError: texture unpack skip exceeds limit".to_string())?;
+        let slice_bytes = stride
             .checked_mul(rows)
             .filter(|&n| n <= MAX_READ_BYTES)
             .ok_or_else(|| "InvalidOperationError: texture unpack size exceeds limit".to_string())?;
-        let mut out = Vec::with_capacity(data.len().max(total));
+        let end_bytes = skip_bytes
+            .checked_add(slice_bytes)
+            .filter(|&n| n <= MAX_READ_BYTES)
+            .ok_or_else(|| "InvalidOperationError: texture unpack size exceeds limit".to_string())?;
+        let mut out = Vec::with_capacity(data.len().max(end_bytes));
         out.extend_from_slice(data);
-        if out.len() < total {
-            out.resize(total, 0);
+        if out.len() < end_bytes {
+            out.resize(end_bytes, 0);
         }
-        flip_rows(&mut out, stride, rows);
+        flip_rows(&mut out[skip_bytes..end_bytes], stride, rows);
         Ok(std::borrow::Cow::Owned(out))
     }
 
@@ -931,6 +972,17 @@ impl Context {
                 "deleteProgram" => {
                     let program = u(1);
                     self.uniforms.remove(&program);
+                    self.uniform_loc_ids.retain(|&(p, _), &mut id| {
+                        if p == program {
+                            if let Some(slot) = self.uniform_locs.get_mut(id) {
+                                *slot = None;
+                                self.uniform_loc_free.push(id);
+                            }
+                            false
+                        } else {
+                            true
+                        }
+                    });
                     if let Some(p) = self.programs.remove(&program) {
                         self.gl.delete_program(p);
                     }
@@ -945,6 +997,17 @@ impl Context {
                     if let Some(&p) = self.programs.get(&program) {
                         self.gl.link_program(p);
                         self.uniforms.remove(&program);
+                        self.uniform_loc_ids.retain(|&(pr, _), &mut id| {
+                            if pr == program {
+                                if let Some(slot) = self.uniform_locs.get_mut(id) {
+                                    *slot = None;
+                                    self.uniform_loc_free.push(id);
+                                }
+                                false
+                            } else {
+                                true
+                            }
+                        });
                     }
                 }
                 "validateProgram" => {}
@@ -983,9 +1046,18 @@ impl Context {
                 }
                 "getUniformLocation" => {
                     let (program, name) = (u(1), text(2));
-                    if let Some(loc) = self.uniform_location(program, &name) {
-                        let id = self.uniform_locs.len();
-                        self.uniform_locs.push(Some(loc));
+                    if let Some(&existing_id) = self.uniform_loc_ids.get(&(program, name.clone())) {
+                        out = existing_id.to_string();
+                    } else if let Some(loc) = self.uniform_location(program, &name) {
+                        let id = if let Some(free_id) = self.uniform_loc_free.pop() {
+                            self.uniform_locs[free_id] = Some(loc);
+                            free_id
+                        } else {
+                            let idx = self.uniform_locs.len();
+                            self.uniform_locs.push(Some(loc));
+                            idx
+                        };
+                        self.uniform_loc_ids.insert((program, name), id);
                         out = id.to_string();
                     } else {
                         out = "0".into();

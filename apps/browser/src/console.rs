@@ -47,16 +47,26 @@ struct Log {
     entries: VecDeque<Entry>,
     errors: usize,
     warnings: usize,
-    /// Bumped by every change, so the panel knows when it is stale.
+    /// Bumped by every change, so the open Console panel knows when it is stale.
     generation: u64,
+    /// Bumped only when the toolbar error badge text changes (`""`, `"1"`..`"99"`, `"99+"`).
+    badge_generation: u64,
 }
 
 const LIMIT: usize = 1000;
+const MAX_HTML_ENTRIES: usize = 200;
 const MAX_ENTRY_BYTES: usize = 8192;
+const MAX_HTML_ENTRY_BYTES: usize = 2048;
 /// The height of the open panel, in CSS pixels.
 pub(crate) const PANEL_HEIGHT: u32 = crate::devtools::PANEL_HEIGHT;
 
-static LOG: Mutex<Log> = Mutex::new(Log { entries: VecDeque::new(), errors: 0, warnings: 0, generation: 0 });
+static LOG: Mutex<Log> = Mutex::new(Log {
+    entries: VecDeque::new(),
+    errors: 0,
+    warnings: 0,
+    generation: 0,
+    badge_generation: 0,
+});
 static OPEN: AtomicBool = AtomicBool::new(false);
 /// Code typed into the console, waiting for the page's thread to run it.
 static PENDING: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -82,9 +92,52 @@ pub(crate) fn push(level: Level, text: impl Into<String>) {
     if !RECORDS.get() {
         return;
     }
-    let mut text = match LABEL.get() {
-        "" => text.into(),
-        label => format!("[{label}] {}", text.into()),
+    let text = text.into();
+    // Do not count host sandbox resource-limit exceptions as page error storms
+    // (those are tracked separately by `hang_strikes`, so a single timeout
+    // unwinding through listeners never self-trips the error-storm breaker).
+    let is_sandbox_limit = level == Level::Error && crate::js_sandbox::is_host_limit_message(&text);
+    if level == Level::Error && !is_sandbox_limit {
+        match crate::js_sandbox::record_scope_error(crate::async_fetch::current_scope()) {
+            crate::js_sandbox::ErrorAction::Allow => {}
+            crate::js_sandbox::ErrorAction::WarnRateLimited => {
+                push_inner(
+                    Level::Warn,
+                    "[Sandbox] High JS error rate detected — suppressing burst in console to keep UI responsive.",
+                    false,
+                );
+                return;
+            }
+            crate::js_sandbox::ErrorAction::Quarantined => {
+                push_inner(
+                    Level::Error,
+                    "[Sandbox] Paused error-storming script to keep the browser responsive. Reload the page to restart scripts.",
+                    false,
+                );
+                return;
+            }
+            crate::js_sandbox::ErrorAction::Drop => return,
+        }
+    }
+    push_inner(level, text, true);
+}
+
+/// Push a browser/sandbox diagnostic line directly (bypassing page error-storm throttling).
+pub(crate) fn push_system(level: Level, text: impl Into<String>) {
+    if !RECORDS.get() {
+        return;
+    }
+    push_inner(level, text, false);
+}
+
+fn push_inner(level: Level, text: impl Into<String>, apply_label: bool) {
+    let mut text = if apply_label {
+        match LABEL.get() {
+            "" => text.into(),
+            label => format!("[{label}] {}", text.into()),
+        }
+    } else {
+        text.into()
     };
     if text.len() > MAX_ENTRY_BYTES {
         let mut end = MAX_ENTRY_BYTES;
@@ -106,12 +159,16 @@ pub(crate) fn push(level: Level, text: impl Into<String>) {
         crate::blog!("[CONSOLE:{tag}] {text}");
     }
     let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());
+    let prev_badge_errors = log.errors.min(100);
     match level {
         Level::Error => log.errors += 1,
         Level::Warn => log.warnings += 1,
         _ => {}
     }
     log.generation += 1;
+    if log.errors.min(100) != prev_badge_errors {
+        log.badge_generation += 1;
+    }
     if let Some(last) = log.entries.back_mut()
         && last.level == level
         && last.text == text
@@ -127,6 +184,9 @@ pub(crate) fn push(level: Level, text: impl Into<String>) {
             Level::Warn => log.warnings = log.warnings.saturating_sub(evicted.repeats as usize),
             _ => {}
         }
+        if log.errors.min(100) != prev_badge_errors {
+            log.badge_generation += 1;
+        }
     }
     log.entries.push_back(Entry { level, text, repeats: 1 });
 }
@@ -138,11 +198,16 @@ pub(crate) fn clear() {
     log.errors = 0;
     log.warnings = 0;
     log.generation += 1;
+    log.badge_generation += 1;
     PENDING.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 pub(crate) fn generation() -> u64 {
     LOG.lock().unwrap_or_else(|e| e.into_inner()).generation
+}
+
+pub(crate) fn badge_generation() -> u64 {
+    LOG.lock().unwrap_or_else(|e| e.into_inner()).badge_generation
 }
 
 pub(crate) fn is_open() -> bool {
@@ -197,14 +262,23 @@ pub(crate) fn counts_text() -> String {
     format!("{} · {}", plural(log.errors, "error"), plural(log.warnings, "warning"))
 }
 
-/// The panel's lines, newest first, as HTML.
+/// The panel's lines, newest first, as HTML (capped to latest `MAX_HTML_ENTRIES`
+/// so error storms never force multi-megabyte DOM rebuilds).
 pub(crate) fn lines_html() -> String {
     let log = LOG.lock().unwrap_or_else(|e| e.into_inner());
     if log.entries.is_empty() {
         return r#"<div style="padding:10px 12px;color:#64748b;font-family:'Segoe UI',Arial,sans-serif">Nothing logged yet.</div>"#.into();
     }
-    let mut out = String::with_capacity(log.entries.len() * 80);
-    for entry in log.entries.iter().rev() {
+    let total = log.entries.len();
+    let shown = total.min(MAX_HTML_ENTRIES);
+    let mut out = String::with_capacity(shown * 120 + 128);
+    if total > MAX_HTML_ENTRIES {
+        let _ = write!(
+            out,
+            r#"<div style="padding:4px 10px;border-bottom:1px solid #1e293b;color:#94a3b8;background:#0b1220;font-size:11px">Showing latest {MAX_HTML_ENTRIES} of {total} entries (Copy exports all).</div>"#
+        );
+    }
+    for entry in log.entries.iter().rev().take(MAX_HTML_ENTRIES) {
         let (color, background, mark) = match entry.level {
             Level::Error => ("#fca5a5", "rgba(239,68,68,0.14)", "✖"),
             Level::Warn => ("#fcd34d", "rgba(245,158,11,0.12)", "⚠"),
@@ -216,7 +290,16 @@ pub(crate) fn lines_html() -> String {
             out,
             r#"<div style="display:flex;gap:8px;padding:3px 10px;border-bottom:1px solid #1e293b;color:{color};background:{background};white-space:pre-wrap;word-break:break-word"><span style="width:12px;flex-shrink:0">{mark}</span><span style="flex:1">"#
         );
-        escape(&entry.text, &mut out);
+        if entry.text.len() > MAX_HTML_ENTRY_BYTES {
+            let mut end = MAX_HTML_ENTRY_BYTES;
+            while end > 0 && !entry.text.is_char_boundary(end) {
+                end -= 1;
+            }
+            escape(&entry.text[..end], &mut out);
+            out.push('…');
+        } else {
+            escape(&entry.text, &mut out);
+        }
         out.push_str("</span>");
         if entry.repeats > 1 {
             let _ = write!(

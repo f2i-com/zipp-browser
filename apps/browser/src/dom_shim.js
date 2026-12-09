@@ -7,6 +7,25 @@
 var __zippMicrotask = (function (resolved, then) {
     return function (fn) { then.call(resolved, fn); };
 })(Promise.resolve(), Promise.prototype.then);
+var __zippBoot = null;
+if (typeof __zippHostCall === "function") {
+    try {
+        var __zbRaw = __zippHostCall("page_init");
+        if (__zbRaw) __zippBoot = JSON.parse(__zbRaw);
+    } catch (e) {}
+}
+// Detect sticky host sandbox resource-limit throws so shim dispatch loops
+// unwind immediately instead of catching and spamming errors on every item.
+function __isHostLimitErr(e) {
+    if (!e) return false;
+    var m = typeof e === "string" ? e : (typeof e === "object" ? (e.message || e.stack || "") : "");
+    return typeof m === "string" && (
+        m.indexOf("aborted by the host") !== -1 ||
+        m.indexOf("instruction budget") !== -1 ||
+        m.indexOf("memory budget") !== -1 ||
+        m.indexOf("output budget") !== -1
+    );
+}
 // Polyfill Object methods that Zipp doesn't have natively
 if (typeof Object.defineProperty === "undefined") {
     Object.defineProperty = function(obj, prop, desc) {
@@ -604,6 +623,12 @@ function __sweepNodes() {
         delete __nodesById[id];
         if (__eventHandlers[id]) { delete __eventHandlers[id]; dropped = true; }
     }
+    for (var sid in __shadowRootsById) {
+        var sr = __shadowRootsById[sid];
+        if (sr && sr.host && __inDocument(sr.host)) continue;
+        delete __shadowRootsById[sid];
+        if (__eventHandlers[sid]) { delete __eventHandlers[sid]; dropped = true; }
+    }
     __nodeCount = kept;
     __sweepAt = Math.max(20000, kept * 2);
     if (dropped) __listenerVersion++;
@@ -670,6 +695,7 @@ var EventTarget = class EventTarget {
             try {
                 if (typeof list[i].fn === "function") list[i].fn.call(this, ev); else list[i].fn.handleEvent(ev);
             } catch (e) {
+                if (__isHostLimitErr(e)) throw e;
                 console.error("Uncaught " + ((e && (e.stack || e.message)) || e));
             }
         }
@@ -786,6 +812,7 @@ function __maybeRunDynamicScript(node) {
             __zippImportModule(modUrl).then(function () {
                 try { node.dispatchEvent(new Event("load")); } catch (e) {}
             }).catch(function (e) {
+                if (__isHostLimitErr(e)) throw e;
                 console.error("Uncaught (in dynamic module " + modUrl + ") " + ((e && (e.stack || e.message)) || e));
                 try { node.dispatchEvent(new Event("error")); } catch (e2) {}
             });
@@ -809,6 +836,7 @@ function __maybeRunDynamicScript(node) {
                         (0, eval)(prepared);
                     }
                 } catch (e) {
+                    if (__isHostLimitErr(e)) throw e;
                     console.error("Uncaught (in dynamic script " + url + ") " + ((e && (e.stack || e.message)) || e));
                 } finally {
                     doc.currentScript = prev;
@@ -828,6 +856,7 @@ function __maybeRunDynamicScript(node) {
                 try { preparedInline = __zippHostCall("prepare_script", inlineCode) || inlineCode; } catch (_pe2) {}
                 (0, eval)(preparedInline);
             } catch (e) {
+                if (__isHostLimitErr(e)) throw e;
                 console.error("Uncaught (in dynamic script) " + ((e && (e.stack || e.message)) || e));
             } finally {
                 doc.currentScript = prev;
@@ -835,11 +864,54 @@ function __maybeRunDynamicScript(node) {
         }
     }
 }
+// Fast child append used exclusively while constructing brand-new detached
+// subtrees (e.g. `__rawCloneNode`), where the parent cannot be connected,
+// cannot be in `<head>`, and cannot have MutationObservers or ShadowRoot slots.
+function __attachDetachedChild(parent, child) {
+    var kids = parent._childNodes;
+    var prev = kids.length ? kids[kids.length - 1] : null;
+    if (prev) { prev._nextSibling = child; child._prevSibling = prev; }
+    else { child._prevSibling = null; }
+    child._nextSibling = null;
+    child._parentNode = parent;
+    kids.push(child);
+    return child;
+}
 function __rawAppendChild(parent, child) {
     if (!child) return child;
     if (child.nodeType === 11) {
-        var k = child._childNodes.slice();
-        for (var i = 0; i < k.length; i++) __rawAppendChild(parent, k[i]);
+        var src = child._childNodes;
+        if (src.length === 0) return child;
+        var moved = src.slice();
+        src.length = 0;
+        if (__moCount) __moNotify(child, "childList", null, null, [], moved);
+        var kids = parent._childNodes;
+        var owner = parent.ownerDocument || parent;
+        var prev = kids.length ? kids[kids.length - 1] : null;
+        for (var i = 0; i < moved.length; i++) {
+            var c = moved[i];
+            if (prev) { prev._nextSibling = c; c._prevSibling = prev; }
+            else { c._prevSibling = null; }
+            c._parentNode = parent;
+            c.ownerDocument = owner;
+            kids.push(c);
+            prev = c;
+        }
+        if (prev) prev._nextSibling = null;
+        __markMut(parent);
+        if (__inHead(parent)) __headVersion++;
+        if (__moCount) __moNotify(parent, "childList", null, null, moved, []);
+        if (parent.isConnected) {
+            for (var j = 0; j < moved.length; j++) {
+                var m = moved[j];
+                __ceConnected(m);
+                if (m.nodeType === 1) {
+                    __maybeFireLinkLoad(m);
+                    __maybeRunDynamicScript(m);
+                }
+            }
+        }
+        if (typeof __maybeScheduleSlotChange === "function") __maybeScheduleSlotChange(parent);
         return child;
     }
     if (child._parentNode) __rawRemoveChild(child._parentNode, child);
@@ -866,8 +938,56 @@ function __rawInsertBefore(parent, n, ref) {
     if (!ref) return __rawAppendChild(parent, n);
     if (n === ref) return n;
     if (n.nodeType === 11) {
-        var k = n._childNodes.slice();
-        for (var i = 0; i < k.length; i++) __rawInsertBefore(parent, k[i], ref);
+        var src = n._childNodes;
+        if (src.length === 0) return n;
+        var moved = src.slice();
+        src.length = 0;
+        if (__moCount) __moNotify(n, "childList", null, null, [], moved);
+        var kids = parent._childNodes;
+        var owner = parent.ownerDocument || parent;
+        var idx = parent._findChild ? parent._findChild(ref) : kids.indexOf(ref);
+        var prev, next;
+        if (idx >= 0) {
+            prev = idx > 0 ? kids[idx - 1] : null;
+            next = kids[idx] || null;
+            if (moved.length <= 256) {
+                var sp = [idx, 0];
+                for (var si = 0; si < moved.length; si++) sp.push(moved[si]);
+                Array.prototype.splice.apply(kids, sp);
+            } else {
+                var tail = kids.slice(idx);
+                kids.length = idx;
+                for (var si2 = 0; si2 < moved.length; si2++) kids.push(moved[si2]);
+                for (var ti = 0; ti < tail.length; ti++) kids.push(tail[ti]);
+            }
+        } else {
+            prev = kids.length ? kids[kids.length - 1] : null;
+            next = null;
+            for (var pi = 0; pi < moved.length; pi++) kids.push(moved[pi]);
+        }
+        for (var mi = 0; mi < moved.length; mi++) {
+            var mc = moved[mi];
+            mc._parentNode = parent;
+            mc.ownerDocument = owner;
+            mc._prevSibling = prev;
+            if (prev) prev._nextSibling = mc;
+            prev = mc;
+        }
+        if (prev) prev._nextSibling = next;
+        if (next) next._prevSibling = prev;
+        if (__inHead(parent)) __headVersion++;
+        if (__moCount) __moNotify(parent, "childList", null, null, moved, []);
+        if (parent.isConnected) {
+            for (var cj = 0; cj < moved.length; cj++) {
+                var cm = moved[cj];
+                __ceConnected(cm);
+                if (cm.nodeType === 1) {
+                    __maybeFireLinkLoad(cm);
+                    __maybeRunDynamicScript(cm);
+                }
+            }
+        }
+        if (typeof __maybeScheduleSlotChange === "function") __maybeScheduleSlotChange(parent);
         return n;
     }
     if (n._parentNode) __rawRemoveChild(n._parentNode, n);
@@ -931,7 +1051,7 @@ function __rawCloneNode(node, deep, targetDoc) {
         f.ownerDocument = owner;
         if (deep) {
             for (var fi = 0; fi < node._childNodes.length; fi++) {
-                __rawAppendChild(f, __rawCloneNode(node._childNodes[fi], true, owner));
+                __attachDetachedChild(f, __rawCloneNode(node._childNodes[fi], true, owner));
             }
         }
         return f;
@@ -970,11 +1090,11 @@ function __rawCloneNode(node, deep, targetDoc) {
                 var dstFrag = c.content;
                 var tplOwner = dstFrag.ownerDocument;
                 for (var ti = 0; ti < srcFrag._childNodes.length; ti++) {
-                    __rawAppendChild(dstFrag, __rawCloneNode(srcFrag._childNodes[ti], true, tplOwner));
+                    __attachDetachedChild(dstFrag, __rawCloneNode(srcFrag._childNodes[ti], true, tplOwner));
                 }
             } else {
                 for (var ei = 0; ei < node._childNodes.length; ei++) {
-                    __rawAppendChild(c, __rawCloneNode(node._childNodes[ei], true, owner));
+                    __attachDetachedChild(c, __rawCloneNode(node._childNodes[ei], true, owner));
                 }
             }
         }
@@ -987,7 +1107,7 @@ function __rawCloneNode(node, deep, targetDoc) {
     g.ownerDocument = owner;
     if (deep) {
         for (var gi = 0; gi < node._childNodes.length; gi++) {
-            __rawAppendChild(g, __rawCloneNode(node._childNodes[gi], true, owner));
+            __attachDetachedChild(g, __rawCloneNode(node._childNodes[gi], true, owner));
         }
     }
     return g;
@@ -1289,7 +1409,7 @@ var DOMNode = class DOMNode extends EventTarget {
                 try {
                     if (typeof fn === "function") fn.call(node, ev);
                     else if (fn && typeof fn.handleEvent === "function") fn.handleEvent(ev);
-                } catch (e) { console.error("Uncaught " + ((e && (e.stack || e.message)) || e)); }
+                } catch (e) { if (__isHostLimitErr(e)) throw e; console.error("Uncaught " + ((e && (e.stack || e.message)) || e)); }
                 if (ev._immStopped) break;
             }
         }
@@ -1785,16 +1905,15 @@ var Element = class Element extends DOMNode {
             && __zippHostLayoutEpoch > 0
             && cache[0] === __zippHostLayoutEpoch
             && cache[1] === __zippLocalLayoutEpoch
-            && cache[2] === __domMutations
             && this.isConnected
         ) {
-            r = cache[3];
+            r = cache[2];
         } else {
             try { var s = __zippHostCall("rect", String(this.__zid)); if (s) r = JSON.parse(s); } catch (e) {}
             if (r) {
                 __lastRects.set(this, r);
                 if (__zippHostLayoutEpoch > 0 && this.isConnected) {
-                    this._rectCache = [__zippHostLayoutEpoch, __zippLocalLayoutEpoch, __domMutations, r];
+                    this._rectCache = [__zippHostLayoutEpoch, __zippLocalLayoutEpoch, r];
                 }
             } else {
                 r = (this.isConnected && __lastRects.get(this)) || [0, 0, 0, 0];
@@ -2504,7 +2623,46 @@ HTMLMediaElement.NETWORK_IDLE = HTMLMediaElement.prototype.NETWORK_IDLE = 1;
 HTMLMediaElement.NETWORK_LOADING = HTMLMediaElement.prototype.NETWORK_LOADING = 2;
 HTMLMediaElement.NETWORK_NO_SOURCE = HTMLMediaElement.prototype.NETWORK_NO_SOURCE = 3;
 
-var HTMLAudioElement = class HTMLAudioElement extends HTMLMediaElement {};
+var HTMLAudioElement = class HTMLAudioElement extends HTMLMediaElement {
+    _ensureAudio() {
+        if (!globalThis.__zippWebAudioLoaded && typeof globalThis.__zippLoadShim === "function") {
+            globalThis.__zippWebAudioLoaded = true;
+            globalThis.__zippLoadShim("webaudio");
+        }
+    }
+    play() {
+        var prev = HTMLAudioElement.prototype.play;
+        this._ensureAudio();
+        if (HTMLAudioElement.prototype.play !== prev) return this.play();
+        return super.play();
+    }
+    pause() {
+        var prev = HTMLAudioElement.prototype.pause;
+        this._ensureAudio();
+        if (HTMLAudioElement.prototype.pause !== prev) return this.pause();
+        return super.pause();
+    }
+    load() {
+        var prev = HTMLAudioElement.prototype.load;
+        this._ensureAudio();
+        if (HTMLAudioElement.prototype.load !== prev) return this.load();
+        return super.load();
+    }
+    get src() {
+        var prev = Object.getOwnPropertyDescriptor(HTMLAudioElement.prototype, "src");
+        this._ensureAudio();
+        var next = Object.getOwnPropertyDescriptor(HTMLAudioElement.prototype, "src");
+        if (next && next.get && (!prev || next.get !== prev.get)) return next.get.call(this);
+        return super.src;
+    }
+    set src(v) {
+        var prev = Object.getOwnPropertyDescriptor(HTMLAudioElement.prototype, "src");
+        this._ensureAudio();
+        var next = Object.getOwnPropertyDescriptor(HTMLAudioElement.prototype, "src");
+        if (next && next.set && (!prev || next.set !== prev.set)) { next.set.call(this, v); return; }
+        super.src = v;
+    }
+};
 var HTMLVideoElement = class HTMLVideoElement extends HTMLMediaElement {
     get videoWidth() { return this._videoWidth || 0; }
     get videoHeight() { return this._videoHeight || 0; }
@@ -2552,7 +2710,9 @@ var HTMLHtmlElement = class HTMLHtmlElement extends HTMLElement {};
 function __zippPostEncode(data) {
     try {
         var c = (typeof window !== "undefined" && window.__zippClone) || (typeof globalThis !== "undefined" && globalThis.__zippClone);
-        if (c && typeof c.encode === "function") return "z:" + c.encode(data);
+        // Use self-contained JSON encoding (fastBin = false) so cross-scope/cross-origin
+        // postMessage never depends on sender-scoped host blobs or leaks blobs on drop.
+        if (c && typeof c.encode === "function") return "z:" + c.encode(data, false);
     } catch (e) {}
     try { return "j:" + JSON.stringify(data === undefined ? null : data); } catch (e2) { return "j:null"; }
 }
@@ -2606,6 +2766,23 @@ function __zippMakeRemoteWindowProxy(targetKey) {
     return proxy;
 }
 var HTMLIFrameElement = class HTMLIFrameElement extends HTMLElement {
+    setAttribute(name, value) {
+        var k = String(name).toLowerCase();
+        var prev = (k === "src" || k === "srcdoc") ? this.getAttribute(k) : null;
+        super.setAttribute(name, value);
+        if ((k === "src" || k === "srcdoc") && prev !== String(value)) {
+            this._contentWindow = null;
+            this._contentDocument = null;
+        }
+    }
+    removeAttribute(name) {
+        super.removeAttribute(name);
+        var k = String(name).toLowerCase();
+        if (k === "src" || k === "srcdoc") {
+            this._contentWindow = null;
+            this._contentDocument = null;
+        }
+    }
     _isBlankOrLocal() {
         var src = (this.getAttribute("src") || "").trim();
         var srcdoc = this.getAttribute("srcdoc");
@@ -2621,6 +2798,10 @@ var HTMLIFrameElement = class HTMLIFrameElement extends HTMLElement {
         if (!this.isConnected) return null;
         var self = this;
         var isLocal = this._isBlankOrLocal();
+        if (this._contentWindow && this._contentWindowLocal !== isLocal) {
+            this._contentWindow = null;
+            this._contentDocument = null;
+        }
         if (isLocal && !this._contentDocument && typeof __createDetachedDocument === "function") {
             var d = __createDetachedDocument("text/html", true);
             var srcdoc = this.getAttribute("srcdoc");
@@ -2631,7 +2812,71 @@ var HTMLIFrameElement = class HTMLIFrameElement extends HTMLElement {
         }
         if (!this._contentWindow) {
             var frameWin = isLocal ? Object.create(window) : {};
+            var frameListeners = Object.create(null);
             try {
+                if (isLocal) {
+                    Object.defineProperty(frameWin, "onmessage", { value: null, writable: true, configurable: true, enumerable: true });
+                    Object.defineProperty(frameWin, "addEventListener", {
+                        value: function (type, fn, opts) {
+                            if (!fn) return;
+                            type = String(type);
+                            var cap = typeof opts === "boolean" ? opts : !!(opts && opts.capture);
+                            var once = !!(opts && typeof opts === "object" && opts.once);
+                            var sig = opts && typeof opts === "object" ? opts.signal : null;
+                            if (sig && sig.aborted) return;
+                            __listenerId(fn);
+                            var list = frameListeners[type] || (frameListeners[type] = []);
+                            for (var i = 0; i < list.length; i++) {
+                                if (__sameListener(list[i].fn, fn) && list[i].cap === cap) return;
+                            }
+                            list.push({ fn: fn, cap: cap, once: once });
+                            if (sig && typeof sig.addEventListener === "function") {
+                                sig.addEventListener("abort", function () { frameWin.removeEventListener(type, fn, cap); }, { once: true });
+                            }
+                        },
+                        configurable: true, enumerable: true
+                    });
+                    Object.defineProperty(frameWin, "removeEventListener", {
+                        value: function (type, fn, opts) {
+                            if (!fn) return;
+                            type = String(type);
+                            var list = frameListeners[type];
+                            if (!list) return;
+                            var cap = typeof opts === "boolean" ? opts : !!(opts && opts.capture);
+                            frameListeners[type] = list.filter(function (e) { return !(__sameListener(e.fn, fn) && e.cap === cap); });
+                        },
+                        configurable: true, enumerable: true
+                    });
+                    Object.defineProperty(frameWin, "dispatchEvent", {
+                        value: function (ev) {
+                            if (!ev || !ev.type) return true;
+                            if (!ev.target) ev.target = frameWin;
+                            ev.currentTarget = frameWin;
+                            var onProp = frameWin["on" + ev.type];
+                            if (typeof onProp === "function") {
+                                try { onProp.call(frameWin, ev); } catch (e) {}
+                            }
+                            var raw = frameListeners[ev.type];
+                            if (raw && raw.length) {
+                                var snap = raw.slice();
+                                for (var i = 0; i < snap.length; i++) {
+                                    if (ev._immStopped) break;
+                                    var ent = snap[i];
+                                    if (ent.once) {
+                                        var idx = raw.indexOf(ent);
+                                        if (idx >= 0) raw.splice(idx, 1);
+                                    }
+                                    try {
+                                        if (typeof ent.fn === "function") ent.fn.call(frameWin, ev);
+                                        else if (ent.fn && typeof ent.fn.handleEvent === "function") ent.fn.handleEvent(ev);
+                                    } catch (e) {}
+                                }
+                            }
+                            return !ev.defaultPrevented;
+                        },
+                        configurable: true, enumerable: true
+                    });
+                }
                 Object.defineProperty(frameWin, "document", {
                     get: function () { return self.contentDocument; },
                     configurable: true, enumerable: true
@@ -2663,13 +2908,14 @@ var HTMLIFrameElement = class HTMLIFrameElement extends HTMLElement {
                     value: function (data, targetOrigin) {
                         var origin = __zippNormalizeTargetOrigin(targetOrigin);
                         var expect = self._expectsSubdoc() ? "1" : "0";
+                        var encoded = __zippPostEncode(data);
                         if (typeof __zippHostCall === "function") {
                             try {
                                 var handled = __zippHostCall(
                                     "frame_post_message",
                                     "child:" + String(self.__zid),
                                     origin,
-                                    __zippPostEncode(data),
+                                    encoded,
                                     expect
                                 );
                                 if (handled === "1") return;
@@ -2677,13 +2923,11 @@ var HTMLIFrameElement = class HTMLIFrameElement extends HTMLElement {
                         }
                         if (!self._isBlankOrLocal()) return;
                         if (!__zippOriginMatchesSelf(origin)) return;
-                        var cloned = __zippPostDecode(__zippPostEncode(data));
+                        var cloned = __zippPostDecode(encoded);
                         setTimeout(function () {
                             var ev = new MessageEvent("message", { data: cloned, origin: loc.origin, source: window });
                             if (typeof frameWin.dispatchEvent === "function") {
                                 frameWin.dispatchEvent(ev);
-                            } else {
-                                window.dispatchEvent(ev);
                             }
                         }, 0);
                     },
@@ -2691,6 +2935,7 @@ var HTMLIFrameElement = class HTMLIFrameElement extends HTMLElement {
                 });
             } catch (e) {}
             this._contentWindow = frameWin;
+            this._contentWindowLocal = isLocal;
         }
         if (this._contentDocument && !this._contentDocument.defaultView) {
             this._contentDocument.defaultView = this._contentWindow;
@@ -2810,7 +3055,7 @@ function __maybeScheduleSlotChange(host) {
         if (!host._shadowRoot || !host._shadowRoot.querySelectorAll) return;
         var slots = host._shadowRoot.querySelectorAll("slot");
         for (var i = 0; i < slots.length; i++) {
-            try { slots[i].dispatchEvent(new Event("slotchange", { bubbles: true, composed: false })); } catch (e) {}
+            try { slots[i].dispatchEvent(new Event("slotchange", { bubbles: true, composed: false })); } catch (e) { if (__isHostLimitErr(e)) throw e; }
         }
     });
 }
@@ -3177,13 +3422,13 @@ Object.defineProperty(HTMLFormElement.prototype, "action", {
         if (typeof n === "string") {
             var t = new Text(n);
             t.ownerDocument = ownerDoc;
-            __rawAppendChild(parent, t);
+            __attachDetachedChild(parent, t);
             return;
         }
         if (Array.isArray(n) && n[0] === 8) {
             var cm = new Comment(n[1] || "");
             cm.ownerDocument = ownerDoc;
-            __rawAppendChild(parent, cm);
+            __attachDetachedChild(parent, cm);
             return;
         }
         var el;
@@ -3202,7 +3447,7 @@ Object.defineProperty(HTMLFormElement.prototype, "action", {
         var target = isTpl ? el.content : el;
         var childOwner = isTpl ? target.ownerDocument : ownerDoc;
         for (var j = 0; j < c.length; j++) __hydrateTree(c[j], target, childOwner, inert || isTpl);
-        __rawAppendChild(parent, el);
+        __attachDetachedChild(parent, el);
     }
     function __parseHtmlNodes(html, ownerDoc, isSvgCtx) {
         var s = String(html == null ? "" : html);
@@ -3938,7 +4183,14 @@ function __markCssSheetDirty() {
     if (__zippSeeded) __bodyMutations++;
 }
 var CSSStyleSheet = class CSSStyleSheet {
-    constructor() { this._rawText = ""; this._dirty = false; this._cachedText = null; this._zssId = null; this.cssRules = []; }
+    constructor() { this._rawText = ""; this._dirty = false; this._cachedText = null; this._zssId = null; this._cssRules = []; }
+    get cssRules() {
+        if (this._cssRules === null) {
+            this._cssRules = this._rawText ? __parseCssRules(this._rawText, this, null, false) : [];
+        }
+        return this._cssRules;
+    }
+    set cssRules(v) { this._cssRules = v; }
     _touch() {
         this._dirty = true;
         this._cachedText = null;
@@ -3953,14 +4205,14 @@ var CSSStyleSheet = class CSSStyleSheet {
         }
         return this._cachedText;
     }
-    set _text(v) { this._rawText = String(v == null ? "" : v); this._dirty = false; this._cachedText = null; this._zssId = null; }
+    set _text(v) { this._rawText = String(v == null ? "" : v); this._dirty = false; this._cachedText = null; this._zssId = null; this._cssRules = null; }
     replaceSync(text) {
         var s = String(text == null ? "" : text);
         this._rawText = s;
         this._dirty = false;
         this._cachedText = null;
         this._zssId = null;
-        this.cssRules = __parseCssRules(s, this, null, false);
+        this._cssRules = null;
         if (this.ownerNode) __markMut(this.ownerNode);
         __markCssSheetDirty();
     }
@@ -4279,12 +4531,22 @@ var CustomElementRegistry = class CustomElementRegistry {
 };
 var customElements = new CustomElementRegistry();
 function __ceWalk(node, fn) {
+    var sr = null;
     if (node.nodeType === 1) {
+        // Capture any pre-existing shadow root before `fn(node)` so a shadow
+        // root newly attached during `connectedCallback` (whose children already
+        // notified on insertion) is not walked redundantly a second time.
+        sr = node._shadowRoot || null;
         fn(node);
-        if (node._shadowRoot) __ceWalk(node._shadowRoot, fn);
+        if (sr) __ceWalk(sr, fn);
     }
     var c = node._childNodes;
-    for (var i = 0; c && i < c.length; i++) __ceWalk(c[i], fn);
+    if (!c) return;
+    for (var i = 0; i < c.length; i++) {
+        var ch = c[i];
+        var nt = ch.nodeType;
+        if (nt === 1 || nt === 11) __ceWalk(ch, fn);
+    }
 }
 function __ceUpgradeByName(node, name) {
     if (node.nodeType === 1) {
@@ -4292,17 +4554,23 @@ function __ceUpgradeByName(node, name) {
         if (node._shadowRoot) __ceUpgradeByName(node._shadowRoot, name);
     }
     var c = node._childNodes;
-    for (var i = 0; c && i < c.length; i++) __ceUpgradeByName(c[i], name);
+    if (!c) return;
+    for (var i = 0; i < c.length; i++) {
+        var ch = c[i];
+        var nt = ch.nodeType;
+        if (nt === 1 || nt === 11) __ceUpgradeByName(ch, name);
+    }
 }
 function __ceCall(el, method, args) {
     var f = el[method];
     if (typeof f !== "function") return;
     try { f.apply(el, args || []); }
-    catch (e) { console.error("Uncaught (in <" + el.localName + "> " + method + ") " + ((e && (e.stack || e.message)) || e)); }
+    catch (e) { if (__isHostLimitErr(e)) throw e; console.error("Uncaught (in <" + el.localName + "> " + method + ") " + ((e && (e.stack || e.message)) || e)); }
 }
 function __ceMake(def) {
     try { return new def.ctor(); }
     catch (e) {
+        if (__isHostLimitErr(e)) throw e;
         console.error("Uncaught (constructing <" + def.name + ">) " + ((e && (e.stack || e.message)) || e));
         return new HTMLUnknownElement(def.name);
     }
@@ -4315,7 +4583,7 @@ function __ceUpgrade(el) {
     __ceDefinitions.set(el, def);
     __ceUpgrading = el;
     try { new def.ctor(); }
-    catch (e) { console.error("Uncaught (upgrading <" + def.name + ">) " + ((e && (e.stack || e.message)) || e)); return; }
+    catch (e) { if (__isHostLimitErr(e)) throw e; console.error("Uncaught (upgrading <" + def.name + ">) " + ((e && (e.stack || e.message)) || e)); return; }
     finally { __ceUpgrading = null; }
     for (var i = 0; i < def.observed.length; i++) {
         var v = el.getAttribute(def.observed[i]);
@@ -4813,7 +5081,7 @@ Object.defineProperty(Element.prototype, "sheet", {
                 var txt = this.textContent || "";
                 if (txt) {
                     s._rawText = txt;
-                    s.cssRules = __parseCssRules(txt, s, null, false);
+                    s._cssRules = null;
                 }
             }
             this._sheet = s;
@@ -5009,102 +5277,128 @@ function __nativeEventClass(type) {
 }
 
 var __moObservers = [];
+var __moPending = [];
 var __moCount = 0;
 var __moAttrOldCount = 0;
+var __moSubtreeCount = 0;
 var __moScheduled = false;
 var __moSuppressTarget = null;
 function __moSyncCounts() {
     __moCount = __moObservers.length;
-    var oldCnt = 0;
+    var oldCnt = 0, subCnt = 0;
     for (var i = 0; i < __moObservers.length; i++) {
         var regs = __moObservers[i]._regs;
         for (var j = 0; j < regs.length; j++) {
-            if (regs[j].opts.attributeOldValue) { oldCnt++; break; }
+            if (regs[j].opts.attributeOldValue) oldCnt++;
+            if (regs[j].opts.subtree) subCnt++;
         }
     }
     __moAttrOldCount = oldCnt;
+    __moSubtreeCount = subCnt;
 }
 function __moFlush() {
     __moScheduled = false;
-    var list = __moObservers.slice();
+    var list = __moPending;
+    if (list.length === 0) return;
+    __moPending = [];
     for (var i = 0; i < list.length; i++) {
         var obs = list[i];
         if (obs._records.length === 0) continue;
         var recs = obs._records.splice(0, obs._records.length);
         try { obs._cb.call(obs, recs, obs); }
-        catch (e) { console.error("Uncaught (in MutationObserver) " + ((e && (e.stack || e.message)) || e)); }
+        catch (e) { if (__isHostLimitErr(e)) throw e; console.error("Uncaught (in MutationObserver) " + ((e && (e.stack || e.message)) || e)); }
     }
+}
+function __moRegMatches(o, type, attrName) {
+    if (type === "attributes") {
+        if (!o.attributes) return false;
+        if (o.attributeFilter && o.attributeFilter.indexOf(attrName) < 0) return false;
+        return true;
+    }
+    if (type === "childList") return !!o.childList;
+    if (type === "characterData") return !!o.characterData;
+    return false;
 }
 function __moNotify(target, type, attrName, oldValue, addedNodes, removedNodes) {
     if (__moCount === 0 || !target || target === __moSuppressTarget) return;
-    var queued = false;
-    for (var i = 0; i < __moObservers.length; i++) {
-        var obs = __moObservers[i];
-        var matched = false;
-        var wantOld = false;
-        for (var j = 0; j < obs._regs.length; j++) {
-            var reg = obs._regs[j];
+    var direct = target._moRegs;
+    if (!direct && __moSubtreeCount === 0) return;
+    var matchedObs = null;
+    var matchedOld = null;
+    if (direct) {
+        for (var i = 0; i < direct.length; i++) {
+            var reg = direct[i];
             var o = reg.opts;
-            if (type === "attributes") {
-                if (!o.attributes) continue;
-                if (o.attributeFilter && o.attributeFilter.indexOf(attrName) < 0) continue;
-            } else if (type === "childList") {
-                if (!o.childList) continue;
-            } else if (type === "characterData") {
-                if (!o.characterData) continue;
+            if (!__moRegMatches(o, type, attrName)) continue;
+            var wantOld = (type === "attributes" && o.attributeOldValue) || (type === "characterData" && o.characterDataOldValue);
+            var obs = reg.obs;
+            if (!matchedObs) { matchedObs = [obs]; matchedOld = [wantOld]; }
+            else {
+                var idx = matchedObs.indexOf(obs);
+                if (idx < 0) { matchedObs.push(obs); matchedOld.push(wantOld); }
+                else if (wantOld) { matchedOld[idx] = true; }
             }
-            var hit = (reg.target === target);
-            if (!hit && o.subtree) {
-                for (var p = target._parentNode; p; p = p._parentNode) {
-                    if (p === reg.target) { hit = true; break; }
-                }
-            }
-            if (hit) {
-                matched = true;
-                if ((type === "attributes" && o.attributeOldValue) || (type === "characterData" && o.characterDataOldValue)) wantOld = true;
-                break;
-            }
-        }
-        if (matched) {
-            obs._records.push({
-                type: type,
-                target: target,
-                addedNodes: addedNodes || [],
-                removedNodes: removedNodes || [],
-                previousSibling: null,
-                nextSibling: null,
-                attributeName: attrName || null,
-                attributeNamespace: null,
-                oldValue: wantOld ? oldValue : null
-            });
-            queued = true;
         }
     }
-    if (queued && !__moScheduled) {
+    if (__moSubtreeCount > 0) {
+        for (var p = target._parentNode; p; p = p._parentNode) {
+            var sub = p._moSubtree;
+            if (!sub) continue;
+            for (var j = 0; j < sub.length; j++) {
+                var sreg = sub[j];
+                var so = sreg.opts;
+                if (!__moRegMatches(so, type, attrName)) continue;
+                var sWantOld = (type === "attributes" && so.attributeOldValue) || (type === "characterData" && so.characterDataOldValue);
+                var sobs = sreg.obs;
+                if (!matchedObs) { matchedObs = [sobs]; matchedOld = [sWantOld]; }
+                else {
+                    var sidx = matchedObs.indexOf(sobs);
+                    if (sidx < 0) { matchedObs.push(sobs); matchedOld.push(sWantOld); }
+                    else if (sWantOld) { matchedOld[sidx] = true; }
+                }
+            }
+        }
+    }
+    if (!matchedObs) return;
+    for (var k = 0; k < matchedObs.length; k++) {
+        var mo = matchedObs[k];
+        if (mo._records.length === 0) __moPending.push(mo);
+        mo._records.push({
+            type: type,
+            target: target,
+            addedNodes: addedNodes || [],
+            removedNodes: removedNodes || [],
+            previousSibling: null,
+            nextSibling: null,
+            attributeName: attrName || null,
+            attributeNamespace: null,
+            oldValue: matchedOld[k] ? oldValue : null
+        });
+    }
+    if (!__moScheduled) {
         __moScheduled = true;
         __zippMicrotask(__moFlush);
     }
 }
-function __moWatchStyle(el) {
-    if (!el || !el.style || el.style.__moProxy) return;
-    var raw = el.style;
-    el.style = new Proxy(raw, {
-        get: function (t, k) {
-            if (k === "__moProxy") return true;
-            var v = t[k];
-            return typeof v === "function" ? v.bind(t) : v;
-        },
-        set: function (t, k, v) {
-            var old = __moAttrOldCount ? __styleText(t) : null;
-            t[k] = v;
-            if (k !== "_el" && k !== "_imp" && k !== "cssText") {
-                if (el._attributes) delete el._attributes.style;
-                __domMutations++;
-                if (__moCount) __moNotify(el, "attributes", "style", old, null, null);
-            }
-            return true;
+// `__styleProxyHandler` already emits MutationObserver records for inline style edits,
+// so no secondary wrapper Proxy is needed.
+function __moWatchStyle() {}
+function __moRemoveTargetReg(target, obs) {
+    if (!target) return;
+    var regs = target._moRegs;
+    if (regs) {
+        for (var i = regs.length - 1; i >= 0; i--) {
+            if (regs[i].obs === obs) regs.splice(i, 1);
         }
-    });
+        if (regs.length === 0) target._moRegs = null;
+    }
+    var sub = target._moSubtree;
+    if (sub) {
+        for (var j = sub.length - 1; j >= 0; j--) {
+            if (sub[j].obs === obs) sub.splice(j, 1);
+        }
+        if (sub.length === 0) target._moSubtree = null;
+    }
 }
 var MutationObserver = class MutationObserver {
     constructor(cb) {
@@ -5131,17 +5425,38 @@ var MutationObserver = class MutationObserver {
         if (norm.attributes && (!norm.attributeFilter || norm.attributeFilter.indexOf("style") >= 0)) {
             __moWatchStyle(target);
         }
-        var found = false;
+        var reg = null;
         for (var i = 0; i < this._regs.length; i++) {
-            if (this._regs[i].target === target) { this._regs[i].opts = norm; found = true; break; }
+            if (this._regs[i].target === target) {
+                reg = this._regs[i];
+                reg.opts = norm;
+                break;
+            }
         }
-        if (!found) this._regs.push({ target: target, opts: norm });
+        if (!reg) {
+            reg = { obs: this, target: target, opts: norm };
+            this._regs.push(reg);
+            var regs = target._moRegs || (target._moRegs = []);
+            regs.push(reg);
+        }
+        var sub = target._moSubtree;
+        if (norm.subtree) {
+            if (!sub) target._moSubtree = [reg];
+            else if (sub.indexOf(reg) < 0) sub.push(reg);
+        } else if (sub) {
+            var si = sub.indexOf(reg);
+            if (si >= 0) sub.splice(si, 1);
+            if (sub.length === 0) target._moSubtree = null;
+        }
         if (__moObservers.indexOf(this) < 0) {
             __moObservers.push(this);
         }
         __moSyncCounts();
     }
     disconnect() {
+        for (var r = 0; r < this._regs.length; r++) {
+            __moRemoveTargetReg(this._regs[r].target, this);
+        }
         this._regs = [];
         this._records = [];
         var idx = __moObservers.indexOf(this);
@@ -5571,8 +5886,15 @@ function __sn(node) {
     return h;
 }
 function __sc(node) { var h=""; for(var i=0;i<node.childNodes.length;i++) h+=__sn(node.childNodes[i]); return h; }
-function __eh(s) { return s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }
-function __ea(s) { return String(s).replace(/&/g,"&amp;").replace(/"/g,"&quot;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }
+function __eh(s) {
+    if (s.indexOf("&") < 0 && s.indexOf("<") < 0 && s.indexOf(">") < 0) return s;
+    return s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+}
+function __ea(s) {
+    s = String(s);
+    if (s.indexOf("&") < 0 && s.indexOf('"') < 0 && s.indexOf("<") < 0 && s.indexOf(">") < 0) return s;
+    return s.replace(/&/g,"&amp;").replace(/"/g,"&quot;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+}
 
 function __treeWalkerAccept(node, whatToShow, filter) {
     if (!node) return 2;
@@ -5585,18 +5907,8 @@ function __treeWalkerAccept(node, whatToShow, filter) {
 }
 function __rawFirstChild(n) { return (n && n._childNodes && n._childNodes[0]) || null; }
 function __rawLastChild(n) { return (n && n._childNodes && n._childNodes[n._childNodes.length - 1]) || null; }
-function __rawNextSibling(n) {
-    var p = n && n._parentNode;
-    if (!p || !p._childNodes) return null;
-    var i = p._findChild ? p._findChild(n) : p._childNodes.indexOf(n);
-    return i >= 0 ? (p._childNodes[i + 1] || null) : null;
-}
-function __rawPrevSibling(n) {
-    var p = n && n._parentNode;
-    if (!p || !p._childNodes) return null;
-    var i = p._findChild ? p._findChild(n) : p._childNodes.indexOf(n);
-    return i > 0 ? p._childNodes[i - 1] : null;
-}
+function __rawNextSibling(n) { return (n && n._nextSibling) || null; }
+function __rawPrevSibling(n) { return (n && n._prevSibling) || null; }
 function __makeTreeWalker(root, whatToShow, filter) {
     var mask = whatToShow === undefined ? 0xFFFFFFFF : (whatToShow >>> 0);
     return {
@@ -5677,24 +5989,25 @@ function __makeTreeWalker(root, whatToShow, filter) {
         },
         nextNode: function () {
             var n = this.currentNode;
-            while (n) {
-                if (__rawFirstChild(n)) {
+            var r = 1;
+            while (true) {
+                while (r !== 2 && __rawFirstChild(n)) {
                     n = __rawFirstChild(n);
-                } else {
-                    while (n && n !== this.root && !__rawNextSibling(n)) n = n._parentNode;
-                    if (!n || n === this.root) return null;
-                    n = __rawNextSibling(n);
+                    r = __treeWalkerAccept(n, mask, filter);
+                    if (r === 1) { this.currentNode = n; return n; }
                 }
-                var r = __treeWalkerAccept(n, mask, filter);
+                var sib = null;
+                var tmp = n;
+                while (tmp) {
+                    if (tmp === this.root) return null;
+                    sib = __rawNextSibling(tmp);
+                    if (sib) { n = sib; break; }
+                    tmp = tmp._parentNode;
+                }
+                if (!sib) return null;
+                r = __treeWalkerAccept(n, mask, filter);
                 if (r === 1) { this.currentNode = n; return n; }
-                if (r === 2) {
-                    while (n && n !== this.root && !__rawNextSibling(n)) n = n._parentNode;
-                    if (!n || n === this.root) return null;
-                    n = __rawNextSibling(n);
-                    if (__treeWalkerAccept(n, mask, filter) === 1) { this.currentNode = n; return n; }
-                }
             }
-            return null;
         },
         previousNode: function () {
             var n = this.currentNode;
@@ -6016,7 +6329,7 @@ Document.prototype.write = function () {
     if (!html) return;
     var target = (this.currentScript && this.currentScript.parentNode) ? this.currentScript.parentNode : this.body;
     if (!target) return;
-    var parsed = typeof __parseHtml === "function" ? __parseHtml(html, target) : [];
+    var parsed = typeof __parseHtmlNodes === "function" ? __parseHtmlNodes(html, this, false) : [];
     var ref = (this.currentScript && this.currentScript.parentNode === target) ? this.currentScript.nextSibling : null;
     for (var j = 0; j < parsed.length; j++) {
         if (ref) __rawInsertBefore(target, parsed[j], ref);
@@ -6336,6 +6649,7 @@ var Range = class Range {
         }
         var anc = this.commonAncestorContainer;
         var toRemove = [];
+        var self = this;
         (function walk(n) {
             var kids = n.childNodes ? n.childNodes.slice() : [];
             for (var i = 0; i < kids.length; i++) {
@@ -6347,12 +6661,12 @@ var Range = class Range {
                 } else if (c.contains && (c.contains(sc) || c.contains(ec))) {
                     walk(c);
                 } else {
-                    var cmpStart = this._comparePoints(c.parentNode, c.parentNode._findChild(c), sc, so);
-                    var cmpEnd = this._comparePoints(c.parentNode, c.parentNode._findChild(c) + 1, ec, eo);
+                    var cmpStart = self._comparePoints(c.parentNode, c.parentNode._findChild(c), sc, so);
+                    var cmpEnd = self._comparePoints(c.parentNode, c.parentNode._findChild(c) + 1, ec, eo);
                     if (cmpStart >= 0 && cmpEnd <= 0) toRemove.push(c);
                 }
             }
-        }).call(this, anc);
+        })(anc);
         for (var j = 0; j < toRemove.length; j++) if (toRemove[j].parentNode) toRemove[j].parentNode.removeChild(toRemove[j]);
         this.collapse(true);
     }
@@ -6559,7 +6873,7 @@ var DOMMatrixReadOnly = class DOMMatrixReadOnly {
 var DOMMatrix = class DOMMatrix extends DOMMatrixReadOnly {};
 // The title: the window's, when script sets it (SoftN names its app's window
 // this way). It was a plain property, and the window kept the page's <title>.
-var __docTitle = '__PAGE_TITLE__';
+var __docTitle = (__zippBoot && __zippBoot.title != null) ? __zippBoot.title : '__PAGE_TITLE__';
 Object.defineProperty(doc, 'title', {
     get: function() { return __docTitle; },
     set: function(v) {
@@ -6683,10 +6997,20 @@ Element.prototype.clientLeft = 0;
 var __lastBoxes = new WeakMap();
 var __lastRects = new WeakMap();
 function __zippBox(el) {
+    var cache = el._boxCache;
+    if (cache && __zippHostLayoutEpoch > 0 && cache[0] === __zippHostLayoutEpoch && el.isConnected) {
+        return cache[1];
+    }
     var b = null;
     try { var s = __zippHostCall("box", String(el.__zid)); if (s) b = JSON.parse(s); } catch (e) {}
-    if (b) __lastBoxes.set(el, b);
-    else if (el.isConnected) b = __lastBoxes.get(el) || null;
+    if (b) {
+        __lastBoxes.set(el, b);
+        if (__zippHostLayoutEpoch > 0 && el.isConnected) {
+            el._boxCache = [__zippHostLayoutEpoch, b];
+        }
+    } else if (el.isConnected) {
+        b = __lastBoxes.get(el) || null;
+    }
     return b;
 }
 [["offsetWidth", 0], ["offsetHeight", 1], ["clientWidth", 2], ["clientHeight", 3]].forEach(function (pi) {
@@ -6810,6 +7134,8 @@ function IntersectionObserver(callback, options) {
     this.thresholds = rawT.map(Number).sort(function (a, b) { return a - b; });
     if (!this.thresholds.length) this.thresholds = [0];
 }
+var __ioDeliverPending = false;
+var __resizeDeliverPending = false;
 IntersectionObserver.prototype.observe = function (el) {
     if (!el) return;
     if (this._targets.some(function (t) { return t.el === el; })) return;
@@ -6818,17 +7144,13 @@ IntersectionObserver.prototype.observe = function (el) {
     this._targets.push(state);
     if (__intersectionObservers.indexOf(self) < 0) __intersectionObservers.push(self);
     if (!__resizeTimer) __resizeTimer = __zippSetTimer(__zippDeliverResizeObservations, 50, [], true);
-    __mcQueue.push(function () {
-        if (self._targets.indexOf(state) < 0) return;
-        try {
-            var entry = __computeIntersectionEntry(self, el);
-            state.lastBucket = __thresholdBucket(self.thresholds, entry.intersectionRatio, entry.isIntersecting);
-            state.lastBox = entry.boundingClientRect.width > 0 || entry.boundingClientRect.height > 0;
-            self._cb.call(self, [entry], self);
-        } catch (e) {
-            console.error("Uncaught (in IntersectionObserver callback) " + ((e && (e.stack || e.message)) || e));
-        }
-    });
+    if (!__ioDeliverPending) {
+        __ioDeliverPending = true;
+        __mcQueue.push(function () {
+            __ioDeliverPending = false;
+            __zippDeliverIntersectionUpdates();
+        });
+    }
 };
 IntersectionObserver.prototype.unobserve = function (el) {
     this._targets = this._targets.filter(function (t) { return t.el !== el; });
@@ -6884,7 +7206,7 @@ function __zippDeliverIntersectionUpdates() {
         }
         if (entries.length) {
             try { obs._cb.call(obs, entries, obs); }
-            catch (e) { console.error("Uncaught (in IntersectionObserver callback) " + ((e && (e.stack || e.message)) || e)); }
+            catch (e) { if (__isHostLimitErr(e)) throw e; console.error("Uncaught (in IntersectionObserver callback) " + ((e && (e.stack || e.message)) || e)); }
         }
     }
     return pending;
@@ -6926,7 +7248,7 @@ function __zippDeliverResizeObservations() {
         }
         if (entries.length) {
             try { obs._cb.call(obs, entries, obs); }
-            catch (e) { console.error("Uncaught (in ResizeObserver callback) " + ((e && (e.stack || e.message)) || e)); }
+            catch (e) { if (__isHostLimitErr(e)) throw e; console.error("Uncaught (in ResizeObserver callback) " + ((e && (e.stack || e.message)) || e)); }
         }
     }
     var pendingIO = __zippDeliverIntersectionUpdates();
@@ -6950,7 +7272,13 @@ var ResizeObserver = class ResizeObserver {
         if (this._targets.some(function (t) { return t.el === el; })) return;
         this._targets.push({ el: el, box: (opts && opts.box) || "content-box", last: null, gotBox: false, polls: 0 });
         if (__resizeObservers.indexOf(this) < 0) __resizeObservers.push(this);
-        __mcQueue.push(__zippDeliverResizeObservations);
+        if (!__resizeDeliverPending) {
+            __resizeDeliverPending = true;
+            __mcQueue.push(function () {
+                __resizeDeliverPending = false;
+                __zippDeliverResizeObservations();
+            });
+        }
         if (!__resizeTimer) __resizeTimer = __zippSetTimer(__zippDeliverResizeObservations, 50, [], true);
     }
     unobserve(el) {
@@ -7081,7 +7409,7 @@ __zippSeeded = true;
 // Timing API, which analytics scripts read on load.
 var __perfOrigin = Date.now();
 var __perfEntries = [{
-    name: "__PAGE_URL__",
+    name: (__zippBoot && __zippBoot.url) || "__PAGE_URL__",
     entryType: "navigation",
     startTime: 0,
     duration: 0,
@@ -7131,11 +7459,60 @@ var performance = {
     getEntriesByType: function (type) { return __perfEntries.filter(function (e) { return e.entryType === type; }); },
     clearMarks: function (n) { __perfEntries = __perfEntries.filter(function (e) { return e.entryType !== "mark" || (n !== undefined && e.name !== n); }); },
     clearMeasures: function (n) { __perfEntries = __perfEntries.filter(function (e) { return e.entryType !== "measure" || (n !== undefined && e.name !== n); }); },
-    setResourceTimingBufferSize: function () {},
-    clearResourceTimings: function () {},
+    setResourceTimingBufferSize: function (n) { __perfResourceLimit = Math.max(0, Number(n) || 250); },
+    clearResourceTimings: function () { __perfEntries = __perfEntries.filter(function (e) { return e.entryType !== "resource"; }); __perfResourceCount = 0; },
     toJSON: function () { return { timeOrigin: __perfOrigin }; },
     addEventListener: function () {}, removeEventListener: function () {},
 };
+var __perfResourceLimit = 250;
+var __perfResourceCount = 0;
+function __recordPerfResource(url, startTime, initiatorType, size, status) {
+    if (!url || __perfResourceLimit <= 0) return;
+    var name = String(url);
+    if (!/^(?:https?:|blob:|data:|file:)/i.test(name) && typeof URL === "function" && typeof location === "object" && location && location.href) {
+        try { name = new URL(name, location.href).href; } catch (_) {}
+    }
+    var end = performance.now();
+    var start = typeof startTime === "number" && startTime >= 0 ? Math.min(startTime, end) : end;
+    var bytes = Number(size) || 0;
+    var entry = {
+        name: name,
+        entryType: "resource",
+        startTime: start,
+        duration: Math.max(0, end - start),
+        initiatorType: initiatorType || "fetch",
+        nextHopProtocol: "h2",
+        workerStart: 0,
+        redirectStart: 0,
+        redirectEnd: 0,
+        fetchStart: start,
+        domainLookupStart: start,
+        domainLookupEnd: start,
+        connectStart: start,
+        connectEnd: start,
+        secureConnectionStart: start,
+        requestStart: start,
+        responseStart: end,
+        responseEnd: end,
+        transferSize: bytes,
+        encodedBodySize: bytes,
+        decodedBodySize: bytes,
+        responseStatus: Number(status) || 0,
+        toJSON: function () { return this; }
+    };
+    if (__perfResourceCount >= __perfResourceLimit) {
+        for (var i = 0; i < __perfEntries.length; i++) {
+            if (__perfEntries[i].entryType === "resource") {
+                __perfEntries.splice(i, 1);
+                __perfResourceCount--;
+                break;
+            }
+        }
+    }
+    __perfEntries.push(entry);
+    __perfResourceCount++;
+    if (typeof __notifyPerfObservers === "function") __notifyPerfObservers(entry);
+}
 function Plugin() {}
 function PluginArray() {}
 PluginArray.prototype = Object.create(Array.prototype);
@@ -7249,7 +7626,7 @@ var navigator = {
 };
 
 // Parse __PAGE_URL__ to populate location fields
-var __pageUrl = "__PAGE_URL__";
+var __pageUrl = (__zippBoot && __zippBoot.url) || "__PAGE_URL__";
 var __locUrl = {};
 (function() {
     if (typeof __zippHostCall === "function") {
@@ -7332,6 +7709,7 @@ var loc = {
         var base = oldURL.split("#")[0];
         this._hash = s;
         this._href = base + s;
+        __locationVersion++;
         try {
             var ev = new HashChangeEvent("hashchange", { bubbles: false, cancelable: false, oldURL: oldURL, newURL: this._href });
             if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") window.dispatchEvent(ev);
@@ -7369,34 +7747,45 @@ function __historyMove(u) {
         }
     }
     loc._href = p.href; loc._pathname = p.pathname; loc._search = p.search; loc._hash = p.hash;
+    __locationVersion++;
 }
+var __locationVersion = 0;
 function __getLocationHref() { return String(loc.href || ""); }
 
 var _rafId=0, _tid=1000;
-// Animation-frame callbacks, `[id, fn]`, waiting for the next frame. A frame
-// runs them all (`__zippRunAnimationFrame`); a callback that asks for another
-// frame lands in the new queue, not in the one being run. They used to be
-// called at once, inside `requestAnimationFrame` itself, so a render loop --
-// every WebGL page has one -- recursed instead of animating.
 var __rafQueue = [];
+var __rafPendingCount = 0;
 var __rafCancelled = Object.create(null);
 var __inRafBatch = false;
 function __zippRunAnimationFrame(now) {
     var batch = __rafQueue;
     __rafQueue = [];
+    __rafPendingCount = 0;
     __inRafBatch = true;
+    var deadline = batch.length > 1 ? Date.now() + 200 : 0;
+    var ran = 0;
     try {
         for (var i = 0; i < batch.length; i++) {
+            if (i > 0 && deadline && Date.now() >= deadline) {
+                var rest = batch.slice(i);
+                __rafQueue = __rafQueue.length ? rest.concat(__rafQueue) : rest;
+                __rafPendingCount = __rafQueue.length;
+                break;
+            }
             var id = batch[i][0];
             if (__rafCancelled[id]) { delete __rafCancelled[id]; continue; }
+            ran++;
             try { batch[i][1](now); }
-            catch (e) { env.log('error', 'animation frame callback threw: ' + ((e && (e.stack || e.message)) || e)); }
+            catch (e) {
+                if (__isHostLimitErr(e)) throw e;
+                env.log('error', 'animation frame callback threw: ' + ((e && (e.stack || e.message)) || e));
+            }
         }
     } finally {
         __inRafBatch = false;
-        __rafCancelled = Object.create(null);
+        if (__rafQueue.length === 0) __rafCancelled = Object.create(null);
     }
-    return batch.length;
+    return ran;
 }
 // A URL from script, resolved against the document's base URI (`<base href>` or page URL).
 function __zippAbsoluteUrl(u) {
@@ -7409,6 +7798,8 @@ function __zippAbsoluteUrl(u) {
 var __timerQueue = [];
 // Timers, by id: [due, fn, args, interval (0: once), order, noFastForward].
 var __timers = {};
+var __timerCount = 0;
+var __nextTimerAt = -1;
 var __timerCancelled = Object.create(null);
 var __timerOrder = 0;
 var __zippSettleUntil = Date.now() + 1000;
@@ -7416,46 +7807,75 @@ function __zippSetTimer(fn, ms, args, repeat, noFastForward) {
     var id = ++_tid;
     if (typeof fn !== "function") return id;
     ms = Math.max(0, +ms || 0);
-    __timers[id] = [Date.now() + ms, fn, args, repeat ? Math.max(ms, 4) : 0, __timerOrder++, !!noFastForward];
+    var dueAt = Date.now() + ms;
+    __timers[id] = [dueAt, fn, args, repeat ? Math.max(ms, 4) : 0, __timerOrder++, !!noFastForward];
+    __timerCount++;
+    if (__nextTimerAt < 0 || dueAt < __nextTimerAt) __nextTimerAt = dueAt;
     return id;
 }
 function __zippClearTimer(id) {
     if (Object.prototype.hasOwnProperty.call(__timers, id)) {
+        var wasDue = __timers[id][0];
         delete __timers[id];
-        return;
+        __timerCount = Math.max(0, __timerCount - 1);
+        if (__timerCount === 0) __nextTimerAt = -1;
+        else if (wasDue === __nextTimerAt) __nextTimerAt = -2; // recompute lazily
     }
     if (__timerQueue.length > 0) __timerCancelled[id] = true;
 }
 // Move the timers that are due into `__timerQueue`, earliest first.
 function __zippDueTimers() {
-    var now = Date.now(), settling = __zippSettleUntil > 0, due = [];
+    if (__timerQueue.length === 0) __timerCancelled = Object.create(null);
+    if (__timerCount === 0) return;
+    var now = Date.now(), settling = __zippSettleUntil > 0;
+    if (!settling && __nextTimerAt >= 0 && now < __nextTimerAt) return;
+    var due = [];
+    var minFuture = -1;
     for (var id in __timers) {
         var t = __timers[id];
-        if (t[0] <= now || (settling && !t[3] && !t[5] && t[0] <= __zippSettleUntil)) due.push(id);
+        if (t[0] <= now || (settling && !t[3] && !t[5] && t[0] <= __zippSettleUntil)) {
+            due.push(id);
+        } else if (minFuture < 0 || t[0] < minFuture) {
+            minFuture = t[0];
+        }
     }
-    if (due.length === 0) return;
+    if (due.length === 0) {
+        __nextTimerAt = minFuture;
+        return;
+    }
     due.sort(function (a, b) { return __timers[a][0] - __timers[b][0] || __timers[a][4] - __timers[b][4]; });
     for (var i = 0; i < due.length; i++) {
         var tid = due[i];
         var t = __timers[tid];
-        if (t[3]) t[0] = now + t[3]; else delete __timers[tid];
+        if (t[3]) {
+            t[0] = now + t[3];
+            if (minFuture < 0 || t[0] < minFuture) minFuture = t[0];
+        } else {
+            delete __timers[tid];
+            __timerCount = Math.max(0, __timerCount - 1);
+        }
         __timerQueue.push(function (id, fn, args) {
             return function () {
-                if (__timerCancelled[id]) { delete __timerCancelled[id]; return; }
+                if (__timerCancelled[id]) return;
                 fn.apply(window, args);
             };
         }(tid, t[1], t[2]));
     }
+    __nextTimerAt = __timerCount === 0 ? -1 : minFuture;
 }
 // Milliseconds until the next timer is due; -1 when there is none.
 function __zippNextTimer() {
     if (__timerQueue.length > 0 || __mcQueue.length > 0) return 0;
-    var next = -1, now = Date.now();
+    if (__timerCount === 0) return -1;
+    var now = Date.now();
+    if (__nextTimerAt >= 0) return Math.max(0, __nextTimerAt - now);
+    var minDue = -1;
     for (var id in __timers) {
-        var wait = Math.max(0, __timers[id][0] - now);
-        if (next < 0 || wait < next) next = wait;
+        var d = __timers[id][0];
+        if (minDue < 0 || d < minDue) minDue = d;
     }
-    return next;
+    __nextTimerAt = minDue;
+    return minDue < 0 ? -1 : Math.max(0, minDue - now);
 }
 // The page has settled: from now on timers keep real time.
 function __zippEndSettle() { __zippSettleUntil = 0; }
@@ -7836,9 +8256,13 @@ var BroadcastChannel = class BroadcastChannel extends EventTarget {
     constructor(name) { super(); this.name = String(name); this.onmessage = null; this.onmessageerror = null; this._closed = false; __broadcastChannels.push(this); }
     postMessage(data) {
         if (this._closed) throw new DOMException("Failed to execute 'postMessage' on 'BroadcastChannel': Channel is closed", "InvalidStateError");
-        var from = this, text = __zippClone.encode(data);
-        __broadcastChannels.forEach(function (to) {
-            if (to === from || to.name !== from.name) return;
+        var from = this;
+        // Validate cloneability even with 0 receivers, using fastBin=false so multiple
+        // receivers decode cleanly without double-revoking or leaking host blobs.
+        var text = __zippClone.encode(data, false);
+        var receivers = __broadcastChannels.filter(function (to) { return to !== from && !to._closed && to.name === from.name; });
+        if (receivers.length === 0) return;
+        receivers.forEach(function (to) {
             setTimeout(function () {
                 if (to._closed) return;
                 var ev = new MessageEvent("message", { data: __zippClone.decode(text), origin: location.origin });
@@ -8089,7 +8513,7 @@ function __zippEncodeBody(body, explicitCt) {
 function __zippTakeFetchBodyBytes(bodyId, fallbackText) {
     if (bodyId && typeof __zippHostCall === "function") {
         try {
-            var len = Number(__zippHostCall("take_fetch_body", String(bodyId))) || 0;
+            var len = Number(__zippHostCall("take_fetch_body", String(bodyId)));
             if (len > 0) {
                 if (__zippHostBytes.length < len) {
                     __zippHostBytes = new Uint8Array(Math.max(len, __zippHostBytes.length * 2));
@@ -8097,7 +8521,7 @@ function __zippTakeFetchBodyBytes(bodyId, fallbackText) {
                 __zippHostCall("take_bytes");
                 return __zippHostBytes.slice(0, len);
             }
-            return new Uint8Array(0);
+            if (len === 0) return new Uint8Array(0);
         } catch (e) {}
     }
     return new TextEncoder().encode(String(fallbackText || ""));
@@ -8273,6 +8697,7 @@ XMLHttpRequest.prototype.send = function(body) {
     var explicitCt = __headerNamed(self._headers, "content-type") || "";
     var encoded = __zippEncodeBody(body, explicitCt);
     var hdrJson = JSON.stringify(self._headers || {});
+    var reqStart = performance.now();
     self._emit("loadstart", new ProgressEvent("loadstart"));
     try {
         if (self._async && typeof __zippHostCall === "function") {
@@ -8283,12 +8708,14 @@ XMLHttpRequest.prototype.send = function(body) {
                     isXhr: true,
                     xhr: self,
                     url: resolvedUrl,
-                    credentials: creds
+                    credentials: creds,
+                    startTime: reqStart
                 };
                 return;
             }
             if (asyncRes && asyncRes.indexOf("SYNC:") === 0) {
                 var parsed = JSON.parse(asyncRes.slice(5));
+                __recordPerfResource(resolvedUrl, reqStart, "xmlhttprequest", parsed && parsed.body ? String(parsed.body).length : 0, parsed && parsed.status);
                 Promise.resolve().then(function() { self._finishResponse(parsed); });
                 return;
             }
@@ -8296,6 +8723,7 @@ XMLHttpRequest.prototype.send = function(body) {
         var raw = typeof __zippHostCall === "function"
             ? JSON.parse(__zippHostCall("http", method, resolvedUrl, encoded.body, encoded.contentType, creds, hdrJson, "{}"))
             : http.request(method, resolvedUrl, encoded.body, encoded.contentType);
+        __recordPerfResource(resolvedUrl, reqStart, "xmlhttprequest", raw && raw.body ? String(raw.body).length : 0, raw && raw.status);
         self._finishResponse(raw);
     } catch (e) {
         self._failResponse();
@@ -8656,18 +9084,41 @@ var Response = class Response {
         this.redirected = !!init.redirected;
         this.bodyUsed = false;
         this._body = body === undefined ? null : body;
-        this._stream = body instanceof ReadableStream ? body : null;
+        this._stream = body instanceof ReadableStream ? this._wrapStream(body) : null;
         if (!this.headers.has("content-type")) {
             if (body instanceof Blob && body.type) this.headers.set("content-type", body.type);
             else if (body instanceof URLSearchParams) this.headers.set("content-type", "application/x-www-form-urlencoded;charset=UTF-8");
             else if (typeof body === "string") this.headers.set("content-type", "text/plain;charset=UTF-8");
         }
     }
+    _wrapStream(stream) {
+        if (!stream || stream._zippResOwner === this) return stream;
+        var self_ = this;
+        var origGetReader = typeof stream.getReader === "function" ? stream.getReader.bind(stream) : null;
+        if (origGetReader) {
+            stream.getReader = function () {
+                var r = origGetReader.apply(stream, arguments);
+                if (!self_._cloning) self_.bodyUsed = true;
+                return r;
+            };
+        }
+        var origTee = typeof stream.tee === "function" ? stream.tee.bind(stream) : null;
+        if (origTee) {
+            stream._zippOrigTee = origTee;
+            stream.tee = function () {
+                var out = origTee.apply(stream, arguments);
+                if (!self_._cloning) self_.bodyUsed = true;
+                return out;
+            };
+        }
+        stream._zippResOwner = this;
+        return stream;
+    }
     get body() {
         if (this._body === null && !this._stream && !this._bytesProvider) return null;
         if (this._stream) return this._stream;
         var self_ = this;
-        this._stream = new ReadableStream({
+        this._stream = this._wrapStream(new ReadableStream({
             start: function (ctrl) {
                 var p = self_._readRawBytes();
                 p.then(function (u8) {
@@ -8675,9 +9126,7 @@ var Response = class Response {
                     ctrl.close();
                 }, function (e) { ctrl.error(e); });
             }
-        });
-        var origGetReader = this._stream.getReader.bind(this._stream);
-        this._stream.getReader = function () { self_.bodyUsed = true; return origGetReader(); };
+        }));
         return this._stream;
     }
     _readRawBytes() {
@@ -8723,9 +9172,15 @@ var Response = class Response {
     clone() {
         if (this.bodyUsed) throw new TypeError("Failed to execute 'clone' on 'Response': Response body is already used");
         if (this._stream && this._body instanceof ReadableStream) {
-            var pair = this._stream.tee();
-            this._stream = pair[0];
-            this._body = pair[0];
+            this._cloning = true;
+            var pair;
+            try {
+                pair = typeof this._stream._zippOrigTee === "function" ? this._stream._zippOrigTee() : this._stream.tee();
+            } finally {
+                this._cloning = false;
+            }
+            this._stream = this._wrapStream(pair[0]);
+            this._body = this._stream;
             return new Response(pair[1], { status: this.status, statusText: this.statusText, headers: this.headers, url: this.url, redirected: this.redirected, type: this.type });
         }
         var copy = new Response(this._body, { status: this.status, statusText: this.statusText, headers: this.headers, url: this.url, redirected: this.redirected, type: this.type });
@@ -9386,7 +9841,7 @@ function Option(text, value, defaultSelected, selected) {
 //
 // The host substitutes the OS colour scheme for the placeholder (the window
 // gives Stylo the same answer); left unsubstituted it reads as light.
-var __zippPrefersDark = "__PREFERS_DARK__" === "true";
+var __zippPrefersDark = __zippBoot ? !!__zippBoot.dark : ("__PREFERS_DARK__" === "true");
 function __zippMediaMatches(list) {
     function px(v) {
         var m = /^(-?[\d.]+)(px|em|rem)?$/.exec(v.trim());
@@ -9573,16 +10028,18 @@ var __isSecureOrigin = (function () {
     return false;
 })();
 
+var __bootVw = (__zippBoot && __zippBoot.vw) || __VIEWPORT_W__;
+var __bootVh = (__zippBoot && __zippBoot.vh) || __VIEWPORT_H__;
 var window = {
     document:doc,
     get location() { return loc; },
     set location(v) { if (v != null) loc.assign(String(v)); },
     navigator:navigator, performance:performance,
-    innerWidth:__VIEWPORT_W__, innerHeight:__VIEWPORT_H__, devicePixelRatio:1,
-    outerWidth:__VIEWPORT_W__, outerHeight:__VIEWPORT_H__,
+    innerWidth:__bootVw, innerHeight:__bootVh, devicePixelRatio:1,
+    outerWidth:__bootVw, outerHeight:__bootVh,
     scrollX:0, scrollY:0, pageXOffset:0, pageYOffset:0,
     screenX:0, screenY:0, screenLeft:0, screenTop:0,
-    screen:{ width:__VIEWPORT_W__, height:__VIEWPORT_H__, availWidth:__VIEWPORT_W__, availHeight:__VIEWPORT_H__, colorDepth:24, pixelDepth:24, orientation:{type:"landscape-primary",angle:0} },
+    screen:{ width:__bootVw, height:__bootVh, availWidth:__bootVw, availHeight:__bootVh, colorDepth:24, pixelDepth:24, orientation:{type:"landscape-primary",angle:0} },
     MessageChannel:MessageChannel,
     MutationObserver:MutationObserver, Event:Event, CustomEvent:CustomEvent,
     UIEvent:UIEvent, MouseEvent:MouseEvent, PointerEvent:PointerEvent, WheelEvent:WheelEvent,
@@ -9604,8 +10061,8 @@ var window = {
     AbortController:AbortController,
     sessionStorage:sessionStorage, localStorage:localStorage,
     getComputedStyle:__getComputedStyle,
-    requestAnimationFrame:function(fn){var id=++_rafId;if(typeof fn==="function")__rafQueue.push([id,fn]);return id;},
-    cancelAnimationFrame:function(id){for(var i=0;i<__rafQueue.length;i++){if(__rafQueue[i][0]===id){__rafQueue.splice(i,1);return;}}if(__inRafBatch)__rafCancelled[id]=true;},
+    requestAnimationFrame:function(fn){var id=++_rafId;if(typeof fn==="function"){__rafQueue.push([id,fn]);__rafPendingCount=__rafQueue.length;}return id;},
+    cancelAnimationFrame:function(id){for(var i=0;i<__rafQueue.length;i++){if(__rafQueue[i][0]===id){__rafQueue.splice(i,1);__rafPendingCount=__rafQueue.length;return;}}if(__inRafBatch)__rafCancelled[id]=true;},
     // Queue timer callbacks for post-script execution (calling them synchronously
     // causes the IIFE dispatch loop to exit prematurely from deeply nested throws)
     setTimeout:function(fn,ms){return __zippSetTimer(fn,ms,Array.prototype.slice.call(arguments,2),false);},
@@ -9656,7 +10113,7 @@ var window = {
     // that were due, and after other tasks.
     queueMicrotask:function(fn){
         if(typeof fn!=="function") throw new TypeError("Failed to execute 'queueMicrotask': parameter 1 is not of type 'Function'.");
-        __zippMicrotask(function(){ try{ fn(); }catch(e){ console.error("Uncaught (in queueMicrotask) "+((e&&(e.stack||e.message))||e)); } });
+        __zippMicrotask(function(){ try{ fn(); }catch(e){ if (__isHostLimitErr(e)) throw e; console.error("Uncaught (in queueMicrotask) "+((e&&(e.stack||e.message))||e)); } });
     },
     btoa:__btoa, atob:__atob,
     // Open in a new tab by default (requires user gesture in the host);
@@ -9768,11 +10225,12 @@ var window = {
                     return;
                 }
                 var hdrJson = JSON.stringify(hdrObj);
+                var reqStart = performance.now();
                 if (typeof __zippHostCall === "function") {
                     var asyncRes = __zippHostCall("http_async", method, String(url), bodyStr, contentType, credentials, hdrJson, optsJson);
                     if (asyncRes && asyncRes.indexOf("ASYNC:") === 0) {
                         var rid = asyncRes.slice(6);
-                        __zippPendingFetches[rid] = { resolve: resolve, reject: reject, url: String(url), credentials: credentials, signal: signal };
+                        __zippPendingFetches[rid] = { resolve: resolve, reject: reject, url: String(url), credentials: credentials, signal: signal, startTime: reqStart };
                         if (signal && typeof signal.addEventListener === "function") {
                             signal.addEventListener("abort", function () {
                                 var p = __zippPendingFetches[rid];
@@ -9785,7 +10243,9 @@ var window = {
                         return;
                     }
                     if (asyncRes && asyncRes.indexOf("SYNC:") === 0) {
-                        resolve(__zippBuildFetchResponse(JSON.parse(asyncRes.slice(5)), String(url), credentials));
+                        var syncParsed = JSON.parse(asyncRes.slice(5));
+                        __recordPerfResource(String(url), reqStart, "fetch", syncParsed && syncParsed.body ? String(syncParsed.body).length : 0, syncParsed && syncParsed.status);
+                        resolve(__zippBuildFetchResponse(syncParsed, String(url), credentials));
                         return;
                     }
                 }
@@ -9805,6 +10265,7 @@ var window = {
                 } else {
                     r = http.get(String(url));
                 }
+                __recordPerfResource(String(url), reqStart, "fetch", r && r.body ? String(r.body).length : 0, r && r.status);
                 resolve(__zippBuildFetchResponse(r, String(url), credentials));
             } catch(e) {
                 reject(e);
@@ -9865,7 +10326,9 @@ function __zippFetchComplete(reqId, ok, payload) {
             return;
         }
         try {
-            p.xhr._finishResponse(JSON.parse(payload));
+            var xhrParsed = JSON.parse(payload);
+            __recordPerfResource(p.url, p.startTime, "xmlhttprequest", xhrParsed && xhrParsed.body ? String(xhrParsed.body).length : 0, xhrParsed && xhrParsed.status);
+            p.xhr._finishResponse(xhrParsed);
         } catch (e) {
             p.xhr._failResponse();
         }
@@ -9878,6 +10341,7 @@ function __zippFetchComplete(reqId, ok, payload) {
     }
     try {
         var r = JSON.parse(payload);
+        __recordPerfResource(p.url, p.startTime, "fetch", r && r.body ? String(r.body).length : 0, r && r.status);
         p.resolve(__zippBuildFetchResponse(r, p.url, p.credentials));
     } catch (e) {
         p.reject(e);
@@ -10210,7 +10674,11 @@ function __zippViewportScrolled(sx, sy) {
         doc.documentElement._scrollLeft = sx;
         doc.documentElement._scrollTop = sy;
     }
-    if (typeof __zippOnLayoutUpdated === "function") { try { __zippOnLayoutUpdated(); } catch (e) {} }
+    // Scrolling never changes element box sizes: skip `ResizeObserver` host
+    // queries and evaluate only `IntersectionObserver` when observers exist.
+    if (__intersectionObservers.length && typeof __zippDeliverIntersectionUpdates === "function") {
+        try { __zippDeliverIntersectionUpdates(); } catch (e) {}
+    }
     var ev = new Event("scroll", { bubbles: true, cancelable: false });
     try { doc.dispatchEvent(ev); } catch (e) {}
 }
@@ -10278,13 +10746,18 @@ var __fl_doc_ref = doc;
 // properties), never through the attribute, so leaving this out of the
 // serialised HTML silently dropped every inline style a component set — the
 // project cards' `--project-accent` colour among them.
+var __kebabCache = Object.create(null);
 function __styleText(style) {
     var t = "";
     if (!style) return t;
     var imp = style._imp;
     for (var p in style) {
-        if (typeof style[p] !== "string" || style[p] === "" || p === "cssText" || p.indexOf("_") === 0) continue;
-        var prop = p === "cssFloat" ? "float" : (p.indexOf("--") === 0 ? p : p.replace(/[A-Z]/g, function (m) { return "-" + m.toLowerCase(); }));
+        if (typeof style[p] !== "string" || style[p] === "" || p === "cssText" || p.charCodeAt(0) === 95) continue;
+        var prop = __kebabCache[p];
+        if (prop === undefined) {
+            prop = p === "cssFloat" ? "float" : (p.charCodeAt(0) === 45 && p.charCodeAt(1) === 45 ? p : p.replace(/[A-Z]/g, function (m) { return "-" + m.toLowerCase(); }));
+            __kebabCache[p] = prop;
+        }
         t += prop + ":" + style[p] + (imp && imp[p] ? " !important" : "") + ";";
     }
     return t;

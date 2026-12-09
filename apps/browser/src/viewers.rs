@@ -305,6 +305,65 @@ pub(crate) fn fetch_document(url: &str, allow_download: bool) -> Result<FetchedD
     fetch_document_with_request(url, None, None, allow_download)
 }
 
+fn has_scheme(url: &str, scheme_with_colon: &str) -> bool {
+    url.get(..scheme_with_colon.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme_with_colon))
+}
+
+fn headers_have_nosniff(headers: &[(String, String)]) -> bool {
+    headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("x-content-type-options") && v.trim().eq_ignore_ascii_case("nosniff")
+    })
+}
+
+fn headermap_has_nosniff(headers: &reqwest::header::HeaderMap) -> bool {
+    headers
+        .get_all("x-content-type-options")
+        .iter()
+        .any(|v| v.to_str().is_ok_and(|s| s.trim().eq_ignore_ascii_case("nosniff")))
+}
+
+/// Classify a fetched `<iframe>` response, returning `(html_to_render, allow_scripts)`.
+/// Attachments are rejected; non-HTML responses (`text/plain`, JSON, images, PDFs) are
+/// rendered through safe viewer markup with `allow_scripts = false` so scripts never run.
+pub(crate) fn classify_iframe_response(
+    url: &str,
+    bytes: Vec<u8>,
+    raw_content_type: Option<&str>,
+    nosniff: bool,
+    is_attachment: bool,
+) -> Result<(String, bool), String> {
+    if is_attachment {
+        return Err("attachment download blocked in iframe".to_string());
+    }
+    let mime = raw_content_type
+        .map(|ct| ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
+        .filter(|m| !m.is_empty());
+    let mime_ref = mime.as_deref();
+    if mime_ref.is_some_and(is_html_mime)
+        || (mime_ref.is_none() && !nosniff && looks_like_html(&bytes))
+    {
+        let (text, _) = decode_text_bytes(&bytes, raw_content_type, true);
+        return Ok((text, true));
+    }
+    if mime_ref.is_some_and(is_text_mime) {
+        let (text, _) = decode_text_bytes(&bytes, raw_content_type, false);
+        return Ok((text_viewer_html(url, &text), false));
+    }
+    if mime_ref == Some("application/pdf") || (!nosniff && bytes.starts_with(b"%PDF-")) {
+        return pdf_viewer_html(url, &bytes, None).map(|h| (h, false));
+    }
+    let sniffed_img = if nosniff { None } else { sniff_image(&bytes) };
+    if let Some(image_mime) = sniffed_img.or(mime_ref.filter(|m| m.starts_with("image/"))) {
+        return Ok((image_viewer_html(url, &bytes, image_mime), false));
+    }
+    if mime_ref.is_none() && !nosniff && looks_like_text(&bytes) {
+        let (text, _) = decode_text_bytes(&bytes, raw_content_type, false);
+        return Ok((text_viewer_html(url, &text), false));
+    }
+    Err(format!("unsupported iframe content type ({})", mime_ref.unwrap_or("unknown")))
+}
+
 /// Load `url` as a top-level document (supporting both GET and HTML form POST,
 /// 20-hop manual redirects with per-hop `Set-Cookie` and Schemeful `SameSite`
 /// enforcement, `Referer` & `Sec-Fetch-Site` metadata, and HTTP `Refresh`).
@@ -314,7 +373,7 @@ pub(crate) fn fetch_document_with_request(
     initiator_url: Option<&str>,
     allow_download: bool,
 ) -> Result<FetchedDocument, String> {
-    if url.starts_with("data:") {
+    if has_scheme(url, "data:") {
         let (ct, bytes) = crate::decode_data_url(url)
             .ok_or_else(|| format!("invalid data URL: {url}"))?;
         let mime = ct
@@ -331,6 +390,7 @@ pub(crate) fn fetch_document_with_request(
             (!ct.is_empty()).then_some(ct.as_str()),
             None,
             false,
+            false,
             allow_download,
         )?;
         return Ok(FetchedDocument {
@@ -340,8 +400,8 @@ pub(crate) fn fetch_document_with_request(
             cacheable: false,
         });
     }
-    if url.starts_with("blob:") {
-        let (ct, bytes) = crate::lookup_blob(url)
+    if has_scheme(url, "blob:") {
+        let (ct, bytes) = crate::lookup_blob_for_navigation(url, initiator_url)
             .ok_or_else(|| format!("blob URL not found: {url}"))?;
         let mime = ct
             .split(';')
@@ -357,6 +417,7 @@ pub(crate) fn fetch_document_with_request(
             (!ct.is_empty()).then_some(ct.as_str()),
             None,
             false,
+            false,
             allow_download,
         )?;
         return Ok(FetchedDocument {
@@ -366,7 +427,7 @@ pub(crate) fn fetch_document_with_request(
             cacheable: false,
         });
     }
-    if url.starts_with("file:") {
+    if has_scheme(url, "file:") {
         let path = crate::parse_local_file_url(url)
             .ok_or_else(|| format!("invalid or remote file URL: {url}"))?;
         // An app (`--app`) shows its own files, not the machine's.
@@ -379,7 +440,7 @@ pub(crate) fn fetch_document_with_request(
         }
         let bytes = std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         let mime = mime_from_extension(&path);
-        let html = classify(url, bytes, mime.map(str::to_string), None, None, false, allow_download)?;
+        let html = classify(url, bytes, mime.map(str::to_string), None, None, false, false, allow_download)?;
         return Ok(FetchedDocument {
             html,
             final_url: url.to_string(),
@@ -404,6 +465,7 @@ pub(crate) fn fetch_document_with_request(
                     .trim()
                     .to_ascii_lowercase();
                 let mime = (!mime.is_empty()).then_some(mime);
+                let nosniff = headers_have_nosniff(&entry.headers);
                 let html = classify(
                     url,
                     entry.body.as_ref().clone(),
@@ -411,6 +473,7 @@ pub(crate) fn fetch_document_with_request(
                     raw_ct,
                     None,
                     false,
+                    nosniff,
                     allow_download,
                 )?;
                 return Ok(FetchedDocument {
@@ -439,7 +502,10 @@ pub(crate) fn fetch_document_with_request(
     };
     let mut cur_post = post;
     let mut cur_fragment: Option<String> = url.split_once('#').map(|(_, f)| f.to_string());
-    let mut cur_referer_src: Option<url::Url> = initiator_parsed.clone();
+    let cur_referer_src: Option<url::Url> = initiator_parsed.clone();
+    // Send `Sec-Fetch-User: ?1` only for user-initiated navigations (address bar
+    // or active user gesture), not background prefetches or unprompted redirects.
+    let is_user_activated = allow_download && (initiator_parsed.is_none() || crate::user_just_acted());
     let mut origin_header: Option<String> = if is_post {
         Some(
             initiator_parsed
@@ -514,8 +580,10 @@ pub(crate) fn fetch_document_with_request(
                 .header("Sec-Fetch-Dest", "document")
                 .header("Sec-Fetch-Mode", "navigate")
                 .header("Sec-Fetch-Site", sec_site)
-                .header("Sec-Fetch-User", "?1")
                 .header("Upgrade-Insecure-Requests", "1");
+            if is_user_activated {
+                req = req.header("Sec-Fetch-User", "?1");
+            }
 
             if let Some(ref orig) = origin_header
                 && cur_method == reqwest::Method::POST
@@ -609,8 +677,9 @@ pub(crate) fn fetch_document_with_request(
             } else if cross_origin_hop && origin_header.is_some() {
                 origin_header = Some("null".to_string());
             }
-            prev_hop_url = Some(cur_url.clone());
-            cur_referer_src = Some(cur_url);
+            prev_hop_url = Some(cur_url);
+            // Keep `cur_referer_src` pinned to the original navigation initiator across
+            // redirects per Fetch Standard §4.4 (never leak intermediate redirect URLs).
             cur_url = next_parsed;
             cur_url.set_fragment(None);
             hops += 1;
@@ -652,6 +721,7 @@ pub(crate) fn fetch_document_with_request(
             .trim()
             .to_ascii_lowercase();
         let mime = (!mime.is_empty()).then_some(mime);
+        let nosniff = headers_have_nosniff(&refreshed.headers) || headermap_has_nosniff(response.headers());
         let html = classify(
             &final_url,
             refreshed.body.as_ref().clone(),
@@ -659,6 +729,7 @@ pub(crate) fn fetch_document_with_request(
             raw_ct,
             None,
             false,
+            nosniff,
             allow_download,
         )?;
         return Ok(FetchedDocument {
@@ -720,6 +791,7 @@ pub(crate) fn fetch_document_with_request(
             cacheable: page_cacheable && is_html,
         });
     }
+    let nosniff = headermap_has_nosniff(&resp_headers);
     let mut html = classify(
         &final_url,
         bytes,
@@ -727,6 +799,7 @@ pub(crate) fn fetch_document_with_request(
         raw_ct.as_deref(),
         disposition_name,
         is_attachment,
+        nosniff,
         allow_download,
     )?;
     if let Some(ref rh) = refresh_hdr
@@ -743,6 +816,7 @@ pub(crate) fn fetch_document_with_request(
 }
 
 /// Decide what non-HTML-by-header content is, from its type and bytes.
+#[allow(clippy::too_many_arguments)]
 fn classify(
     url: &str,
     bytes: Vec<u8>,
@@ -750,6 +824,7 @@ fn classify(
     raw_content_type: Option<&str>,
     filename: Option<String>,
     force_attachment: bool,
+    nosniff: bool,
     allow_download: bool,
 ) -> Result<String, String> {
     if force_attachment {
@@ -762,17 +837,29 @@ fn classify(
         return Ok(download_page_html(url, &saved, bytes.len()));
     }
     let mime = mime.as_deref();
-    if mime == Some("application/pdf") || bytes.starts_with(b"%PDF-") {
-        return pdf_viewer_html(url, &bytes, None);
-    }
-    if let Some(image_mime) = sniff_image(&bytes).or(mime.filter(|m| m.starts_with("image/"))) {
-        return Ok(image_viewer_html(url, &bytes, image_mime));
-    }
-    if mime.is_some_and(is_html_mime) || (mime.is_none() && looks_like_html(&bytes)) {
+    // Respect explicit HTML and text MIME types BEFORE magic-byte sniffing so
+    // `text/plain` responses starting with `%PDF-` or image headers (including
+    // cached / 304 responses) are never elevated into PDF/image viewers.
+    if mime.is_some_and(is_html_mime) {
         let (text, _) = decode_text_bytes(&bytes, raw_content_type, true);
         return Ok(text);
     }
-    if mime.is_some_and(is_text_mime) || (mime.is_none() && looks_like_text(&bytes)) {
+    if mime.is_some_and(is_text_mime) {
+        let (text, _) = decode_text_bytes(&bytes, raw_content_type, false);
+        return Ok(text_viewer_html(url, &text));
+    }
+    if mime == Some("application/pdf") || (!nosniff && bytes.starts_with(b"%PDF-")) {
+        return pdf_viewer_html(url, &bytes, None);
+    }
+    let sniffed_img = if nosniff { None } else { sniff_image(&bytes) };
+    if let Some(image_mime) = sniffed_img.or(mime.filter(|m| m.starts_with("image/"))) {
+        return Ok(image_viewer_html(url, &bytes, image_mime));
+    }
+    if mime.is_none() && !nosniff && looks_like_html(&bytes) {
+        let (text, _) = decode_text_bytes(&bytes, raw_content_type, true);
+        return Ok(text);
+    }
+    if mime.is_none() && !nosniff && looks_like_text(&bytes) {
         let (text, _) = decode_text_bytes(&bytes, raw_content_type, false);
         return Ok(text_viewer_html(url, &text));
     }
@@ -788,7 +875,7 @@ fn classify(
 /// `zipp-save:` -- the PDF viewer's Save button. Fetches the file again,
 /// validates it as a PDF, writes it to Downloads, and returns the viewer with a note.
 pub(crate) fn save_pdf(url: &str) -> Result<String, String> {
-    let bytes = if url.starts_with("file:") {
+    let bytes = if has_scheme(url, "file:") {
         let path = crate::parse_local_file_url(url)
             .ok_or_else(|| format!("invalid or remote file URL: {url}"))?;
         if !crate::within_app_files(&path) {
@@ -799,7 +886,7 @@ pub(crate) fn save_pdf(url: &str) -> Result<String, String> {
             return Err(format!("{} exceeds {} MiB limit", path.display(), MAX_DOC_BYTES / (1024 * 1024)));
         }
         std::fs::read(&path).map_err(|e| e.to_string())?
-    } else if url.starts_with("http://") || url.starts_with("https://") {
+    } else if has_scheme(url, "http://") || has_scheme(url, "https://") {
         let ua = crate::active_user_agent();
         let response = crate::http_client()
             .get(url)

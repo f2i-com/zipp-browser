@@ -53,6 +53,7 @@ mod esm;
 mod event_bridge;
 mod frame_bus;
 mod js_opt;
+mod js_sandbox;
 mod seed;
 mod site_storage;
 #[cfg(windows)]
@@ -206,8 +207,8 @@ fn current_fetch_body_origin() -> String {
 }
 
 fn store_fetch_body_arc_for(scope: u64, origin: &str, bytes: Arc<Vec<u8>>) -> u64 {
-    const MAX_ENTRIES: usize = 96;
-    const MAX_TOTAL_BYTES: usize = 48 * 1024 * 1024;
+    const MAX_ENTRIES: usize = 256;
+    const MAX_TOTAL_BYTES: usize = 128 * 1024 * 1024;
     if bytes.len() > MAX_TOTAL_BYTES / 2 {
         return 0;
     }
@@ -794,18 +795,22 @@ fn main() {
             return;
         }
         CliAction::TestJs => {
+            js_sandbox::set_headless_mode(true);
             let ok = run_js_suite("TEST", include_str!("js_tests.js"), 10);
             std::process::exit(if ok { 0 } else { 1 });
         }
         CliAction::TestVm => {
+            js_sandbox::set_headless_mode(true);
             run_vm_test();
             return;
         }
         CliAction::TestCompat => {
+            js_sandbox::set_headless_mode(true);
             let ok = run_js_suite("COMPAT", include_str!("js_compat_tests.js"), 20);
             std::process::exit(if ok { 0 } else { 1 });
         }
         CliAction::Screenshot { out, url, width, height, mobile, incognito, no_chrome, clear_cache, clear_data, no_cache, user_agent } => {
+            js_sandbox::set_headless_mode(true);
             if incognito {
                 zipp_shell::profile::set_incognito(true);
             }
@@ -829,6 +834,7 @@ fn main() {
             std::process::exit(if ok { 0 } else { 1 });
         }
         CliAction::Reftest { pairs, results } => {
+            js_sandbox::set_headless_mode(true);
             let ok = reftest_batch(&pairs, &results);
             save_profile();
             std::process::exit(if ok { 0 } else { 1 });
@@ -842,6 +848,9 @@ fn main() {
             } else if clear_cache {
                 clear_browser_cache();
             }
+            // Pre-warm the invariant DOM shim ZBC bytecode Program on a background
+            // thread while the window and first HTTP request start up.
+            warm_shim_cache_in_background();
             if mobile {
                 MOBILE_VIEW.store(true, std::sync::atomic::Ordering::Relaxed);
             }
@@ -1083,7 +1092,7 @@ fn main() {
         system::new_page();
         #[cfg(target_os = "linux")]
         usb::new_page();
-        if let Some(prog) = take_next_progressive_nav() {
+        if let Some(prog) = take_next_progressive_nav(&url) {
             let final_html = render_initial_html(&url, &html, true);
             let mut doc = build_document(&final_html, config);
             let flid_map = event_bridge::build_flid_map(doc.as_ref());
@@ -1239,11 +1248,21 @@ fn run_js_suite(tag: &str, tests: &str, max_failures: usize) -> bool {
         return false;
     };
     crate::blog!("[{tag}] {passed}/{} passed", passed + failed);
-    for i in 0..max_failures {
+    let mut printed = 0usize;
+    let total_e = match state.eval_in_context("_e.length") {
+        Ok(JsValue::Number(n)) if n.is_finite() && n > 0.0 => n as usize,
+        _ => max_failures,
+    };
+    for i in 0..total_e {
+        if printed >= max_failures {
+            break;
+        }
         if let Ok(JsValue::String(s)) = state.eval_in_context(&format!("_e[{i}] || ''"))
-            && !s.is_empty() {
-                crate::blog!("[{tag}]   {s}");
-            }
+            && !s.is_empty()
+        {
+            crate::blog!("[{tag}]   {s}");
+            printed += 1;
+        }
     }
     failed == 0.0
 }
@@ -1377,26 +1396,32 @@ fn prerender_linked_pages(html: &str, base_url: &str) {
     }
     let mut links = Vec::new();
     let mut pos = 0;
-    while let Some(idx) = html[pos..].find("href=\"") {
+    while pos < html.len()
+        && let Some(idx) = html[pos..].find("href=\"")
+    {
         let start = pos + idx + 6;
-        if let Some(end) = html[start..].find('"') {
-            let href = &html[start..start + end];
-            let lower = href.to_ascii_lowercase();
-            let destructive = lower.contains("logout")
-                || lower.contains("signout")
-                || lower.contains("sign-out")
-                || lower.contains("log-out")
-                || lower.contains("delete")
-                || lower.contains("remove");
-            if !destructive
-                && href.starts_with("http")
-                && looks_like_page(href)
-                && !links.contains(&href.to_string())
-            {
-                links.push(href.to_string());
-            }
+        if start >= html.len() {
+            break;
         }
-        pos = start + html[start..].chars().next().map_or(1, char::len_utf8);
+        let Some(end) = html[start..].find('"') else {
+            break;
+        };
+        let href = &html[start..start + end];
+        let lower = href.to_ascii_lowercase();
+        let destructive = lower.contains("logout")
+            || lower.contains("signout")
+            || lower.contains("sign-out")
+            || lower.contains("log-out")
+            || lower.contains("delete")
+            || lower.contains("remove");
+        if !destructive
+            && (lower.starts_with("http://") || lower.starts_with("https://"))
+            && looks_like_page(href)
+            && !links.contains(&href.to_string())
+        {
+            links.push(href.to_string());
+        }
+        pos = start + end + 1;
     }
 
     let origin = url::Url::parse(base_url).ok().map(|u| u.origin());
@@ -1538,19 +1563,39 @@ fn fetch_subresource_get_bytes(
     let initial_same_origin = !page_origin_opaque
         && cur_url.origin().ascii_serialization() == page_origin;
 
-    // Only reuse `"sub"` cache entries when same-origin (or non-CORS classic script)
-    // and credentials are not `"omit"` so cross-origin CORS headers are never bypassed.
+    // Partition cross-origin CORS subresource cache entries by `(page_origin, creds)`
+    // and strictly validate persisted `Access-Control-Allow-Origin` /
+    // `Access-Control-Allow-Credentials` headers on every hit so cross-origin ES
+    // modules (e.g. esm.sh, unpkg, CDNs) hit the HTTP cache safely without ever
+    // bypassing CORS checks or cross-contaminating origins.
     let cache = zipp_shell::cache::global();
-    let can_use_cache = creds != CredentialsMode::Omit && (!enforce_cors || initial_same_origin);
+    let is_cross_origin_cors = enforce_cors && !initial_same_origin;
+    let creds_tag = match creds {
+        CredentialsMode::Include => "inc",
+        CredentialsMode::SameOrigin => "same",
+        CredentialsMode::Omit => "omit",
+    };
+    let cache_kind_owned: String = if is_cross_origin_cors {
+        format!("sub-cors|{page_origin}|{creds_tag}")
+    } else {
+        "sub".to_string()
+    };
+    let cache_kind = cache_kind_owned.as_str();
+    let can_use_cache = is_cross_origin_cors || creds != CredentialsMode::Omit;
     let revalidate = if can_use_cache {
-        match cache.lookup("sub", url) {
+        match cache.lookup(cache_kind, url) {
             zipp_shell::cache::Lookup::Fresh(entry) => {
-                return Ok((
-                    entry.status,
-                    entry.url,
-                    entry.content_type,
-                    entry.body.as_ref().clone(),
-                ));
+                if !is_cross_origin_cors
+                    || cors_allows_cached_headers(&entry.headers, &page_origin, creds)
+                {
+                    return Ok((
+                        entry.status,
+                        entry.url,
+                        entry.content_type,
+                        entry.body.as_ref().clone(),
+                    ));
+                }
+                None
             }
             zipp_shell::cache::Lookup::Revalidate(entry) => Some(entry),
             zipp_shell::cache::Lookup::Miss => None,
@@ -1711,12 +1756,19 @@ fn fetch_subresource_get_bytes(
         && hops == 0
         && let Some(prev) = revalidate
     {
-        let refreshed = cache.revalidate_304("sub", url, prev, final_resp.headers());
-        return Ok((
-            refreshed.status,
-            refreshed.url,
-            refreshed.content_type,
-            refreshed.body.as_ref().clone(),
+        let refreshed = cache.revalidate_304(cache_kind, url, prev, final_resp.headers());
+        if !is_cross_origin_cors
+            || cors_allows_cached_headers(&refreshed.headers, &page_origin, creds)
+        {
+            return Ok((
+                refreshed.status,
+                refreshed.url,
+                refreshed.content_type,
+                refreshed.body.as_ref().clone(),
+            ));
+        }
+        return Err(format!(
+            "TypeError: Failed to fetch: {final_url} does not allow {origin_to_send} to read it"
         ));
     }
     let resp_headers = final_resp.headers().clone();
@@ -1726,8 +1778,12 @@ fn fetch_subresource_get_bytes(
         .unwrap_or("")
         .to_string();
     let bytes = read_response_capped(final_resp, MAX_HTTP_RESPONSE_BYTES, &final_url)?;
-    if can_use_cache && hops == 0 && final_url == url && (!enforce_cors || !tainted_cross_origin) {
-        cache.store("sub", url, status, &resp_headers, bytes.clone());
+    if can_use_cache
+        && hops == 0
+        && final_url == url
+        && (!enforce_cors || !tainted_cross_origin || is_cross_origin_cors)
+    {
+        cache.store(cache_kind, url, status, &resp_headers, bytes.clone());
     }
     Ok((status, final_url, raw_ct, bytes))
 }
@@ -1860,16 +1916,14 @@ var __zippDrainStats = { rounds: 0, timers: 0, micro: 0 };
 function __zippDrainQueues(rounds, frames) {
     // Returns how many callbacks ran, so the host can stop settling once the
     // page is genuinely quiet instead of always burning a fixed number of
-    // rounds.
+    // rounds. Hard-capped in both callback count and wall-clock time so
+    // recursive MessageChannel/timer chains can never freeze a frame.
     var did = 0;
-    // Up to `frames` animation frames run too, once the other queues are
-    // empty, so that work a page defers to `requestAnimationFrame` (a first
-    // WebGL frame, a menu opening after a click) lands before the page is read
-    // back. They do not count as work done: a page that redraws every frame
-    // would otherwise never settle. Its later frames come from the window
-    // (`__zippAnimationFrame`).
+    var maxItems = 64;
+    var deadline = Date.now() + 16;
     frames = frames || 0;
-    for (var i = 0; i < rounds; i++) {
+    for (var i = 0; i < rounds && did < maxItems; i++) {
+        if (i > 0 && Date.now() >= deadline) break;
         __zippDueTimers();
         if (__timerQueue.length === 0 && __mcQueue.length === 0) {
             if (__rafQueue.length === 0 || frames <= 0) break;
@@ -1877,21 +1931,20 @@ function __zippDrainQueues(rounds, frames) {
             __zippRunAnimationFrame(performance.now());
             continue;
         }
-        // Report, never swallow. A page's real work happens in these callbacks
-        // — React commits its first render from one — so an empty catch here
-        // turns a broken app into a blank page with no explanation.
         __zippDrainStats.rounds++;
-        while (__timerQueue.length > 0) {
+        while (__timerQueue.length > 0 && did < maxItems) {
             __zippDrainStats.timers++;
             did++;
             try { __timerQueue.shift()(); }
-            catch (e) { env.log('error', 'timer callback threw: ' + ((e && (e.stack || e.message)) || e)); }
+            catch (e) { if (typeof __isHostLimitErr === "function" && __isHostLimitErr(e)) throw e; env.log('error', 'timer callback threw: ' + ((e && (e.stack || e.message)) || e)); }
+            if ((did & 7) === 0 && Date.now() >= deadline) break;
         }
-        while (__mcQueue.length > 0) {
+        while (__mcQueue.length > 0 && did < maxItems) {
             __zippDrainStats.micro++;
             did++;
             try { __mcQueue.shift()(); }
-            catch (e) { env.log('error', 'microtask threw: ' + ((e && (e.stack || e.message)) || e)); }
+            catch (e) { if (typeof __isHostLimitErr === "function" && __isHostLimitErr(e)) throw e; env.log('error', 'microtask threw: ' + ((e && (e.stack || e.message)) || e)); }
+            if ((did & 7) === 0 && Date.now() >= deadline) break;
         }
     }
     return did;
@@ -1918,7 +1971,7 @@ function __zippRunTask(allowFrame) {
     if (q) {
         __zippDrainStats.rounds++;
         try { q.shift()(); }
-        catch (e) { env.log('error', (q === __timerQueue ? 'timer callback' : 'microtask') + ' threw: ' + ((e && (e.stack || e.message)) || e)); }
+        catch (e) { if (typeof __isHostLimitErr === "function" && __isHostLimitErr(e)) throw e; env.log('error', (q === __timerQueue ? 'timer callback' : 'microtask') + ' threw: ' + ((e && (e.stack || e.message)) || e)); }
         return 1;
     }
     if (allowFrame && __rafQueue.length > 0) {
@@ -2092,6 +2145,7 @@ function __zippRunListeners(handlers, type, target, currentTarget, phase, detail
             if (typeof fn === "function") fn.call(currentTarget, ev);
             else if (fn && typeof fn.handleEvent === "function") fn.handleEvent(ev);
         } catch (e) {
+            if (typeof __isHostLimitErr === "function" && __isHostLimitErr(e)) throw e;
             env.log('error', 'listener for "' + type + '" threw: ' +
                 ((e && (e.stack || e.message)) || e));
         }
@@ -2238,6 +2292,7 @@ function __zippDispatchFullEvent(targetNid, type, details, bubbles, cancelable) 
                 var ret = propFn.call(node, ev);
                 if (ret === false) ev.preventDefault();
             } catch (e) {
+                if (typeof __isHostLimitErr === "function" && __isHostLimitErr(e)) throw e;
                 env.log('error', 'on' + type + ' handler threw: ' +
                     ((e && (e.stack || e.message)) || e));
             }
@@ -2345,6 +2400,17 @@ function __zippFire(target, type) {
     }
 }
 
+// Mirror native DOM focus/blur into `document._activeElement` even when no JS
+// `focus`/`blur` listener is registered on the target or ancestors.
+function __zippSyncActiveElement(targetNid, isFocus) {
+    var target = __nodesById[targetNid] || null;
+    if (isFocus && target && target.nodeType === 1) {
+        document._activeElement = target;
+    } else if (!isFocus && (!target || document._activeElement === target)) {
+        document._activeElement = null;
+    }
+}
+
 // What was picked in an <input type=file>'s dialog, as JSON
 // `[[path, relativePath, size, modifiedMs], ...]`: the input's `files` now,
 // and its `input` and `change` events, as a browser fires them.
@@ -2354,8 +2420,13 @@ function __zippFilesChosen(nid, json) {
     var files = JSON.parse(json).map(function (f) { return __zippChosenFile(f[0], f[1], f[2], f[3]); });
     files.item = function (i) { return this[i] || null; };
     input._files = files;
-    __zippFire(input, "input");
-    __zippFire(input, "change");
+    if (typeof __zippDispatchFullEvent === "function") {
+        __zippDispatchFullEvent(nid, "input", "{}", true, false);
+        __zippDispatchFullEvent(nid, "change", "{}", true, false);
+    } else {
+        __zippFire(input, "input");
+        __zippFire(input, "change");
+    }
     return files.length;
 }
 
@@ -2539,6 +2610,109 @@ pub(crate) fn is_subdocument() -> bool {
     IS_SUBDOCUMENT.with(|c| c.get())
 }
 
+/// HTML `<iframe>` sandbox capability flags, intersected across nested frames
+/// so a descendant iframe can never weaken an ancestor's sandbox restrictions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SandboxFlags {
+    pub(crate) scripts: bool,
+    pub(crate) same_origin: bool,
+    pub(crate) forms: bool,
+    pub(crate) top_navigation: bool,
+    pub(crate) top_navigation_by_user_activation: bool,
+    pub(crate) popups: bool,
+    pub(crate) pointer_lock: bool,
+    pub(crate) allow_fullscreen: bool,
+}
+
+impl SandboxFlags {
+    pub(crate) const fn unrestricted() -> Self {
+        Self {
+            scripts: true,
+            same_origin: true,
+            forms: true,
+            top_navigation: true,
+            top_navigation_by_user_activation: true,
+            popups: true,
+            pointer_lock: true,
+            allow_fullscreen: true,
+        }
+    }
+
+    pub(crate) fn from_attr(sandbox_attr: Option<&str>, allow_fullscreen_attr: bool) -> Self {
+        let Some(tokens) = sandbox_attr else {
+            return Self::unrestricted();
+        };
+        let mut flags = Self {
+            scripts: false,
+            same_origin: false,
+            forms: false,
+            top_navigation: false,
+            top_navigation_by_user_activation: false,
+            popups: false,
+            pointer_lock: false,
+            allow_fullscreen: allow_fullscreen_attr,
+        };
+        for tok in tokens.split_ascii_whitespace() {
+            if tok.eq_ignore_ascii_case("allow-scripts") {
+                flags.scripts = true;
+            } else if tok.eq_ignore_ascii_case("allow-same-origin") {
+                flags.same_origin = true;
+            } else if tok.eq_ignore_ascii_case("allow-forms") {
+                flags.forms = true;
+            } else if tok.eq_ignore_ascii_case("allow-top-navigation") {
+                flags.top_navigation = true;
+            } else if tok.eq_ignore_ascii_case("allow-top-navigation-by-user-activation") {
+                flags.top_navigation_by_user_activation = true;
+            } else if tok.eq_ignore_ascii_case("allow-popups") {
+                flags.popups = true;
+            } else if tok.eq_ignore_ascii_case("allow-pointer-lock") {
+                flags.pointer_lock = true;
+            }
+        }
+        flags
+    }
+
+    pub(crate) const fn intersect(self, other: Self) -> Self {
+        Self {
+            scripts: self.scripts && other.scripts,
+            same_origin: self.same_origin && other.same_origin,
+            forms: self.forms && other.forms,
+            top_navigation: self.top_navigation && other.top_navigation,
+            top_navigation_by_user_activation: self.top_navigation_by_user_activation
+                && other.top_navigation_by_user_activation,
+            popups: self.popups && other.popups,
+            pointer_lock: self.pointer_lock && other.pointer_lock,
+            allow_fullscreen: self.allow_fullscreen && other.allow_fullscreen,
+        }
+    }
+}
+
+thread_local! {
+    static CURRENT_SANDBOX_FLAGS: std::cell::Cell<SandboxFlags> =
+        const { std::cell::Cell::new(SandboxFlags::unrestricted()) };
+}
+
+pub(crate) struct SandboxGuard {
+    prev: SandboxFlags,
+}
+
+impl SandboxGuard {
+    pub(crate) fn enter(flags: SandboxFlags) -> Self {
+        let prev = CURRENT_SANDBOX_FLAGS.with(|c| c.replace(flags));
+        Self { prev }
+    }
+}
+
+impl Drop for SandboxGuard {
+    fn drop(&mut self) {
+        CURRENT_SANDBOX_FLAGS.with(|c| c.set(self.prev));
+    }
+}
+
+pub(crate) fn current_sandbox_flags() -> SandboxFlags {
+    CURRENT_SANDBOX_FLAGS.with(|c| c.get())
+}
+
 /// This thread works for `page`, whatever the window goes on to show.
 pub(crate) fn set_thread_page(page: String) {
     THREAD_PAGE.with(|p| *p.borrow_mut() = Some(page));
@@ -2720,16 +2894,8 @@ fn blob_allowed_for_caller(entry: &BlobEntry) -> bool {
     if entry.origin != "null" {
         caller_origin == entry.origin
     } else {
-        caller_scope == 0 || entry.scope == 0 || entry.scope == caller_scope
+        caller_scope != 0 && entry.scope == caller_scope
     }
-}
-
-pub(crate) fn lookup_blob(url: &str) -> Option<(String, Vec<u8>)> {
-    BLOB_STORE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(url)
-        .map(|e| (e.mime.clone(), e.bytes.clone()))
 }
 
 pub(crate) fn lookup_blob_for_caller(url: &str) -> Option<(String, Vec<u8>)> {
@@ -2741,8 +2907,52 @@ pub(crate) fn lookup_blob_for_caller(url: &str) -> Option<(String, Vec<u8>)> {
         .map(|e| (e.mime.clone(), e.bytes.clone()))
 }
 
-pub(crate) fn lookup_blob_bytes(url: &str) -> Option<Vec<u8>> {
-    lookup_blob(url).map(|(_, bytes)| bytes)
+pub(crate) fn lookup_blob_for_navigation(
+    url: &str,
+    initiator_url: Option<&str>,
+) -> Option<(String, Vec<u8>)> {
+    let store = BLOB_STORE.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = store.get(url)?;
+    let Some(init) = initiator_url else {
+        return Some((entry.mime.clone(), entry.bytes.clone()));
+    };
+    let init_origin = web_origin(init)
+        .map(|o| o.ascii_serialization())
+        .unwrap_or_else(|| "null".to_string());
+    let allowed = if entry.origin != "null" {
+        entry.origin == init_origin
+    } else {
+        let scope = async_fetch::current_scope();
+        (scope != 0 && entry.scope == scope) || init_origin == "null"
+    };
+    allowed.then(|| (entry.mime.clone(), entry.bytes.clone()))
+}
+
+pub(crate) fn lookup_blob_bytes(
+    url: &str,
+    initiator: Option<&url::Url>,
+    allow_same_origin: bool,
+) -> Option<Vec<u8>> {
+    let store = BLOB_STORE.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = store.get(url)?;
+    if entry.origin != "null" {
+        if !allow_same_origin {
+            return None;
+        }
+        let init_origin = initiator
+            .filter(|u| matches!(u.scheme(), "http" | "https"))
+            .map(|u| u.origin().ascii_serialization())
+            .unwrap_or_else(|| "null".to_string());
+        if init_origin != entry.origin {
+            return None;
+        }
+    } else if let Some(init) = initiator
+        && matches!(init.scheme(), "http" | "https")
+        && allow_same_origin
+    {
+        return None;
+    }
+    Some(entry.bytes.clone())
 }
 
 pub(crate) fn revoke_blob_for_caller(url: &str) {
@@ -2765,7 +2975,10 @@ pub(crate) fn drop_blobs_for_scope(scope: u64) {
 /// Decode a `data:[<mediatype>][;base64],<data>` URI into `(mime_type, bytes)`.
 pub(crate) fn decode_data_url(url: &str) -> Option<(String, Vec<u8>)> {
     use base64::Engine as _;
-    let rest = url.strip_prefix("data:")?;
+    let rest = url
+        .get(..5)
+        .filter(|p| p.eq_ignore_ascii_case("data:"))
+        .map(|_| &url[5..])?;
     let (meta, payload) = rest.split_once(',')?;
     let mut is_base64 = false;
     let mut mime = String::new();
@@ -2826,7 +3039,9 @@ fn guess_mime_from_url(url: &str) -> &'static str {
 pub(crate) fn fetch_media_bytes(url: &str) -> Option<(String, Vec<u8>)> {
     use std::io::Read as _;
     const MAX_INMEM_VIDEO_BYTES: u64 = 64 * 1024 * 1024;
-    if !url.starts_with("http://") && !url.starts_with("https://") {
+    if !url.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        && !url.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
         return None;
     }
     let cache = zipp_shell::cache::global();
@@ -2863,6 +3078,7 @@ pub(crate) fn fetch_media_bytes(url: &str) -> Option<(String, Vec<u8>)> {
     if resp.content_length().is_some_and(|len| len > MAX_INMEM_VIDEO_BYTES) {
         return None;
     }
+    let redirected = resp.url().as_str() != url;
     let resp_headers = resp.headers().clone();
     let mime = resp_headers
         .get(reqwest::header::CONTENT_TYPE)
@@ -2875,7 +3091,9 @@ pub(crate) fn fetch_media_bytes(url: &str) -> Option<(String, Vec<u8>)> {
     if bytes.len() as u64 > MAX_INMEM_VIDEO_BYTES || bytes.is_empty() {
         return None;
     }
-    cache.store("sub", url, status, &resp_headers, bytes.clone());
+    if !redirected {
+        cache.store("sub", url, status, &resp_headers, bytes.clone());
+    }
     Some((mime, bytes))
 }
 
@@ -2885,7 +3103,7 @@ fn fetch_bytes_for_page(url: &str) -> Result<(u16, Vec<u8>), String> {
 }
 
 fn fetch_bytes_with_mime(url: &str, creds: CredentialsMode) -> Result<(u16, String, Vec<u8>), String> {
-    if url.starts_with("file:") {
+    if url.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("file:")) {
         let path = parse_local_file_url(url)
             .ok_or_else(|| format!("Error: GET {url}: invalid or remote file path"))?;
         if !page_may_read(&path) {
@@ -2965,6 +3183,34 @@ fn cors_allows_headers(headers: &reqwest::header::HeaderMap, origin: &str, creds
 
 fn cors_allows(resp: &reqwest::blocking::Response, origin: &str, creds: CredentialsMode) -> bool {
     cors_allows_headers(resp.headers(), origin, creds)
+}
+
+/// Same Fetch §4.9 CORS check against lowercase header pairs stored in `HttpCache`.
+fn cors_allows_cached_headers(
+    headers: &[(String, String)],
+    origin: &str,
+    creds: CredentialsMode,
+) -> bool {
+    let mut acao_vals = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("access-control-allow-origin"))
+        .map(|(_, v)| v.trim());
+    let Some(allowed) = acao_vals.next() else {
+        return false;
+    };
+    if acao_vals.next().is_some() {
+        return false;
+    }
+    if creds.is_include() {
+        let acac = headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("access-control-allow-credentials"))
+            .map(|(_, v)| v.trim())
+            .unwrap_or("");
+        allowed == origin && acac == "true"
+    } else {
+        allowed == "*" || allowed == origin
+    }
 }
 
 /// A request a form could not make (a PUT, a JSON POST, custom headers) asks first.
@@ -3291,6 +3537,8 @@ fn browser_host_call_ctx(ctx: &mut dyn HostCtx, kind: &str, args: &[String]) -> 
             worker::terminate(args.first().and_then(|a| a.parse().ok()).unwrap_or(0));
             Ok(String::new())
         }
+        // Per-page boot parameters for the precompiled invariant DOM shim (`dom_shim.js`).
+        "page_init" => Ok(PAGE_INIT_JSON.with(|p| p.borrow().clone())),
         // `url.<part> = value` (`URL`'s setters).
         "url_set" => worker::url_set(
             args.first().map(String::as_str).unwrap_or_default(),
@@ -3300,20 +3548,25 @@ fn browser_host_call_ctx(ctx: &mut dyn HostCtx, kind: &str, args: &[String]) -> 
         // Pre-process dynamically loaded `<script>` code through `js_opt::prepare_script`
         // (same compatibility & register-limit rewrites as static page scripts).
         "prepare_script" => {
+            let _wd_pause = js_sandbox::pause_watchdog();
             let src = args.first().map(String::as_str).unwrap_or_default();
             Ok(js_opt::prepare_script(src))
         }
         // A module the page imports as it runs that was not linked up front:
         // it, and what it imports that the page lacks, as script to evaluate.
         "esm_link" => {
+            let _wd_pause = js_sandbox::pause_watchdog();
             let url = args.first().cloned().unwrap_or_default();
             let linked: std::collections::HashSet<String> =
                 serde_json::from_str(args.get(1).map(String::as_str).unwrap_or("[]")).unwrap_or_default();
+            let known_async: std::collections::HashSet<String> =
+                serde_json::from_str(args.get(2).map(String::as_str).unwrap_or("[]")).unwrap_or_default();
             let map = IMPORT_MAP.with(|m| m.borrow().clone());
             let resolve_module = |base: &str, spec: &str| map.resolve_specifier(base, spec, &resolve);
             let out = esm::link_more_lazy_with_redirects(
                 &[url],
                 &linked,
+                &known_async,
                 false,
                 map.fingerprint(),
                 &fetch_module_with_final_url,
@@ -3406,7 +3659,7 @@ fn browser_host_call_ctx(ctx: &mut dyn HostCtx, kind: &str, args: &[String]) -> 
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(0);
             let Some(bytes) = read_fetch_body(body_id) else {
-                return Ok("0".to_string());
+                return Ok("-1".to_string());
             };
             let len = bytes.len();
             PENDING_BYTES.with(|p| *p.borrow_mut() = bytes.as_ref().clone());
@@ -3416,6 +3669,7 @@ fn browser_host_call_ctx(ctx: &mut dyn HostCtx, kind: &str, args: &[String]) -> 
         // `take_bytes`; report its status, contentType and length, so the shim
         // can make the scratch array big enough first.
         "http_bytes" => {
+            let _wd_pause = js_sandbox::pause_watchdog();
             let url = resolve_page_url(args.first().map(String::as_str).unwrap_or_default());
             let creds = CredentialsMode::from_arg(args.get(1).map(String::as_str).unwrap_or_default());
             let (status, mime, bytes) = fetch_bytes_with_mime(&url, creds)?;
@@ -3457,6 +3711,9 @@ fn browser_host_call_ctx(ctx: &mut dyn HostCtx, kind: &str, args: &[String]) -> 
         // `requestFullscreen()` ("1") and `exitFullscreen()` ("0").
         "fullscreen" => {
             let on = args.first().is_some_and(|a| a == "1");
+            if on && !current_sandbox_flags().allow_fullscreen {
+                return Ok("0".into());
+            }
             // Going full screen takes the person's doing (leaving does not for
             // the top-level document; embedded iframes always need a gesture).
             if (on || is_subdocument()) && !user_just_acted() {
@@ -3473,7 +3730,7 @@ fn browser_host_call_ctx(ctx: &mut dyn HostCtx, kind: &str, args: &[String]) -> 
                 push_window_request(WindowRequest::PointerLock { scope, flid: None });
                 return Ok("1".into());
             }
-            if !user_just_acted() {
+            if !current_sandbox_flags().pointer_lock || !user_just_acted() {
                 return Ok("0".into());
             }
             let Some(flid) = arg.parse::<u32>().ok().filter(|&n| n > 0) else {
@@ -3541,7 +3798,10 @@ fn browser_host_call_ctx(ctx: &mut dyn HostCtx, kind: &str, args: &[String]) -> 
         #[cfg(not(any(windows, target_os = "linux")))]
         "gpu" => Err("Error: WebGPU is not available on this platform".into()),
         // An image's size, for `naturalWidth` and `load`.
-        "image_info" => viewers::image_info(&resolve_page_url(args.first().map(String::as_str).unwrap_or_default())),
+        "image_info" => {
+            let _wd_pause = js_sandbox::pause_watchdog();
+            viewers::image_info(&resolve_page_url(args.first().map(String::as_str).unwrap_or_default()))
+        }
         _ => browser_host_call(kind, args),
     }
 }
@@ -3625,10 +3885,13 @@ fn browser_host_call(kind: &str, args: &[String]) -> Result<String, String> {
             console::push(console::Level::from_name(level), message);
             Ok(String::new())
         }
-        "http" => match prepare_http_request(args)? {
-            PreparedHttp::Immediate(json) => Ok(json),
-            PreparedHttp::Network(req) => execute_network_http(*req),
-        },
+        "http" => {
+            let _wd_pause = js_sandbox::pause_watchdog();
+            match prepare_http_request(args)? {
+                PreparedHttp::Immediate(json) => Ok(json),
+                PreparedHttp::Network(req) => execute_network_http(*req),
+            }
+        }
         "http_async" => match prepare_http_request(args)? {
             PreparedHttp::Immediate(json) => Ok(format!("SYNC:{json}")),
             PreparedHttp::Network(req) => {
@@ -3637,6 +3900,7 @@ fn browser_host_call(kind: &str, args: &[String]) -> Result<String, String> {
                         .ok_or_else(|| "Error: async fetch queue unavailable".to_string())?;
                     Ok(format!("ASYNC:{req_id}"))
                 } else {
+                    let _wd_pause = js_sandbox::pause_watchdog();
                     let json = execute_network_http(*req)?;
                     Ok(format!("SYNC:{json}"))
                 }
@@ -3802,8 +4066,8 @@ fn browser_host_call(kind: &str, args: &[String]) -> Result<String, String> {
             if raw.is_empty() {
                 return Ok(String::new());
             }
-            if !user_just_acted() {
-                crate::blog!("[NAV] blocked unprompted window.open popup: {raw}");
+            if !current_sandbox_flags().popups || !user_just_acted() {
+                crate::blog!("[NAV] blocked unprompted or sandboxed window.open popup: {raw}");
                 return Ok(String::new());
             }
             let base = page_url();
@@ -3933,9 +4197,9 @@ fn prepare_http_request(args: &[String]) -> Result<PreparedHttp, String> {
     }
 
     if method == reqwest::Method::GET
-        && (resolved.starts_with("file:")
-            || resolved.starts_with("blob:")
-            || resolved.starts_with("data:"))
+        && (resolved.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("file:"))
+            || resolved.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("blob:"))
+            || resolved.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:")))
     {
         let (status, mime, bytes) = fetch_bytes_with_mime(&resolved, creds)?;
         let body_id = store_fetch_body(bytes.clone());
@@ -3987,6 +4251,37 @@ fn prepare_http_request(args: &[String]) -> Result<PreparedHttp, String> {
                 }
             }
             _ => {}
+        }
+    }
+    if fetch_mode == FetchMode::NoCors {
+        if !matches!(
+            method,
+            reqwest::Method::GET | reqwest::Method::HEAD | reqwest::Method::POST
+        ) {
+            return Err(format!(
+                "TypeError: Failed to fetch: method {} is not allowed in no-cors mode",
+                method.as_str()
+            ));
+        }
+        extra_headers.retain(|(k, _)| {
+            matches!(
+                k.to_ascii_lowercase().as_str(),
+                "accept" | "accept-language" | "content-language"
+            )
+        });
+        let ct_essence = content_type
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if !ct_essence.is_empty()
+            && !matches!(
+                ct_essence.as_str(),
+                "text/plain" | "application/x-www-form-urlencoded" | "multipart/form-data"
+            )
+        {
+            content_type.clear();
         }
     }
     let has_auth_header = extra_headers
@@ -5093,7 +5388,7 @@ fn render_page(
         };
         push_window_request(WindowRequest::Title(window_title));
     }
-    let out = wrap_with_toolbar(&out, url);
+    let out = ensure_standards_doctype(&out);
     let post_ms = t_post.elapsed().as_millis();
 
     let fetch = fetch_ms.map(|ms| format!("{ms}ms")).unwrap_or_else(|| "-".to_string());
@@ -5138,7 +5433,7 @@ fn render_initial_html(url: &str, html: &str, keep_loading: bool) -> String {
         format!("{active_title} — Zipp Browser")
     };
     push_window_request(WindowRequest::Title(window_title));
-    wrap_with_toolbar(&out, url)
+    ensure_standards_doctype(&out)
 }
 
 /// Minimal lightweight shell shown immediately when launching the browser onto
@@ -5164,7 +5459,7 @@ pub(crate) struct PreparedPageScripts {
     pub(crate) nav_gen: u64,
     pub(crate) seed_json: String,
     pub(crate) import_map: esm::ImportMap,
-    pub(crate) shim_prog: String,
+    pub(crate) page_init_json: String,
     pub(crate) classic_records: Vec<(devtools::ScriptKind, String, String, Option<String>)>,
     pub(crate) prepared_scripts: Vec<(String, String, bool, usize)>,
     pub(crate) esm_loaded_modules: Vec<(String, String)>,
@@ -5177,8 +5472,9 @@ pub(crate) struct PreparedPageScripts {
     pub(crate) esm_link_ms: u128,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct ProgressiveNavStart {
+    url: String,
     tab_id: u64,
     nav_gen: u64,
     fetch_scope: u64,
@@ -5191,8 +5487,10 @@ pub(crate) enum ProgressivePayload {
 }
 
 static LAST_VIEWPORT: Mutex<(u32, u32)> = Mutex::new(INITIAL_WINDOW_SIZE);
-static NEXT_NAV_PROGRESSIVE: Mutex<Option<ProgressiveNavStart>> = Mutex::new(None);
-static PROGRESSIVE_READY: Mutex<Option<ProgressivePayload>> = Mutex::new(None);
+static NEXT_NAV_PROGRESSIVE: std::sync::LazyLock<Mutex<std::collections::VecDeque<ProgressiveNavStart>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::VecDeque::new()));
+static PROGRESSIVE_READY: std::sync::LazyLock<Mutex<std::collections::HashMap<(u64, u64), ProgressivePayload>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 
 fn last_viewport() -> (u32, u32) {
     *LAST_VIEWPORT.lock().unwrap_or_else(|e| e.into_inner())
@@ -5205,34 +5503,52 @@ fn set_last_viewport(vp: (u32, u32)) {
 }
 
 fn set_next_progressive_nav(info: Option<ProgressiveNavStart>) {
-    *NEXT_NAV_PROGRESSIVE.lock().unwrap_or_else(|e| e.into_inner()) = info;
-}
-
-fn take_next_progressive_nav() -> Option<ProgressiveNavStart> {
-    NEXT_NAV_PROGRESSIVE.lock().unwrap_or_else(|e| e.into_inner()).take()
-}
-
-fn set_progressive_payload(payload: ProgressivePayload) {
-    *PROGRESSIVE_READY.lock().unwrap_or_else(|e| e.into_inner()) = Some(payload);
-}
-
-pub(crate) fn take_progressive_payload(tab_id: u64, nav_gen: u64) -> Option<ProgressivePayload> {
-    let mut guard = PROGRESSIVE_READY.lock().unwrap_or_else(|e| e.into_inner());
-    let matches = match guard.as_ref() {
-        Some(ProgressivePayload::Ready(p)) => p.tab_id == tab_id && p.nav_gen == nav_gen,
-        Some(ProgressivePayload::NoScripts { tab_id: t, nav_gen: g }) => *t == tab_id && *g == nav_gen,
-        None => false,
-    };
-    if matches {
-        guard.take()
-    } else {
-        None
+    let mut q = NEXT_NAV_PROGRESSIVE.lock().unwrap_or_else(|e| e.into_inner());
+    match info {
+        Some(entry) => {
+            q.retain(|e| tabs::is_active_nav_gen(e.tab_id, e.nav_gen));
+            while q.len() >= 8 {
+                q.pop_front();
+            }
+            q.push_back(entry);
+        }
+        None => q.clear(),
     }
 }
 
+fn take_next_progressive_nav(url: &str) -> Option<ProgressiveNavStart> {
+    let mut q = NEXT_NAV_PROGRESSIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let pos = q
+        .iter()
+        .rposition(|e| e.url == url && tabs::is_active_nav_gen(e.tab_id, e.nav_gen))?;
+    let hit = q.remove(pos);
+    q.retain(|e| tabs::is_active_nav_gen(e.tab_id, e.nav_gen));
+    hit
+}
+
+fn set_progressive_payload(payload: ProgressivePayload) {
+    let key = match &payload {
+        ProgressivePayload::Ready(p) => (p.tab_id, p.nav_gen),
+        ProgressivePayload::NoScripts { tab_id, nav_gen } => (*tab_id, *nav_gen),
+    };
+    let mut map = PROGRESSIVE_READY.lock().unwrap_or_else(|e| e.into_inner());
+    map.retain(|&(t, g), _| tabs::is_active_nav_gen(t, g));
+    if map.len() >= 8 {
+        map.clear();
+    }
+    map.insert(key, payload);
+}
+
+pub(crate) fn take_progressive_payload(tab_id: u64, nav_gen: u64) -> Option<ProgressivePayload> {
+    let mut map = PROGRESSIVE_READY.lock().unwrap_or_else(|e| e.into_inner());
+    let hit = map.remove(&(tab_id, nav_gen));
+    map.retain(|&(t, g), _| tabs::is_active_nav_gen(t, g));
+    hit
+}
+
 pub(crate) fn clear_pending_progressive() {
-    *NEXT_NAV_PROGRESSIVE.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    *PROGRESSIVE_READY.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    NEXT_NAV_PROGRESSIVE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    PROGRESSIVE_READY.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 /// The page shown when a load fails.
@@ -5335,13 +5651,13 @@ pub(crate) fn note_user_gesture(scope: u64) {
     *LAST_GESTURE.lock().unwrap_or_else(|e| e.into_inner()) = (scope, since_start());
 }
 
-fn user_just_acted() -> bool {
+pub(crate) fn user_just_acted() -> bool {
     let (g_scope, last) = *LAST_GESTURE.lock().unwrap_or_else(|e| e.into_inner());
     if last == u64::MAX || since_start().saturating_sub(last) >= 5000 {
         return false;
     }
     let cur = async_fetch::current_scope();
-    cur == 0 || g_scope == 0 || g_scope == cur
+    g_scope == 0 || g_scope == cur
 }
 
 /// What page script asks of its window, for the event bridge to carry out
@@ -5610,7 +5926,7 @@ fn screenshot(url: &str, out_path: &str, width: u32, height: u32) -> bool {
                     );
                     // Same rebuild the event bridge performs, so this harness
                     // exercises the real path rather than an approximation.
-                    let body = rerender_body(&updated, url) + &toolbar_markup(url);
+                    let body = rerender_body(&updated, url);
                     final_html = final_html
                         .split_once("<body")
                         .and_then(|(head, rest)| {
@@ -6127,6 +6443,16 @@ fn run_zipp_js_with_scope(
     viewport: (u32, u32),
     preallocated_scope: Option<u64>,
 ) -> Option<(String, String, ScriptState)> {
+    run_zipp_js_with_scope_and_origin(html, page_url, page_url, viewport, preallocated_scope)
+}
+
+fn run_zipp_js_with_scope_and_origin(
+    html: &str,
+    base_url_for_scripts: &str,
+    origin_url: &str,
+    viewport: (u32, u32),
+    preallocated_scope: Option<u64>,
+) -> Option<(String, String, ScriptState)> {
     // Grow the stack here rather than at each call site. JS recursion itself is
     // safe — zipp-vm keeps JS frames in an explicit Vec, not the native stack —
     // but PARSING and COMPILING a bundle is recursive over the AST on the native
@@ -6134,7 +6460,7 @@ fn run_zipp_js_with_scope(
     // default thread stack. The prerender worker used to skip this and crashed
     // the process a few pages in.
     stacker::maybe_grow(64 * 1024 * 1024, 64 * 1024 * 1024, || {
-        run_zipp_js_inner(html, page_url, viewport, preallocated_scope)
+        run_zipp_js_inner(html, base_url_for_scripts, origin_url, viewport, preallocated_scope)
     })
 }
 
@@ -6373,57 +6699,168 @@ fn extract_script_plan(html: &str, page_url: &str) -> Option<ScriptPlan> {
     })
 }
 
-fn build_shim_prog(html: &str, page_url: &str, viewport: (u32, u32)) -> String {
+thread_local! {
+    /// Per-page boot config read once by `dom_shim.js` via `__zippHostCall("page_init")`
+    /// during `run_init()`, allowing `BASE_SHIM` to be precompiled once into ZBC bytecode.
+    static PAGE_INIT_JSON: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+struct PageInitGuard {
+    prev: String,
+}
+
+impl PageInitGuard {
+    fn enter(json: &str) -> Self {
+        let prev = PAGE_INIT_JSON.with(|p| std::mem::replace(&mut *p.borrow_mut(), json.to_string()));
+        Self { prev }
+    }
+}
+
+impl Drop for PageInitGuard {
+    fn drop(&mut self) {
+        PAGE_INIT_JSON.with(|p| *p.borrow_mut() = std::mem::take(&mut self.prev));
+    }
+}
+
+fn fnv1a_64_pair(a: &[u8], b: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &byte in a.iter().chain(std::iter::once(&0xff)).chain(b.iter()) {
+        h ^= u64::from(byte);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Decode a cached binary ZBC `Program` from disk (keyed by `ZIPP_VM_VERSION` +
+/// source hash) or compile `source` to ZBC once and persist it for instant cold
+/// starts on future launches.
+pub(crate) fn load_or_compile_zbc_program(
+    kind: &str,
+    source: &str,
+) -> Result<zipp_vm::bytecode_ir::bytecode::Program, String> {
+    let ver = env!("ZIPP_VM_VERSION");
+    let hash = fnv1a_64_pair(ver.as_bytes(), source.as_bytes());
+    let cache_path = zipp_shell::profile::dir().map(|dir| {
+        dir.join("shim_cache")
+            .join(format!("{kind}_{ver}_{hash:016x}.zbc"))
+    });
+    if let Some(ref path) = cache_path
+        && let Ok(bytes) = std::fs::read(path)
+        && let Ok(prog) = zipp_vm::bytecode_ir::codec::decode(&bytes, None)
+    {
+        return Ok(prog);
+    }
+    let zbc = zipp_vm::zbc::encode_js_source(source, false)?;
+    if let Some(ref path) = cache_path
+        && let Some(parent) = path.parent()
+        && std::fs::create_dir_all(parent).is_ok()
+    {
+        let tmp = path.with_extension("zbc.tmp");
+        if std::fs::write(&tmp, &zbc).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+    zipp_vm::bytecode_ir::codec::decode(&zbc, None)
+}
+
+fn base_shim_source() -> &'static str {
     static BASE_SHIM: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    let base_shim = BASE_SHIM.get_or_init(|| {
-        let dom_shim = platform_shim_desktop(&format!("{}\n{}", include_str!("console_shim.js"), include_str!("dom_shim.js")));
+    BASE_SHIM.get_or_init(|| {
+        let dom_shim = platform_shim_desktop(&format!(
+            "{}\n{}",
+            include_str!("console_shim.js"),
+            include_str!("dom_shim.js")
+        ));
+        let boot_trailer = r#"
+if (typeof __zippBoot === "object" && __zippBoot) {
+  if (__zippBoot.zipp && typeof __zippDefNavLazy === "function") __zippDefNavLazy("zipp", "zipp", []);
+  if (__zippBoot.ua && typeof __zippSetUserAgent === "function") __zippSetUserAgent(__zippBoot.ua, __zippBoot.plat || "", __zippBoot.vendor || "");
+  if (__zippBoot.mobile && typeof __zippSetMobileMode === "function") __zippSetMobileMode(true);
+  if ((__zippBoot.hasParent || __zippBoot.referrer) && typeof __zippSetFrameContext === "function") __zippSetFrameContext(!!__zippBoot.hasParent, !!__zippBoot.parentIsTop, __zippBoot.referrer || "");
+}
+"#;
         let combined = format!(
-            "{HOST_PRELUDE_JS}\n{dom_shim}\n{LAZY_OPTIONAL_SHIMS_JS}\n{}",
+            "{HOST_PRELUDE_JS}\n{dom_shim}\n{LAZY_OPTIONAL_SHIMS_JS}\n{}\n{boot_trailer}",
             include_str!("canvas_core_shim.js"),
         );
-        strip_js_shim(&combined)
-    });
-    let escaped_url = js_quoted(page_url);
-    let escaped_title = js_quoted(&page_title(html));
-    let vw_str = viewport.0.to_string();
-    let vh_str = viewport.1.to_string();
-    let dark_str = if system_prefers_dark() { "true" } else { "false" };
-    let mut shim_prog = replace_placeholders(
-        base_shim,
-        &[
-            ("__PAGE_URL__", escaped_url.as_str()),
-            ("__PAGE_TITLE__", escaped_title.as_str()),
-            ("__VIEWPORT_W__", vw_str.as_str()),
-            ("__VIEWPORT_H__", vh_str.as_str()),
-            ("__PREFERS_DARK__", dark_str),
-        ],
-    );
-    if system::allowed() {
-        shim_prog.push_str("\nif (typeof __zippDefNavLazy === \"function\") __zippDefNavLazy(\"zipp\", \"zipp\", []);\n");
+        let neutralized = replace_placeholders(
+            &combined,
+            &[
+                ("__PAGE_URL__", "about:blank"),
+                ("__PAGE_TITLE__", ""),
+                ("__VIEWPORT_W__", "1280"),
+                ("__VIEWPORT_H__", "800"),
+                ("__PREFERS_DARK__", "false"),
+            ],
+        );
+        strip_js_shim(&neutralized)
+    })
+}
+
+fn cached_dom_shim_program() -> Result<&'static zipp_vm::bytecode_ir::bytecode::Program, String> {
+    static PROG: std::sync::OnceLock<Result<zipp_vm::bytecode_ir::bytecode::Program, String>> =
+        std::sync::OnceLock::new();
+    match PROG.get_or_init(|| {
+        let t0 = std::time::Instant::now();
+        let res = js_sandbox::guarded_compile("dom_shim_zbc", || {
+            load_or_compile_zbc_program("dom_shim", base_shim_source())
+        });
+        if res.is_ok() {
+            crate::blog!(
+                "[PERF] Precompiled DOM shim bytecode ready in {}ms",
+                t0.elapsed().as_millis()
+            );
+        }
+        res
+    }) {
+        Ok(p) => Ok(p),
+        Err(e) => Err(e.clone()),
     }
+}
+
+fn warm_shim_cache_in_background() {
+    let _ = std::thread::Builder::new()
+        .name("zipp-shim-warmup".into())
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            let _ = cached_dom_shim_program();
+        });
+}
+
+fn build_page_init_json(html: &str, page_url: &str, viewport: (u32, u32)) -> String {
     let active_ua = active_user_agent();
-    if active_ua != USER_AGENT {
-        let (plat, vendor) = settings::navigator_metadata(&active_ua);
-        shim_prog.push_str(&format!(
-            "\nif (typeof __zippSetUserAgent === \"function\") __zippSetUserAgent(\"{}\", \"{}\", \"{}\");\n",
-            js_quoted(&active_ua),
-            js_quoted(plat),
-            js_quoted(vendor),
-        ));
-    }
-    if is_mobile_view() {
-        shim_prog.push_str("\nif (typeof __zippSetMobileMode === \"function\") __zippSetMobileMode(true);\n");
-    }
+    let (ua, plat, vendor) = if active_ua != USER_AGENT {
+        let (p, v) = settings::navigator_metadata(&active_ua);
+        (Some(active_ua), p, v)
+    } else {
+        (None, "", "")
+    };
     let rel = frame_bus::frame_relation(async_fetch::current_scope());
-    if rel.has_parent || !rel.referrer.is_empty() {
-        shim_prog.push_str(&format!(
-            "\nif (typeof __zippSetFrameContext === \"function\") __zippSetFrameContext({}, {}, \"{}\");\n",
-            if rel.has_parent { "true" } else { "false" },
-            if rel.parent_is_top { "true" } else { "false" },
-            js_quoted(&rel.referrer),
-        ));
-    }
-    shim_prog
+    serde_json::json!({
+        "url": page_url,
+        "title": page_title(html),
+        "vw": viewport.0,
+        "vh": viewport.1,
+        "dark": system_prefers_dark(),
+        "zipp": system::allowed(),
+        "ua": ua,
+        "plat": plat,
+        "vendor": vendor,
+        "mobile": is_mobile_view(),
+        "hasParent": rel.has_parent,
+        "parentIsTop": rel.parent_is_top,
+        "referrer": rel.referrer,
+    })
+    .to_string()
+}
+
+fn boot_dom_shim_state() -> Result<(ScriptState, u128), String> {
+    let t0 = std::time::Instant::now();
+    let prog = cached_dom_shim_program()?;
+    let st = js_sandbox::guarded_compile("dom_shim_boot", || {
+        ScriptState::from_validated_program(prog.clone())
+    })?;
+    Ok((st, t0.elapsed().as_millis()))
 }
 
 type PreparedClassic = (
@@ -6487,8 +6924,9 @@ fn fetch_and_prepare_classic_scripts(
 
     let mut records: Vec<(devtools::ScriptKind, String, String, Option<String>)> =
         Vec::with_capacity(slots_ref.len());
-    let mut prepared_scripts: Vec<(String, String, bool, usize)> =
+    let mut raw_scripts: Vec<(String, String, bool, usize)> =
         Vec::with_capacity(slots_ref.len());
+    let mut total_bytes = 0usize;
     for (i, slot) in slots_ref.iter().enumerate() {
         let (kind, script_url, source, is_defer, dom_idx) = match slot {
             ScriptSlot::External { url, defer, dom_idx } => match fetched_ext.remove(&i) {
@@ -6531,9 +6969,54 @@ fn fetch_and_prepare_classic_scripts(
             }
             _ => patched,
         };
-        let prepared = js_opt::prepare_script_owned(patched);
-        prepared_scripts.push((script_url, prepared, is_defer, dom_idx));
+        total_bytes += patched.len();
+        raw_scripts.push((script_url, patched, is_defer, dom_idx));
     }
+
+    // Parallelize `oxc` AST pre-compilation across classic scripts when multiple
+    // non-trivial bundles are present, preserving exact document execution order.
+    let prepared_scripts: Vec<(String, String, bool, usize)> =
+        if raw_scripts.len() >= 2 && total_bytes >= 8192 {
+            let max_threads = std::thread::available_parallelism()
+                .map_or(4, |n| n.get())
+                .min(raw_scripts.len())
+                .min(8);
+            let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            type PreparedScriptItem = (String, String, bool, usize);
+            let slots: Vec<Mutex<Option<PreparedScriptItem>>> =
+                raw_scripts.into_iter().map(|p| Mutex::new(Some(p))).collect();
+            let slots_ref = &slots;
+            std::thread::scope(|s| {
+                for _ in 0..max_threads {
+                    s.spawn(|| loop {
+                        let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= slots_ref.len() {
+                            break;
+                        }
+                        let taken = slots_ref[i]
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take();
+                        if let Some((script_url, patched, is_defer, dom_idx)) = taken {
+                            let prepared = js_opt::prepare_script_owned(patched);
+                            *slots_ref[i].lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some((script_url, prepared, is_defer, dom_idx));
+                        }
+                    });
+                }
+            });
+            slots
+                .into_iter()
+                .filter_map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
+                .collect()
+        } else {
+            raw_scripts
+                .into_iter()
+                .map(|(script_url, patched, is_defer, dom_idx)| {
+                    (script_url, js_opt::prepare_script_owned(patched), is_defer, dom_idx)
+                })
+                .collect()
+        };
     (records, prepared_scripts)
 }
 
@@ -6589,14 +7072,29 @@ fn prepare_page_scripts(
     tab_id: u64,
     nav_gen: u64,
 ) -> Option<PreparedPageScripts> {
+    prepare_page_scripts_with_origin(html, page_url, page_url, viewport, fetch_scope, tab_id, nav_gen)
+}
+
+fn prepare_page_scripts_with_origin(
+    html: &str,
+    script_base_url: &str,
+    origin_url: &str,
+    viewport: (u32, u32),
+    fetch_scope: u64,
+    tab_id: u64,
+    nav_gen: u64,
+) -> Option<PreparedPageScripts> {
     stacker::maybe_grow(64 * 1024 * 1024, 64 * 1024 * 1024, || {
-        let _page_guard = ThreadPageGuard::enter(page_url);
+        let _page_guard = ThreadPageGuard::enter(origin_url);
         let _fetch_guard = async_fetch::ScopeGuard::enter(fetch_scope);
-        let plan = extract_script_plan(html, page_url)?;
+        let plan = extract_script_plan(html, script_base_url)?;
         if nav_gen != 0 && !tabs::is_active_nav_gen(tab_id, nav_gen) {
             return None;
         }
-        let shim_prog = build_shim_prog(html, page_url, viewport);
+        let page_init_json = build_page_init_json(html, origin_url, viewport);
+        // Ensure the precompiled DOM shim Program is warm off the UI thread while
+        // page scripts fetch over the network.
+        let _ = cached_dom_shim_program();
         let js_from = std::env::var("ZIPP_JS_FROM").ok();
         let js_to = std::env::var("ZIPP_JS_TO").ok();
 
@@ -6610,7 +7108,7 @@ fn prepare_page_scripts(
                 Some(scope.spawn(move || {
                     fetch_and_prepare_classic_scripts(
                         slots_ref,
-                        page_url,
+                        origin_url,
                         fetch_scope,
                         js_from_ref,
                         js_to_ref,
@@ -6629,7 +7127,7 @@ fn prepare_page_scripts(
                     let fetch_module = |url: &str| match inline_ref.get(url) {
                         Some(code) => Ok((code.clone(), url.to_string())),
                         None => {
-                            let _pg = ThreadPageGuard::enter(page_url);
+                            let _pg = ThreadPageGuard::enter(origin_url);
                             let _fg = async_fetch::ScopeGuard::enter(fetch_scope);
                             fetch_module_with_final_url(url)
                         }
@@ -6698,7 +7196,7 @@ fn prepare_page_scripts(
             nav_gen,
             seed_json,
             import_map: plan.import_map,
-            shim_prog,
+            page_init_json,
             classic_records,
             prepared_scripts,
             esm_loaded_modules,
@@ -6751,7 +7249,7 @@ pub(crate) fn init_script_state_from_prepared(
             .as_ref()
             .map_or(0, |p| p.len())
             + prep.esm_module_defs.iter().map(|(_, d)| d.len()).sum::<usize>();
-        let total_bytes: usize = prep.shim_prog.len()
+        let total_bytes: usize = base_shim_source().len()
             + prep.prepared_scripts.iter().map(|(_, s, _, _)| s.len()).sum::<usize>()
             + esm_source_len;
         crate::blog!(
@@ -6761,11 +7259,26 @@ pub(crate) fn init_script_state_from_prepared(
             if prep.prepared_scripts.len() == 1 { "" } else { "s" },
             if prep.esm_runtime_preamble.is_some() { "+esm" } else { "classic" }
         );
-        let t_compile = std::time::Instant::now();
-        let mut s = compile_script(&prep.shim_prog)?;
-        let compile_ms = t_compile.elapsed().as_millis();
+        let _init_guard = PageInitGuard::enter(&prep.page_init_json);
+        let (mut s, compile_ms) = boot_dom_shim_state()?;
+        let mut sandbox = js_sandbox::SandboxContext::new(
+            async_fetch::current_scope(),
+            is_subdocument(),
+        );
+        let init_budget = js_sandbox::SliceBudget::init();
+        sandbox.attach(&mut s, init_budget.max_steps);
         s.set_host_call_ctx(Box::new(browser_host_call_ctx));
-        s.run_init()?;
+        match sandbox.run_slice(&mut s, init_budget, |vm| vm.run_init()) {
+            js_sandbox::SliceOutcome::Ok(res) => {
+                res?;
+            }
+            js_sandbox::SliceOutcome::TimedOut { reason, .. } => {
+                return Err(format!("SandboxError: shim init timed out ({reason})"));
+            }
+            js_sandbox::SliceOutcome::Panicked | js_sandbox::SliceOutcome::Quarantined => {
+                return Err("SandboxError: shim init quarantined".into());
+            }
+        }
         if s.set_promise_rejection_hook("__zippOnPromiseRejection").is_err() {
             s.set_unhandled_rejection_sink(Box::new(|reason| {
                 crate::blog!("[JS] Uncaught (in promise) {reason}");
@@ -6779,18 +7292,39 @@ pub(crate) fn init_script_state_from_prepared(
 }
 
 pub(crate) fn run_one_page_script(state: &mut ScriptState, label: &str, code: &str) {
+    let mut sandbox = js_sandbox::SandboxContext::new(
+        async_fetch::current_scope(),
+        is_subdocument(),
+    );
+    if sandbox.is_quarantined() {
+        return;
+    }
     stacker::maybe_grow(64 * 1024 * 1024, 64 * 1024 * 1024, || {
-        match state.run_script(code) {
-            Ok(_) => {}
-            Err(e) if js_opt::is_register_limit_error(&e) => {
+        let budget = js_sandbox::SliceBudget::init();
+        let res = sandbox.run_slice(state, budget, |vm| {
+            let r = vm.run_script(code);
+            vm.run_microtasks();
+            r
+        });
+        match res {
+            js_sandbox::SliceOutcome::Ok(Ok(_)) => {}
+            js_sandbox::SliceOutcome::Ok(Err(e)) if js_opt::is_register_limit_error(&e) => {
                 crate::blog!("[JS] {label}: hit 32768-register limit, retrying with aggressive AST split...");
-                let agg = js_opt::prepare_script_aggressive(code);
-                if let Err(e2) = state.run_script(&agg) {
+                let agg = js_sandbox::guarded_compile(label, || Ok(js_opt::prepare_script_aggressive(code)))
+                    .unwrap_or_default();
+                if !agg.is_empty()
+                    && let js_sandbox::SliceOutcome::Ok(Err(e2)) =
+                        sandbox.run_slice(state, budget, |vm| {
+                            let r = vm.run_script(&agg);
+                            vm.run_microtasks();
+                            r
+                        })
+                {
                     crate::blog!("[JS] Script error ({label}): {e2}");
                     console::push(console::Level::Error, e2);
                 }
             }
-            Err(e) => {
+            js_sandbox::SliceOutcome::Ok(Err(e)) => {
                 let line = e
                     .split("<anonymous>:")
                     .nth(1)
@@ -6809,8 +7343,11 @@ pub(crate) fn run_one_page_script(state: &mut ScriptState, label: &str, code: &s
                     },
                 );
             }
+            js_sandbox::SliceOutcome::TimedOut { reason, .. } => {
+                crate::blog!("[JS] Script preempted ({label}): {reason}");
+            }
+            js_sandbox::SliceOutcome::Panicked | js_sandbox::SliceOutcome::Quarantined => {}
         }
-        state.run_microtasks();
     });
 }
 
@@ -6827,27 +7364,28 @@ pub(crate) fn run_esm_entry_call(state: &mut ScriptState, entry_url: &str) {
 
 fn run_zipp_js_inner(
     html: &str,
-    page_url: &str,
+    script_base_url: &str,
+    origin_url: &str,
     viewport: (u32, u32),
     preallocated_scope: Option<u64>,
 ) -> Option<(String, String, ScriptState)> {
-    let _page_guard = ThreadPageGuard::enter(page_url);
+    let _page_guard = ThreadPageGuard::enter(origin_url);
     let fetch_scope = match preallocated_scope {
         Some(scope) => scope,
         None => {
             let s = async_fetch::new_scope();
-            frame_bus::register_top(s, page_url);
+            frame_bus::register_top(s, origin_url);
             s
         }
     };
     let _fetch_guard = async_fetch::ScopeGuard::enter(fetch_scope);
-    let plan = extract_script_plan(html, page_url)?;
+    let plan = extract_script_plan(html, script_base_url)?;
     let base_url = plan.base_url;
     for (im_url, im_src) in plan.importmap_records {
         devtools::record_script(devtools::ScriptKind::ImportMap, &im_url, im_src, None);
     }
     IMPORT_MAP.with(|m| *m.borrow_mut() = plan.import_map.clone());
-    let shim_prog = build_shim_prog(html, page_url, viewport);
+    let page_init_json = build_page_init_json(html, origin_url, viewport);
 
     // Overlap main-thread DOM seeding + shim compilation + `run_init()` with
     // parallel background fetching & AST preparation of classic scripts and ESM
@@ -6866,7 +7404,7 @@ fn run_zipp_js_inner(
             Some(scope.spawn(move || {
                 fetch_and_prepare_classic_scripts(
                     slots_ref,
-                    page_url,
+                    origin_url,
                     fetch_scope,
                     js_from_ref,
                     js_to_ref,
@@ -6886,7 +7424,7 @@ fn run_zipp_js_inner(
                 let fetch_module = |url: &str| match inline_ref.get(url) {
                     Some(code) => Ok((code.clone(), url.to_string())),
                     None => {
-                        let _pg = ThreadPageGuard::enter(page_url);
+                        let _pg = ThreadPageGuard::enter(origin_url);
                         let _fg = async_fetch::ScopeGuard::enter(fetch_scope);
                         fetch_module_with_final_url(url)
                     }
@@ -6909,12 +7447,25 @@ fn run_zipp_js_inner(
         let seed = seed::body_json(html).unwrap_or_default();
         SEED.with(|s| *s.borrow_mut() = seed);
 
-        let t_compile = std::time::Instant::now();
-        let state_res = compile_script(&shim_prog).and_then(|mut s| {
-            compile_ms = t_compile.elapsed().as_millis();
+        let _init_guard = PageInitGuard::enter(&page_init_json);
+        let state_res = boot_dom_shim_state().and_then(|(mut s, c_ms)| {
+            compile_ms = c_ms;
             init_start = std::time::Instant::now();
+            let mut sandbox = js_sandbox::SandboxContext::new(fetch_scope, is_subdocument());
+            let init_budget = js_sandbox::SliceBudget::init();
+            sandbox.attach(&mut s, init_budget.max_steps);
             s.set_host_call_ctx(Box::new(browser_host_call_ctx));
-            s.run_init()?;
+            match sandbox.run_slice(&mut s, init_budget, |vm| vm.run_init()) {
+                js_sandbox::SliceOutcome::Ok(res) => {
+                    res?;
+                }
+                js_sandbox::SliceOutcome::TimedOut { reason, .. } => {
+                    return Err(format!("SandboxError: shim init timed out ({reason})"));
+                }
+                js_sandbox::SliceOutcome::Panicked | js_sandbox::SliceOutcome::Quarantined => {
+                    return Err("SandboxError: shim init quarantined".into());
+                }
+            }
             if s.set_promise_rejection_hook("__zippOnPromiseRejection").is_err() {
                 s.set_unhandled_rejection_sink(Box::new(|reason| {
                     crate::blog!("[JS] Uncaught (in promise) {reason}");
@@ -6978,11 +7529,11 @@ fn run_zipp_js_inner(
         esm_entry_runs = linked.entry_runs;
     }
 
-    let total_bytes: usize = shim_prog.len()
+    let total_bytes: usize = base_shim_source().len()
         + prepared_scripts.iter().map(|(_, s, _, _)| s.len()).sum::<usize>()
         + esm_source_len;
     if let Ok(path) = std::env::var("ZIPP_DUMP_PROGRAM") {
-        let mut dump = shim_prog.clone();
+        let mut dump = base_shim_source().to_string();
         for (u, s, _, _) in &prepared_scripts {
             dump.push_str(&format!("\n/* === {u} === */\n"));
             dump.push_str(s);
@@ -7098,7 +7649,9 @@ fn run_zipp_js_inner(
     }
     for line in state.take_errput() {
         crate::blog!("[JS] {line}");
-        console::push(console::Level::Error, line);
+        if !js_sandbox::is_host_limit_message(&line) {
+            console::push(console::Level::Error, line);
+        }
     }
 
     if let Ok(JsValue::String(rendered)) = state.call_global("__getRenderedHTML", &[])
@@ -7288,6 +7841,7 @@ impl NavigationProvider for BrowserNavProvider {
                     return;
                 }
                 "stop" => {
+                    js_sandbox::abort_scope(async_fetch::peek_last_scope());
                     clear_pending_progressive();
                     tabs::stop_active_loading();
                     self.wake_tabbar();
@@ -7295,6 +7849,7 @@ impl NavigationProvider for BrowserNavProvider {
                 }
                 "reload-or-stop" => {
                     if tabs::active_is_loading() {
+                        js_sandbox::abort_scope(async_fetch::peek_last_scope());
                         clear_pending_progressive();
                         tabs::stop_active_loading();
                         self.wake_tabbar();
@@ -7551,14 +8106,19 @@ impl NavigationProvider for BrowserNavProvider {
                 crate::blog!("[NAV] refused to save {target}: it is not the page showing");
                 return;
             }
+            let (save_tab, save_gen) = tabs::active_id_and_gen();
             let proxy = self.proxy.clone();
             std::thread::spawn(move || match viewers::save_pdf(&target) {
-                Ok(html) => proxy.send_event(zipp_shell::ShellEvent::NavigationLoad {
-                    contents: html,
-                    url: target,
-                    retain_scroll_position: true,
-                    is_md: false,
-                }),
+                Ok(html) => {
+                    if tabs::is_active_nav_gen(save_tab, save_gen) {
+                        proxy.send_event(zipp_shell::ShellEvent::NavigationLoad {
+                            contents: html,
+                            url: target,
+                            retain_scroll_position: true,
+                            is_md: false,
+                        });
+                    }
+                }
                 Err(e) => crate::blog!("[DOWNLOAD] saving {target} failed: {e}"),
             });
             return;
@@ -7646,7 +8206,7 @@ impl NavigationProvider for BrowserNavProvider {
                     .map(|c| c.into_owned())
                     .unwrap_or_else(|_| raw_js.to_string());
                 if !decoded.trim().is_empty() {
-                    push_pending_js_url(decoded);
+                    push_pending_js_url(0, decoded);
                     self.wake_tabbar();
                 }
                 return;
@@ -7756,7 +8316,7 @@ impl BrowserNavProvider {
                         &url,
                         None,
                         initiator_url.as_deref(),
-                        true,
+                        false,
                     ) {
                         Ok(doc) => {
                             page_cache_put(url.clone(), doc.final_url.clone(), doc.html.clone(), doc.cacheable);
@@ -7900,6 +8460,7 @@ impl BrowserNavProvider {
                 // stylesheets, images, and scripts stream in progressively!
                 let fetch_scope = async_fetch::new_scope();
                 set_next_progressive_nav(Some(ProgressiveNavStart {
+                    url: final_url.clone(),
                     tab_id,
                     nav_gen,
                     fetch_scope,
@@ -8003,14 +8564,18 @@ pub(crate) fn chrome_css(console_open: bool, mobile_open: bool) -> String {
         ("none", "transparent", "transparent", "none")
     };
     let mobile_bg = if mobile_open { active_bg } else { "transparent" };
-    let (spin_track, spin_arc, prog_bg) = if incognito {
+    let (strip_bg, bar_bg, spin_track, spin_arc, prog_bg) = if incognito {
         (
+            "linear-gradient(180deg, #100c1e 0%, #0d0a18 100%)",
+            "linear-gradient(180deg, #1b162e 0%, #151026 100%)",
             "rgba(196, 181, 253, 0.24)",
             "#c4b5fd",
             "linear-gradient(90deg, rgba(167,139,250,0) 0%, #a78bfa 45%, #c4b5fd 75%, rgba(196,181,253,0) 100%)",
         )
     } else {
         (
+            "linear-gradient(180deg, #e2e8f0 0%, #dbe3ee 100%)",
+            "linear-gradient(180deg, #ffffff 0%, #f4f6fa 100%)",
             "rgba(124, 58, 237, 0.20)",
             "#7c3aed",
             "linear-gradient(90deg, rgba(124,58,237,0) 0%, #7c3aed 40%, #3b82f6 80%, rgba(59,130,246,0) 100%)",
@@ -8019,18 +8584,23 @@ pub(crate) fn chrome_css(console_open: bool, mobile_open: bool) -> String {
     format!(
         "html {{ border-top:{band}px solid transparent !important; box-sizing:border-box !important; margin:0 !important; max-width:none !important; }}\n\
          @keyframes __zipp_spin {{ from {{ transform:rotate(0deg); }} to {{ transform:rotate(360deg); }} }}\n\
-         @keyframes __zipp_bar {{ 0% {{ left:-35%; width:35%; }} 50% {{ left:30%; width:45%; }} 100% {{ left:100%; width:25%; }} }}\n\
+         @keyframes __zipp_bar {{ 0% {{ transform:translateX(-100%) scaleX(0.35); }} 50% {{ transform:translateX(35%) scaleX(0.5); }} 100% {{ transform:translateX(100%) scaleX(0.25); }} }}\n\
          #__zipp_chrome, #__zipp_chrome *:not(.__zt_spin):not(.__zt_prog_bar):not(#__zipp_progress), #__zipp_console, #__zipp_console * {{ margin:0; padding:0; border:0; border-radius:0; background:transparent; box-shadow:none; text-shadow:none; transform:none; filter:none; letter-spacing:normal; word-spacing:normal; text-transform:none; text-indent:0; float:none; clear:none; position:static; min-width:0; min-height:0; max-width:none; max-height:none; opacity:1; visibility:visible; vertical-align:baseline; font-style:normal; font-variant:normal; outline:none; }}\n\
+         #__zipp_chrome, #__zipp_chrome *:not(#__zipp_tabbar):not(#__zipp_navbar):not(#__zipp_incognito_badge):not(.__zt_prog_bar), #__zipp_console, #__zipp_console * {{ background-image:none !important; list-style-image:none !important; border-image:none !important; mask-image:none !important; }}\n\
+         #__zipp_chrome *::before, #__zipp_chrome *::after, #__zipp_console *::before, #__zipp_console *::after {{ content:none !important; background-image:none !important; }}\n\
          #__zipp_chrome svg, #__zipp_console svg {{ display:block !important; margin:0 !important; padding:0 !important; border:0 !important; background:transparent !important; opacity:1 !important; transform:none !important; filter:none !important; position:static !important; float:none !important; box-shadow:none !important; max-width:none !important; max-height:none !important; }}\n\
-         #__zipp_chrome {{ position:fixed !important; left:0 !important; right:0 !important; top:-{band}px !important; }}\n\
+         #__zipp_chrome {{ position:fixed !important; left:0 !important; right:0 !important; top:-{band}px !important; z-index:2147483647 !important; display:flex !important; visibility:visible !important; opacity:1 !important; }}\n\
+         #__zipp_tabbar {{ background:{strip_bg} !important; }}\n\
+         #__zipp_navbar {{ background:{bar_bg} !important; }}\n\
+         #__zipp_incognito_badge {{ background:linear-gradient(180deg,#8b5cf6 0%,#6d28d9 100%) !important; }}\n\
          #__zipp_chrome .__zt_spin {{ display:inline-block !important; width:14px !important; height:14px !important; border-radius:999px !important; border:2px solid {spin_track} !important; border-top-color:{spin_arc} !important; box-sizing:border-box !important; flex-shrink:0 !important; animation:__zipp_spin 0.75s linear infinite !important; }}\n\
          #__zipp_progress {{ position:absolute !important; left:0 !important; right:0 !important; bottom:0 !important; height:2px !important; overflow:hidden !important; pointer-events:none !important; background:transparent !important; margin:0 !important; padding:0 !important; }}\n\
-         #__zipp_progress .__zt_prog_bar {{ display:block !important; position:absolute !important; top:0 !important; bottom:0 !important; height:2px !important; border-radius:999px !important; background:{prog_bg} !important; animation:__zipp_bar 1.15s ease-in-out infinite !important; }}\n\
+         #__zipp_progress .__zt_prog_bar {{ display:block !important; position:absolute !important; top:0 !important; bottom:0 !important; left:0 !important; width:100% !important; height:2px !important; border-radius:999px !important; transform-origin:0 50% !important; background:{prog_bg} !important; animation:__zipp_bar 1.15s ease-in-out infinite !important; }}\n\
          #__zipp_navbar a:hover {{ background:{hover_bg}; }}\n\
          #__zipp_tabbar .__zt_inactive:hover {{ background:{tab_hover_bg} !important; }}\n\
          #__zipp_tabbar .__zt_close:hover {{ background:{close_hover_bg} !important; color:{close_hover_fg} !important; }}\n\
          #__zipp_tabbar #__zipp_new_tab_btn:hover {{ background:{hover_bg} !important; }}\n\
-         #__zipp_console {{ display:{display}; position:fixed !important; left:0 !important; right:0 !important; top:-{panel}px !important; height:{panel}px !important; }}\n\
+         #__zipp_console {{ display:{display}; position:fixed !important; left:0 !important; right:0 !important; top:-{panel}px !important; height:{panel}px !important; z-index:2147483646 !important; }}\n\
          #__zipp_console_form {{ display:{form_display} !important; }}\n\
          #__zipp_console_copy:hover {{ background:rgba(96,165,250,0.24) !important; }}\n\
          #__zipp_dt_header a:hover {{ background:rgba(148,163,184,0.16); }}\n\
@@ -8056,66 +8626,67 @@ pub(crate) fn chrome_css(console_open: bool, mobile_open: bool) -> String {
 /// `max-width:26em;margin:auto;padding:25vh 2em 2em`, `body{display:grid}`,
 /// `body > header` -- and the page's body attributes were dropped, taking
 /// `body.home .hero`-style selectors with them.
-fn wrap_with_toolbar(html: &str, current_url: &str) -> String {
-    // A reftest's page as written: no toolbar (whose address differs between a
-    // test and its reference), no band above it, no doctype it did not have.
+/// Ensure standards-mode `<!DOCTYPE html>` without splicing browser chrome into
+/// untrusted page HTML strings (chrome is mounted via isolated fragment parsing
+/// in `mount_chrome` after the page document is parsed).
+fn ensure_standards_doctype(html: &str) -> String {
     if NO_CHROME.load(std::sync::atomic::Ordering::Relaxed) {
         return html.to_string();
     }
-    let toolbar = toolbar_markup(current_url);
-    // Lowercasing only ASCII keeps every byte offset valid in `html`.
-    let lower = html.to_ascii_lowercase();
-    let mut out = String::with_capacity(html.len() + toolbar.len() + 16);
-    // Every page used to be rebuilt under `<!DOCTYPE html>`; keep pages without
-    // one in standards mode still.
-    if !lower
-        .trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
-        .starts_with("<!doctype")
+    let trimmed = html.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    if trimmed
+        .get(..9)
+        .is_some_and(|p| p.eq_ignore_ascii_case("<!doctype"))
     {
-        out.push_str("<!DOCTYPE html>");
+        return html.to_string();
     }
-    match lower.rfind("</body>") {
-        Some(end) => {
-            out.push_str(&html[..end]);
-            out.push_str(&toolbar);
-            out.push_str(&html[end..]);
-        }
-        // No closing tag: the parser puts trailing content in the body anyway.
-        None => {
-            out.push_str(html);
-            out.push_str(&toolbar);
-        }
-    }
+    let mut out = String::with_capacity(html.len() + 15);
+    out.push_str("<!DOCTYPE html>");
+    out.push_str(html);
     out
 }
 
-/// Move the toolbar out of the page's `<body>` to be `<html>`'s own child, in
-/// the band the chrome CSS reserves at the top of the root.
-///
-/// The parser cannot put it there -- content after `</body>` goes back into the
-/// body -- so it is moved once the document is built. There it is placed
-/// against the root, whatever the page does to its body (Taffy positions an
-/// absolute box against its parent, with no containing-block search, so inside
-/// a `max-width` body the toolbar would be as narrow as the body). And it is
-/// outside every JS re-render, which replaces only the body's contents.
-fn mount_chrome(doc: &mut HtmlDocument) {
-    let root = doc.root_element().id;
-    // Always select the LAST match: `wrap_with_toolbar` appends real chrome at the
-    // end of `<body>`, so a page-authored element with the same `id` cannot hijack it.
-    for id in ["#__zipp_chrome", "#__zipp_console"] {
-        if let Ok(nodes) = doc.query_selector_all(id)
-            && let Some(&node) = nodes.last()
-        {
-            doc.mutate().append_children(root, &[node]);
-        }
+/// Mount browser chrome (`#__zipp_chrome` and `#__zipp_console`) directly under
+/// `<html>` by parsing trusted `toolbar_markup(current_url)` inside an isolated
+/// detached fragment. Untrusted page HTML (unclosed `<textarea>`, `<!--`,
+/// `<form>`, or spoofed `#__zipp_chrome`) can never swallow or hijack chrome.
+fn mount_chrome(doc: &mut HtmlDocument, current_url: &str) {
+    if !chrome_shown() {
+        return;
     }
+    let Some(root_el) = doc.as_ref().try_root_element() else {
+        return;
+    };
+    let root = root_el.id;
+    let markup = toolbar_markup(current_url);
+    let mut mutr = doc.mutate();
+    let temp = mutr.create_element(
+        html5ever::QualName::new(
+            None,
+            html5ever::ns!(html),
+            zipp_dom::LocalName::from("div"),
+        ),
+        Vec::new(),
+    );
+    zipp_dom::html_parser::DocumentHtmlParser::parse_inner_html_into_mutator(&mut mutr, temp, &markup);
+    let children = mutr.child_ids(temp);
+    if !children.is_empty() {
+        mutr.append_children(root, &children);
+    }
+    mutr.remove_and_drop_node(temp);
 }
 
 /// Parse a page built by `render_page` and put its chrome in place, with any
 /// WebGL frame the page drew while it settled.
 fn build_document(final_html: &str, config: DocumentConfig) -> HtmlDocument {
+    let chrome_url = config.base_url.clone().unwrap_or_else(|| {
+        CURRENT_URL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    });
     let mut doc = HtmlDocument::from_html(final_html, config);
-    mount_chrome(&mut doc);
+    mount_chrome(&mut doc, &chrome_url);
     let scope = async_fetch::peek_last_scope();
     canvas::forget_shown();
     canvas::retain_scope(scope);
@@ -8138,22 +8709,109 @@ fn focus_newtab_address_bar(doc: &mut HtmlDocument, url: &str) {
 // Dynamic <head> merging + live <iframe> sub-document mounting
 // ---------------------------------------------------------------------------
 
-/// Pending `javascript:` link payloads queued by `BrowserNavProvider` and
-/// drained by `JsEventBridge::run_tasks`.
-static PENDING_JS_URLS: std::sync::LazyLock<Mutex<Vec<String>>> =
-    std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
+/// Pending `javascript:` link payloads keyed by document `fetch_scope` (0 = top-level)
+/// so iframe `javascript:` links execute only inside their own VM, never in the parent.
+static PENDING_JS_URLS: std::sync::LazyLock<Mutex<std::collections::HashMap<u64, Vec<String>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 
-fn push_pending_js_url(code: String) {
-    if let Ok(mut q) = PENDING_JS_URLS.lock() {
-        q.push(code);
+fn push_pending_js_url(scope: u64, code: String) {
+    if let Ok(mut map) = PENDING_JS_URLS.lock() {
+        map.entry(scope).or_default().push(code);
     }
 }
 
-pub(crate) fn take_pending_js_urls() -> Vec<String> {
-    PENDING_JS_URLS
-        .lock()
-        .map(|mut q| std::mem::take(&mut *q))
-        .unwrap_or_default()
+pub(crate) fn take_pending_js_urls_for_scope(scope: u64, include_top_level: bool) -> Vec<String> {
+    let Ok(mut map) = PENDING_JS_URLS.lock() else {
+        return Vec::new();
+    };
+    let mut out = if include_top_level && scope != 0 {
+        map.remove(&0).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if let Some(mut own) = map.remove(&scope) {
+        out.append(&mut own);
+    }
+    out
+}
+
+/// NavigationProvider wrapper for embedded `<iframe>` sub-documents that enforces
+/// HTML `sandbox` flags, blocks internal browser/chrome schemes, and routes
+/// `javascript:` links strictly into the iframe's own VM scope.
+struct IframeNavProvider {
+    parent: Arc<dyn NavigationProvider>,
+    child_scope: u64,
+    sandbox: SandboxFlags,
+    iframe_url: String,
+}
+
+impl NavigationProvider for IframeNavProvider {
+    fn navigate_to(&self, options: NavigationOptions) {
+        let url = options.url.as_str();
+        let lower = url.to_ascii_lowercase();
+        if let Some(raw_js) = lower
+            .starts_with("javascript:")
+            .then(|| &url["javascript:".len()..])
+        {
+            if self.sandbox.scripts {
+                let decoded = urlencoding::decode(raw_js)
+                    .map(|c| c.into_owned())
+                    .unwrap_or_else(|_| raw_js.to_string());
+                if !decoded.trim().is_empty() {
+                    push_pending_js_url(self.child_scope, decoded);
+                    if let Some(proxy) = SHELL_PROXY.get() {
+                        proxy.send_event(zipp_shell::ShellEvent::Embedder(Arc::new(())));
+                    }
+                }
+            } else {
+                crate::blog!("[IFRAME] blocked javascript: link in sandboxed iframe");
+            }
+            return;
+        }
+        // Embedded iframes may never invoke chrome or internal browser URLs.
+        if lower.starts_with("zipp:")
+            || lower.starts_with("zipp-")
+            || lower.starts_with("about:settings")
+            || lower.starts_with("about:properties")
+            || lower.starts_with("about:history")
+        {
+            crate::blog!("[IFRAME] refused navigation to internal URL: {url}");
+            return;
+        }
+        if lower.starts_with("file:")
+            && !(self.sandbox.same_origin
+                && self
+                    .iframe_url
+                    .get(..5)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("file:")))
+        {
+            crate::blog!("[IFRAME] refused file: navigation from iframe: {url}");
+            return;
+        }
+        let is_form = options.method == zipp_dom::traits_src::net::Method::POST
+            || matches!(
+                options.document_resource,
+                zipp_dom::traits_src::net::Body::Form(_)
+            );
+        if is_form && !self.sandbox.forms {
+            crate::blog!("[IFRAME] blocked form submission in sandboxed iframe");
+            return;
+        }
+        if options.new_tab {
+            if !self.sandbox.popups {
+                crate::blog!("[IFRAME] blocked popup/new-tab navigation in sandboxed iframe");
+                return;
+            }
+        } else {
+            let allow_top = self.sandbox.top_navigation
+                || (self.sandbox.top_navigation_by_user_activation && user_just_acted());
+            if !allow_top {
+                crate::blog!("[IFRAME] blocked top-level navigation from sandboxed iframe");
+                return;
+            }
+        }
+        self.parent.navigate_to(options);
+    }
 }
 
 /// Extract `<meta http-equiv="refresh" content="DELAY; url=TARGET">` from HTML,
@@ -8411,8 +9069,16 @@ fn csp_frame_ancestor_matches(src: &str, anc: &url::Url, frame_url: &url::Url) -
         if !scheme_ok {
             return false;
         }
-    } else if !matches!(anc.scheme(), "http" | "https") {
-        return false;
+    } else {
+        // Per CSP3 §6.7.2.5: host-source without an explicit scheme inherits the
+        // protected resource's scheme (allowing http -> https upgrade, never https -> http downgrade).
+        let frame_sc = frame_url.scheme();
+        let anc_sc = anc.scheme();
+        let scheme_ok = anc_sc.eq_ignore_ascii_case(frame_sc)
+            || (frame_sc.eq_ignore_ascii_case("http") && anc_sc.eq_ignore_ascii_case("https"));
+        if !scheme_ok {
+            return false;
+        }
     }
 
     let (authority, req_path) = match rest.find('/') {
@@ -8490,28 +9156,33 @@ fn iframe_framing_allowed(
     ancestors: &[url::Url],
 ) -> Result<(), String> {
     // CSP `frame-ancestors` takes precedence over `X-Frame-Options` per CSP3.
+    // Multiple policies coalesced into one header with `,` ALL apply independently.
     let mut saw_frame_ancestors = false;
     for csp_val in headers.get_all("content-security-policy") {
         let Ok(csp) = csp_val.to_str() else { continue };
-        for directive in csp.split(';') {
-            let trimmed = directive.trim();
-            let mut parts = trimmed.split_ascii_whitespace();
-            let Some(name) = parts.next() else { continue };
-            if !name.eq_ignore_ascii_case("frame-ancestors") {
-                continue;
-            }
-            saw_frame_ancestors = true;
-            let sources: Vec<&str> = parts.collect();
-            let ancestor_matches = |anc: &url::Url| -> bool {
-                sources
-                    .iter()
-                    .any(|src| csp_frame_ancestor_matches(src, anc, frame_url))
-            };
-            let allowed = !ancestors.is_empty() && ancestors.iter().all(ancestor_matches);
-            if !allowed {
-                return Err(format!(
-                    "blocked by Content-Security-Policy frame-ancestors ({trimmed})"
-                ));
+        for policy in csp.split(',') {
+            for directive in policy.split(';') {
+                let trimmed = directive.trim();
+                let mut parts = trimmed.split_ascii_whitespace();
+                let Some(name) = parts.next() else { continue };
+                if !name.eq_ignore_ascii_case("frame-ancestors") {
+                    continue;
+                }
+                saw_frame_ancestors = true;
+                let sources: Vec<&str> = parts.collect();
+                let ancestor_matches = |anc: &url::Url| -> bool {
+                    sources
+                        .iter()
+                        .any(|src| csp_frame_ancestor_matches(src, anc, frame_url))
+                };
+                let allowed = !ancestors.is_empty() && ancestors.iter().all(ancestor_matches);
+                if !allowed {
+                    return Err(format!(
+                        "blocked by Content-Security-Policy frame-ancestors ({trimmed})"
+                    ));
+                }
+                // Within a single policy, only the first `frame-ancestors` directive applies.
+                break;
             }
         }
     }
@@ -8520,35 +9191,67 @@ fn iframe_framing_allowed(
     }
     for xfo_val in headers.get_all("x-frame-options") {
         let Ok(raw) = xfo_val.to_str() else { continue };
-        let v = raw.trim().to_ascii_uppercase();
-        if v == "DENY" {
-            return Err("blocked by X-Frame-Options: DENY".to_string());
-        }
-        if v == "SAMEORIGIN"
-            && (ancestors.is_empty()
-                || !ancestors.iter().all(|a| a.origin() == frame_url.origin()))
-        {
-            return Err("blocked by X-Frame-Options: SAMEORIGIN".to_string());
+        for part in raw.split(',') {
+            let v = part.trim().to_ascii_uppercase();
+            if v == "DENY" {
+                return Err("blocked by X-Frame-Options: DENY".to_string());
+            }
+            if v == "SAMEORIGIN"
+                && (ancestors.is_empty()
+                    || !ancestors.iter().all(|a| a.origin() == frame_url.origin()))
+            {
+                return Err("blocked by X-Frame-Options: SAMEORIGIN".to_string());
+            }
         }
     }
     Ok(())
 }
 
 /// Fetch an embedded `<iframe>` document via the manual 20-hop redirect loop,
-/// returning `(final_url, html)` so redirects update the iframe's origin safely,
-/// enforcing `SameSite` across the full ancestor + redirect chain, `Referer` policy,
-/// body size cap, and `X-Frame-Options`/CSP `frame-ancestors`.
+/// returning `(final_url, html, allow_html_scripts)` so redirects update the
+/// iframe's origin safely, attachments are blocked, non-HTML responses render
+/// safely without executing scripts, and `SameSite`/`Referer`/framing headers hold.
 fn fetch_iframe_document(
     url: &str,
     ancestor_urls: &[String],
     no_referrer: bool,
     allow_same_origin: bool,
-) -> Result<(String, String), String> {
+) -> Result<(String, String, bool), String> {
     const MAX_IFRAME_BYTES: usize = 32 * 1024 * 1024;
-    if url.starts_with("data:") || url.starts_with("blob:") || url.starts_with("file:") {
-        return fetch(url).map(|html| (url.to_string(), html));
+    if url.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:")) {
+        let (ct, bytes) = decode_data_url(url).ok_or_else(|| format!("invalid iframe data URL: {url}"))?;
+        let (html, allow_js) = viewers::classify_iframe_response(
+            url,
+            bytes,
+            (!ct.is_empty()).then_some(ct.as_str()),
+            false,
+            false,
+        )?;
+        return Ok((url.to_string(), html, allow_js));
     }
-    if !url.starts_with("http://") && !url.starts_with("https://") {
+    if url.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("blob:")) {
+        let parent_url = ancestor_urls.last().map(String::as_str);
+        let (ct, bytes) = if allow_same_origin {
+            lookup_blob_for_navigation(url, parent_url)
+        } else {
+            lookup_blob_for_caller(url)
+        }
+        .ok_or_else(|| format!("blob URL not found: {url}"))?;
+        let (html, allow_js) = viewers::classify_iframe_response(
+            url,
+            bytes,
+            (!ct.is_empty()).then_some(ct.as_str()),
+            false,
+            false,
+        )?;
+        return Ok((url.to_string(), html, allow_js));
+    }
+    if url.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("file:")) {
+        return fetch(url).map(|html| (url.to_string(), html, true));
+    }
+    if !url.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        && !url.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
         return Err(format!("unsupported iframe scheme: {url}"));
     }
 
@@ -8683,13 +9386,33 @@ fn fetch_iframe_document(
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
+    let nosniff = resp
+        .headers()
+        .get_all("x-content-type-options")
+        .iter()
+        .any(|v| v.to_str().is_ok_and(|s| s.trim().eq_ignore_ascii_case("nosniff")));
+    let is_attachment = resp
+        .headers()
+        .get(reqwest::header::CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(';')
+                .next()
+                .is_some_and(|t| t.trim().eq_ignore_ascii_case("attachment"))
+        });
     let bytes = read_response_capped(resp, MAX_IFRAME_BYTES, &final_url)?;
     crate::blog!("[IFRAME] GET {url} -> {final_url} ({status}, {} bytes)", bytes.len());
     if status >= 400 && bytes.is_empty() {
         return Err(format!("HTTP {status}"));
     }
-    let (decoded, _) = viewers::decode_text_bytes(&bytes, raw_ct.as_deref(), true);
-    Ok((final_url, decoded))
+    let (rendered_html, allow_html_scripts) = viewers::classify_iframe_response(
+        &final_url,
+        bytes,
+        raw_ct.as_deref(),
+        nosniff,
+        is_attachment,
+    )?;
+    Ok((final_url, rendered_html, allow_html_scripts))
 }
 
 /// Build a live, interactive `HtmlDocument` for an `<iframe>` without browser
@@ -8704,18 +9427,35 @@ fn build_iframe_document(
     parent_scope: u64,
     iframe_flid: u32,
     depth: u8,
-    allow_scripts: bool,
-    allow_same_origin: bool,
+    sandbox: SandboxFlags,
+    allow_html_scripts: bool,
+    is_srcdoc: bool,
     no_referrer: bool,
 ) -> HtmlDocument {
     use zipp_dom::traits_src::shell::Viewport;
 
-    // Keep `iframe_url` as the document's base URL so relative `<script src>`,
-    // ES modules, and assets still resolve inside `<iframe sandbox="allow-scripts">`,
-    // while isolating opaque origins when `allow_same_origin` is false.
-    let origin_url = if allow_same_origin { iframe_url } else { "about:blank" };
+    let parent_url = ancestor_urls.last().map(String::as_str).unwrap_or("about:blank");
+    // Per HTML §4.8.5:
+    // - Non-sandboxed (or `allow-same-origin`) `srcdoc` inherits the parent's origin & base URL.
+    // - Sandboxed frames without `allow-same-origin` have an opaque origin (`"about:blank"`),
+    //   while still resolving relative `<script src>` / assets against `iframe_url`.
+    let origin_url = if !sandbox.same_origin {
+        "about:blank"
+    } else if is_srcdoc {
+        parent_url
+    } else {
+        iframe_url
+    };
+    let script_base_url = if is_srcdoc && sandbox.same_origin {
+        parent_url
+    } else {
+        iframe_url
+    };
+    let effective_scripts = sandbox.scripts && allow_html_scripts;
+
     let _page_guard = ThreadPageGuard::enter(origin_url);
     let _subdoc_guard = SubdocumentGuard::enter(true);
+    let _sandbox_guard = SandboxGuard::enter(sandbox);
     let _iframe_guard = devtools::IframeScope::enter();
     let saved_import_map = IMPORT_MAP.with(|m| m.borrow().clone());
 
@@ -8723,7 +9463,7 @@ fn build_iframe_document(
     let referrer = ancestor_urls
         .last()
         .and_then(|p| url::Url::parse(p).ok())
-        .zip(url::Url::parse(iframe_url).ok())
+        .zip(url::Url::parse(script_base_url).ok())
         .and_then(|(from, to)| compute_referer(&from, &to, no_referrer))
         .unwrap_or_default();
     frame_bus::register_child(parent_scope, iframe_flid, child_scope, origin_url, referrer);
@@ -8735,8 +9475,14 @@ fn build_iframe_document(
         None,
     );
 
-    let (rendered, event_map_json, js_state) = if allow_scripts && has_script_tag(html) {
-        match run_zipp_js_with_scope(html, iframe_url, iframe_size, Some(child_scope)) {
+    let (rendered, event_map_json, js_state) = if effective_scripts && has_script_tag(html) {
+        match run_zipp_js_with_scope_and_origin(
+            html,
+            script_base_url,
+            origin_url,
+            iframe_size,
+            Some(child_scope),
+        ) {
             Some((r, emap, state)) => (r, Some(emap), Some(state)),
             None => (html.to_string(), None, None),
         }
@@ -8748,14 +9494,14 @@ fn build_iframe_document(
     IMPORT_MAP.with(|m| *m.borrow_mut() = saved_import_map);
 
     // Only strip `<noscript>` / toggle `no-js` when scripts are enabled for this frame.
-    let out = if allow_scripts {
+    let out = if effective_scripts {
         strip_noscript(&rendered)
             .replace("class=\"no-js", "class=\"js")
             .replace("class=\"client-nojs", "class=\"client-js")
     } else {
         rendered
     };
-    let iframe_base = extract_base_url(&out, iframe_url);
+    let iframe_base = extract_base_url(&out, script_base_url);
     let out = inline_images(&out, &iframe_base);
 
     let pvp = parent.viewport();
@@ -8766,12 +9512,26 @@ fn build_iframe_document(
         scale,
         pvp.color_scheme,
     );
+    let iframe_waker = SHELL_PROXY
+        .get()
+        .map(|p| Arc::new(p.clone()) as Arc<dyn zipp_dom::traits_src::net::NetWaker>);
+    let iframe_net = zipp_shell::net::Provider::shared_scoped(
+        iframe_waker,
+        url::Url::parse(origin_url).ok(),
+        sandbox.same_origin,
+    );
+    let iframe_nav: Arc<dyn NavigationProvider> = Arc::new(IframeNavProvider {
+        parent: parent.navigation_provider.clone(),
+        child_scope,
+        sandbox,
+        iframe_url: origin_url.to_string(),
+    });
     let config = DocumentConfig {
         font_ctx: Some(parent.clone_font_ctx()),
         preloaded_fonts: parent.clone_registered_fonts(),
         base_url: Some(iframe_base),
-        net_provider: Some(parent.net_provider.clone()),
-        navigation_provider: Some(parent.navigation_provider.clone()),
+        net_provider: Some(iframe_net),
+        navigation_provider: Some(iframe_nav),
         shell_provider: Some(parent.shell_provider.clone()),
         html_parser_provider: Some(parent.html_parser_provider.clone()),
         media_provider: parent.media_provider.clone(),
@@ -8791,11 +9551,18 @@ fn build_iframe_document(
         origin_url,
         child_scope,
         depth + 1,
+        sandbox,
     );
     sub_doc.set_event_handler(Box::new(bridge));
     let mut child_ancestors = ancestor_urls.to_vec();
-    child_ancestors.push(iframe_url.to_string());
-    sync_iframes_with_ancestors(sub_doc.as_mut(), &child_ancestors, child_scope, depth + 1);
+    child_ancestors.push(origin_url.to_string());
+    sync_iframes_with_ancestors(
+        sub_doc.as_mut(),
+        &child_ancestors,
+        child_scope,
+        depth + 1,
+        sandbox,
+    );
     sub_doc.as_mut().resolve(0.0);
     sub_doc
 }
@@ -8812,6 +9579,16 @@ pub(crate) fn sync_iframes(
     parent_scope: u64,
     depth: u8,
 ) -> bool {
+    sync_iframes_with_sandbox(doc, parent_url, parent_scope, depth, SandboxFlags::unrestricted())
+}
+
+pub(crate) fn sync_iframes_with_sandbox(
+    doc: &mut BaseDocument,
+    parent_url: &str,
+    parent_scope: u64,
+    depth: u8,
+    parent_sandbox: SandboxFlags,
+) -> bool {
     let mut ancestors = Vec::with_capacity(2);
     if depth > 0 {
         let top = CURRENT_URL
@@ -8823,7 +9600,178 @@ pub(crate) fn sync_iframes(
         }
     }
     ancestors.push(parent_url.to_string());
-    sync_iframes_with_ancestors(doc, &ancestors, parent_scope, depth)
+    sync_iframes_with_ancestors(doc, &ancestors, parent_scope, depth, parent_sandbox)
+}
+
+/// Background-fetched and script-prepared `<iframe>` payload ready to mount on
+/// the UI thread with zero blocking HTTP I/O or 3-second settle stall.
+struct PreparedIframePayload {
+    final_url: String,
+    origin_url: String,
+    script_base_url: String,
+    html: String,
+    effective_scripts: bool,
+    sandbox: SandboxFlags,
+    iframe_size: (u32, u32),
+    child_scope: u64,
+    prepared_scripts: Option<PreparedPageScripts>,
+    ancestor_urls: Vec<String>,
+}
+
+type ReadyIframeMap = HashMap<(u64, String), Result<PreparedIframePayload, String>>;
+static READY_IFRAMES: std::sync::LazyLock<Mutex<ReadyIframeMap>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+static INFLIGHT_IFRAMES: std::sync::LazyLock<Mutex<std::collections::HashSet<(u64, String)>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
+
+static DROPPED_IFRAME_SCOPES: std::sync::LazyLock<Mutex<std::collections::HashSet<u64>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
+
+static ACTIVE_IFRAME_THREADS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+const MAX_CONCURRENT_IFRAME_LOADS: usize = 8;
+
+pub(crate) fn has_ready_iframes_for(parent_scope: u64) -> bool {
+    if parent_scope == 0 {
+        return false;
+    }
+    READY_IFRAMES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .keys()
+        .any(|(s, _)| *s == parent_scope)
+}
+
+pub(crate) fn has_inflight_iframes_for(parent_scope: u64) -> bool {
+    if parent_scope == 0 {
+        return false;
+    }
+    INFLIGHT_IFRAMES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|(s, _)| *s == parent_scope)
+}
+
+pub(crate) fn drop_pending_iframes_for_scope(parent_scope: u64) {
+    if parent_scope == 0 {
+        return;
+    }
+    {
+        let mut dropped = DROPPED_IFRAME_SCOPES.lock().unwrap_or_else(|e| e.into_inner());
+        if dropped.len() > 256 {
+            dropped.clear();
+        }
+        dropped.insert(parent_scope);
+    }
+    READY_IFRAMES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(s, _), _| *s != parent_scope);
+    INFLIGHT_IFRAMES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(s, _)| *s != parent_scope);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_iframe_document_from_prepared(
+    parent: &BaseDocument,
+    payload: PreparedIframePayload,
+    depth: u8,
+) -> HtmlDocument {
+    use zipp_dom::traits_src::shell::Viewport;
+
+    let _iframe_guard = devtools::IframeScope::enter();
+    devtools::record_script(
+        devtools::ScriptKind::Iframe,
+        &payload.final_url,
+        payload.html.clone(),
+        None,
+    );
+
+    let out = if payload.effective_scripts {
+        strip_noscript(&payload.html)
+            .replace("class=\"no-js", "class=\"js")
+            .replace("class=\"client-nojs", "class=\"client-js")
+    } else {
+        payload.html
+    };
+    let iframe_base = extract_base_url(&out, &payload.script_base_url);
+    let out = inline_images(&out, &iframe_base);
+
+    let pvp = parent.viewport();
+    let scale = pvp.scale();
+    let vp = Viewport::new(
+        ((payload.iframe_size.0 as f32) * scale).round().max(1.0) as u32,
+        ((payload.iframe_size.1 as f32) * scale).round().max(1.0) as u32,
+        scale,
+        pvp.color_scheme,
+    );
+    let iframe_waker = SHELL_PROXY
+        .get()
+        .map(|p| Arc::new(p.clone()) as Arc<dyn zipp_dom::traits_src::net::NetWaker>);
+    let iframe_net = zipp_shell::net::Provider::shared_scoped(
+        iframe_waker,
+        url::Url::parse(&payload.origin_url).ok(),
+        payload.sandbox.same_origin,
+    );
+    let iframe_nav: Arc<dyn NavigationProvider> = Arc::new(IframeNavProvider {
+        parent: parent.navigation_provider.clone(),
+        child_scope: payload.child_scope,
+        sandbox: payload.sandbox,
+        iframe_url: payload.origin_url.clone(),
+    });
+    let config = DocumentConfig {
+        font_ctx: Some(parent.clone_font_ctx()),
+        preloaded_fonts: parent.clone_registered_fonts(),
+        base_url: Some(iframe_base),
+        net_provider: Some(iframe_net),
+        navigation_provider: Some(iframe_nav),
+        shell_provider: Some(parent.shell_provider.clone()),
+        html_parser_provider: Some(parent.html_parser_provider.clone()),
+        media_provider: parent.media_provider.clone(),
+        viewport: Some(vp),
+        ..Default::default()
+    };
+
+    let mut sub_doc = HtmlDocument::from_html(&out, config);
+    apply_canvas_frames_for(&mut sub_doc, payload.child_scope);
+
+    let flid_map = event_bridge::build_flid_map(sub_doc.as_ref());
+    let bridge = match payload.prepared_scripts {
+        Some(prep) => event_bridge::JsEventBridge::new_subdocument_progressive(
+            flid_map,
+            &payload.origin_url,
+            payload.child_scope,
+            depth + 1,
+            payload.sandbox,
+            prep,
+        ),
+        None => event_bridge::JsEventBridge::new_subdocument(
+            flid_map,
+            "{}",
+            None,
+            &payload.origin_url,
+            payload.child_scope,
+            depth + 1,
+            payload.sandbox,
+        ),
+    };
+    sub_doc.set_event_handler(Box::new(bridge));
+    let mut child_ancestors = payload.ancestor_urls;
+    child_ancestors.push(payload.origin_url);
+    sync_iframes_with_ancestors(
+        sub_doc.as_mut(),
+        &child_ancestors,
+        payload.child_scope,
+        depth + 1,
+        payload.sandbox,
+    );
+    sub_doc.as_mut().resolve(0.0);
+    sub_doc
 }
 
 pub(crate) fn sync_iframes_with_ancestors(
@@ -8831,6 +9779,7 @@ pub(crate) fn sync_iframes_with_ancestors(
     ancestor_urls: &[String],
     parent_scope: u64,
     depth: u8,
+    parent_sandbox: SandboxFlags,
 ) -> bool {
     const MAX_IFRAME_DEPTH: u8 = 2;
     if depth >= MAX_IFRAME_DEPTH || ancestor_urls.is_empty() {
@@ -8849,6 +9798,8 @@ pub(crate) fn sync_iframes_with_ancestors(
     let srcdoc_attr = zipp_dom::LocalName::from("srcdoc");
     let refpol_attr = zipp_dom::LocalName::from("referrerpolicy");
     let sandbox_attr = zipp_dom::LocalName::from("sandbox");
+    let allowfullscreen_attr = zipp_dom::LocalName::from("allowfullscreen");
+    let allow_attr = zipp_dom::LocalName::from("allow");
 
     for iframe_id in iframe_ids {
         let Some(node) = doc.get_node(iframe_id) else {
@@ -8862,22 +9813,14 @@ pub(crate) fn sync_iframes_with_ancestors(
         let no_referrer = el
             .attr(refpol_attr.clone())
             .is_some_and(|v| v.eq_ignore_ascii_case("no-referrer"));
-        let (allow_scripts, allow_same_origin) = match el.attr(sandbox_attr.clone()) {
-            None => (true, true),
-            Some(tokens) => {
-                let mut scripts = false;
-                let mut same_org = false;
-                for tok in tokens.split_ascii_whitespace() {
-                    if tok.eq_ignore_ascii_case("allow-scripts") {
-                        scripts = true;
-                    } else if tok.eq_ignore_ascii_case("allow-same-origin") {
-                        same_org = true;
-                    }
-                }
-                (scripts, same_org)
-            }
-        };
+        let allow_fs_attr = el.attr(allowfullscreen_attr.clone()).is_some()
+            || el
+                .attr(allow_attr.clone())
+                .is_some_and(|v| v.to_ascii_lowercase().contains("fullscreen"));
+        let own_sandbox = SandboxFlags::from_attr(el.attr(sandbox_attr.clone()), allow_fs_attr);
+        let sandbox = parent_sandbox.intersect(own_sandbox);
 
+        let is_srcdoc = raw_srcdoc.is_some();
         let target_url = if let Some(ref sd) = raw_srcdoc {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -8926,13 +9869,178 @@ pub(crate) fn sync_iframes_with_ancestors(
         let iframe_w = if bw >= 64.0 { bw.round() as u32 } else { 800 };
         let iframe_h = if bh >= 64.0 { bh.round() as u32 } else { 560 };
 
-        let (final_iframe_url, html) = match raw_srcdoc {
-            Some(sd) => (target_url.clone(), sd),
+        let flid_attr = zipp_dom::LocalName::from("data-flid");
+        let iframe_flid = el
+            .attr(flid_attr)
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+
+        // In interactive window mode, fetch iframe documents and prepare their
+        // scripts/ES modules asynchronously on a background thread so slow or
+        // third-party iframes never stall the main UI thread. Headless mode
+        // (`--screenshot` / tests) stays synchronous for deterministic captures.
+        if !js_sandbox::is_headless_mode() && parent_scope != 0 {
+            let key = (parent_scope, target_url.clone());
+            let ready = READY_IFRAMES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key);
+            if let Some(result) = ready {
+                match result {
+                    Ok(payload) => {
+                        let sub_doc = build_iframe_document_from_prepared(doc, payload, depth);
+                        if let Some(el_mut) =
+                            doc.get_node_mut(iframe_id).and_then(|n| n.element_data_mut())
+                        {
+                            el_mut.attrs.set(
+                                html5ever::QualName::new(
+                                    None,
+                                    html5ever::ns!(),
+                                    zipp_dom::LocalName::from("data-zipp-iframe-src"),
+                                ),
+                                &target_url,
+                            );
+                        }
+                        doc.set_sub_document(iframe_id, Box::new(sub_doc));
+                        if iframe_flid != 0 {
+                            frame_bus::queue_iframe_load(parent_scope, iframe_flid);
+                        }
+                        mounted_any = true;
+                    }
+                    Err(e) => {
+                        crate::blog!("[IFRAME] failed to load {target_url}: {e}");
+                        console::push(console::Level::Warn, format!("iframe {target_url}: {e}"));
+                        if let Ok(mut set) = FAILED_IFRAMES.lock() {
+                            set.insert(target_url);
+                        }
+                    }
+                }
+                continue;
+            }
+            let already_inflight = INFLIGHT_IFRAMES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&key);
+            if !already_inflight
+                && ACTIVE_IFRAME_THREADS.load(std::sync::atomic::Ordering::Relaxed)
+                    < MAX_CONCURRENT_IFRAME_LOADS
+            {
+                INFLIGHT_IFRAMES
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key.clone());
+                ACTIVE_IFRAME_THREADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let bg_target = target_url.clone();
+                let bg_ancestors = ancestor_urls.to_vec();
+                let bg_srcdoc = raw_srcdoc;
+                let _ = std::thread::Builder::new()
+                    .name("zipp-iframe-loader".into())
+                    .stack_size(64 * 1024 * 1024)
+                    .spawn(move || {
+                        struct ThreadCounterGuard;
+                        impl Drop for ThreadCounterGuard {
+                            fn drop(&mut self) {
+                                ACTIVE_IFRAME_THREADS
+                                    .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                        let _cg = ThreadCounterGuard;
+                        let outcome = (|| -> Result<PreparedIframePayload, String> {
+                            let (final_url, html, allow_html_scripts) = match bg_srcdoc {
+                                Some(sd) => (bg_target.clone(), sd, true),
+                                None => fetch_iframe_document(
+                                    &bg_target,
+                                    &bg_ancestors,
+                                    no_referrer,
+                                    sandbox.same_origin,
+                                )?,
+                            };
+                            let parent_u = bg_ancestors
+                                .last()
+                                .map(String::as_str)
+                                .unwrap_or("about:blank");
+                            let origin_url = if !sandbox.same_origin {
+                                "about:blank".to_string()
+                            } else if is_srcdoc {
+                                parent_u.to_string()
+                            } else {
+                                final_url.clone()
+                            };
+                            let script_base_url = if is_srcdoc && sandbox.same_origin {
+                                parent_u.to_string()
+                            } else {
+                                final_url.clone()
+                            };
+                            let effective_scripts = sandbox.scripts && allow_html_scripts;
+                            let child_scope = async_fetch::new_scope();
+                            let referrer = bg_ancestors
+                                .last()
+                                .and_then(|p| url::Url::parse(p).ok())
+                                .zip(url::Url::parse(&script_base_url).ok())
+                                .and_then(|(from, to)| compute_referer(&from, &to, no_referrer))
+                                .unwrap_or_default();
+                            frame_bus::register_child(
+                                parent_scope,
+                                iframe_flid,
+                                child_scope,
+                                &origin_url,
+                                referrer,
+                            );
+                            let prepared_scripts = if effective_scripts && has_script_tag(&html) {
+                                let _sub = SubdocumentGuard::enter(true);
+                                let _sb = SandboxGuard::enter(sandbox);
+                                prepare_page_scripts_with_origin(
+                                    &html,
+                                    &script_base_url,
+                                    &origin_url,
+                                    (iframe_w, iframe_h),
+                                    child_scope,
+                                    0,
+                                    0,
+                                )
+                            } else {
+                                None
+                            };
+                            Ok(PreparedIframePayload {
+                                final_url,
+                                origin_url,
+                                script_base_url,
+                                html,
+                                effective_scripts,
+                                sandbox,
+                                iframe_size: (iframe_w, iframe_h),
+                                child_scope,
+                                prepared_scripts,
+                                ancestor_urls: bg_ancestors,
+                            })
+                        })();
+                        INFLIGHT_IFRAMES
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&key);
+                        let scope_dropped = DROPPED_IFRAME_SCOPES
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .contains(&parent_scope);
+                        if !scope_dropped {
+                            READY_IFRAMES
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(key, outcome);
+                            worker::wake();
+                        }
+                    });
+            }
+            continue;
+        }
+
+        let (final_iframe_url, html, allow_html_scripts) = match raw_srcdoc {
+            Some(sd) => (target_url.clone(), sd, true),
             None => match fetch_iframe_document(
                 &target_url,
                 ancestor_urls,
                 no_referrer,
-                allow_same_origin,
+                sandbox.same_origin,
             ) {
                 Ok(res) => res,
                 Err(e) => {
@@ -8946,12 +10054,6 @@ pub(crate) fn sync_iframes_with_ancestors(
             },
         };
 
-        let flid_attr = zipp_dom::LocalName::from("data-flid");
-        let iframe_flid = el
-            .attr(flid_attr)
-            .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(0);
-
         // Pass post-redirect `final_iframe_url` so redirected iframes NEVER inherit
         // the pre-redirect origin (prevents open-redirect UXSS / origin spoofing).
         let sub_doc = build_iframe_document(
@@ -8963,15 +10065,16 @@ pub(crate) fn sync_iframes_with_ancestors(
             parent_scope,
             iframe_flid,
             depth,
-            allow_scripts,
-            allow_same_origin,
+            sandbox,
+            allow_html_scripts,
+            is_srcdoc,
             no_referrer,
         );
         if let Some(el_mut) = doc.get_node_mut(iframe_id).and_then(|n| n.element_data_mut()) {
             el_mut.attrs.set(
                 html5ever::QualName::new(
                     None,
-                    html5ever::ns!(html),
+                    html5ever::ns!(),
                     zipp_dom::LocalName::from("data-zipp-iframe-src"),
                 ),
                 &target_url,
@@ -9893,24 +10996,6 @@ pub(crate) fn strip_js_shim(src: &str) -> String {
     out
 }
 
-/// `s` safely escaped for either single- or double-quoted JS string literals.
-fn js_quoted(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 8);
-    for ch in s.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\'' => out.push_str("\\'"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\u{2028}' => out.push_str("\\u2028"),
-            '\u{2029}' => out.push_str("\\u2029"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
 /// Replace all `(token, value)` placeholders in a single left-to-right pass so
 /// substituted values are never re-scanned for other placeholder tokens.
 fn replace_placeholders(src: &str, pairs: &[(&str, &str)]) -> String {
@@ -9977,20 +11062,47 @@ mod tests {
 
     #[test]
     fn the_page_keeps_its_own_body() {
+        tabs::init("https://example.com/");
         let page = r#"<!doctype html><html lang=en><head><style>body{margin:auto}</style></head><body class="home" style="padding:20px"><p>Hi</p></body></html>"#;
-        let out = wrap_with_toolbar(page, "https://example.com/");
+        let out = ensure_standards_doctype(page);
         assert!(out.starts_with("<!doctype html><html lang=en>"));
-        assert!(out.contains(r#"<body class="home" style="padding:20px"><p>Hi</p><div id="__zipp_chrome""#));
-        assert!(out.contains(r#"<div id="__zipp_tabbar""#));
-        assert!(out.contains(r#"<form id="__zipp_navbar""#));
-        // The console panel follows the toolbar, closed.
-        assert!(out.contains(r#"<div id="__zipp_console""#));
-        assert!(out.ends_with("</div></body></html>"));
+        let doc = build_document(
+            &out,
+            DocumentConfig {
+                base_url: Some("https://example.com/".to_string()),
+                html_parser_provider: Some(Arc::new(HtmlProvider) as _),
+                ..Default::default()
+            },
+        );
+        let root = doc.as_ref().root_element();
+        let body = doc.as_ref().query_selector("body.home").unwrap();
+        assert!(body.is_some());
+        let direct_ids: Vec<&str> = root
+            .children
+            .iter()
+            .filter_map(|&cid| {
+                doc.as_ref()
+                    .get_node(cid)
+                    .and_then(|n| n.element_data())
+                    .and_then(|el| el.id.as_deref())
+            })
+            .collect();
+        assert!(direct_ids.contains(&"__zipp_chrome"));
+        assert!(direct_ids.contains(&"__zipp_console"));
 
-        // A page with no doctype still gets standards mode, and one with no
-        // closing body tag still gets its toolbar.
-        let out = wrap_with_toolbar("<p>bare", "https://example.com/");
-        assert!(out.starts_with("<!DOCTYPE html><p>bare<div id=\"__zipp_chrome\""));
+        // A page with no doctype gets standards mode, and unclosed rawtext/comment
+        // elements cannot swallow or hijack chrome mounted via isolated fragment parsing.
+        let bare = ensure_standards_doctype("<p>bare<textarea>unclosed");
+        assert!(bare.starts_with("<!DOCTYPE html><p>bare"));
+        let doc2 = build_document(
+            &bare,
+            DocumentConfig {
+                base_url: Some("https://example.com/".to_string()),
+                html_parser_provider: Some(Arc::new(HtmlProvider) as _),
+                ..Default::default()
+            },
+        );
+        assert!(doc2.as_ref().query_selector("#__zipp_chrome #__zipp_navbar").unwrap().is_some());
     }
 
     #[test]
@@ -10184,7 +11296,7 @@ mod tests {
     #[test]
     fn toolbar_includes_mobile_view_and_clear_cache_controls() {
         tabs::init("https://example.com/");
-        let out = wrap_with_toolbar("<p>hi</p>", "https://example.com/");
+        let out = toolbar_markup("https://example.com/");
         assert!(out.contains(r#"id="__zipp_tabbar""#));
         assert!(out.contains(r#"id="__zipp_new_tab_btn""#));
         assert!(out.contains(r#"href="zipp-nav:new-tab?__zipp_chrome="#));
@@ -10800,5 +11912,158 @@ mod tests {
         let mut st = compile_script(&rewritten).expect("rewritten object IIFE compiles");
         st.run_init().unwrap();
         assert_eq!(st.run_script("ok").unwrap(), JsValue::Bool(true));
+    }
+
+    #[test]
+    fn audit_regression_security_sandbox_csp_xfo_nocors_prerender_and_crypto() {
+        // 1. prerender_linked_pages handles trailing/unclosed `href="` and UTF-8 without panicking.
+        prerender_linked_pages("<a href=\"", "https://example.com/");
+        prerender_linked_pages("<a href=\"é", "https://example.com/");
+
+        // 2. CSP comma-separated policies, schemeless https->http downgrade block, and comma XFO.
+        let frame_https = url::Url::parse("https://frame.example/embed").unwrap();
+        let anc_http = vec![url::Url::parse("http://parent.example/").unwrap()];
+        let anc_https = vec![url::Url::parse("https://parent.example/").unwrap()];
+        let mut h_csp = reqwest::header::HeaderMap::new();
+        h_csp.insert(
+            "content-security-policy",
+            reqwest::header::HeaderValue::from_static("frame-ancestors parent.example"),
+        );
+        assert!(
+            iframe_framing_allowed(&h_csp, &frame_https, &anc_http).is_err(),
+            "schemeless CSP host-source must not downgrade https frame to http ancestor"
+        );
+        assert!(iframe_framing_allowed(&h_csp, &frame_https, &anc_https).is_ok());
+
+        let mut h_multi = reqwest::header::HeaderMap::new();
+        h_multi.insert(
+            "content-security-policy",
+            reqwest::header::HeaderValue::from_static(
+                "frame-ancestors https://parent.example, frame-ancestors 'none'",
+            ),
+        );
+        assert!(
+            iframe_framing_allowed(&h_multi, &frame_https, &anc_https).is_err(),
+            "comma-separated second CSP policy must be enforced"
+        );
+
+        let mut h_xfo = reqwest::header::HeaderMap::new();
+        h_xfo.insert(
+            "x-frame-options",
+            reqwest::header::HeaderValue::from_static("SAMEORIGIN, DENY"),
+        );
+        assert!(
+            iframe_framing_allowed(&h_xfo, &frame_https, std::slice::from_ref(&frame_https)).is_err(),
+            "comma-separated X-Frame-Options: DENY must be enforced"
+        );
+
+        // 3. NoCors rejects PUT and strips non-safelisted headers & Content-Type.
+        let _pg = ThreadPageGuard::enter("https://app.example/");
+        let put_err = prepare_http_request(&[
+            "PUT".into(),
+            "https://api.other.example/x".into(),
+            "body".into(),
+            "application/json".into(),
+            "same-origin".into(),
+            r#"{"X-Secret":"1"}"#.into(),
+            r#"{"mode":"no-cors"}"#.into(),
+        ]);
+        assert!(put_err.is_err(), "PUT must be rejected in no-cors mode");
+        let post_ok = prepare_http_request(&[
+            "POST".into(),
+            "https://api.other.example/x".into(),
+            "body".into(),
+            "application/json".into(),
+            "same-origin".into(),
+            r#"{"X-Secret":"1","Accept-Language":"en"}"#.into(),
+            r#"{"mode":"no-cors"}"#.into(),
+        ]);
+        match post_ok {
+            Ok(PreparedHttp::Network(req)) => {
+                assert!(req.content_type.is_empty(), "non-safelisted Content-Type must be stripped in no-cors");
+                assert!(
+                    req.extra_headers.iter().all(|(k, _)| !k.eq_ignore_ascii_case("x-secret")),
+                    "non-safelisted headers must be stripped in no-cors: {:?}",
+                    req.extra_headers
+                );
+            }
+            _ => panic!("expected PreparedHttp::Network for POST no-cors"),
+        }
+
+        // 4. SandboxFlags::intersect strictly tightens child sandboxes.
+        let parent = SandboxFlags::from_attr(Some("allow-scripts allow-forms"), false);
+        let child = SandboxFlags::from_attr(Some("allow-scripts allow-same-origin allow-popups"), true);
+        let eff = parent.intersect(child);
+        assert!(eff.scripts && !eff.same_origin && !eff.forms && !eff.popups && !eff.allow_fullscreen);
+
+        // 5. crypto::pbkdf2_bytes caps excessive output length & TabHistory::go avoids signed overflow.
+        assert!(crypto::pbkdf2_bytes("SHA-256", b"pw", b"salt", 1, (2 * 1024 * 1024) * 8).is_err());
+
+        // 6. js_opt skips `super.__proto__ = x`, handles chained `.__proto__ =`, and rejects unsafe JSON keys.
+        let sup = "class A {} class B extends A { f(x) { super.__proto__ = x; } }";
+        let sup_out = js_opt::prepare_script(sup);
+        assert!(sup_out.contains("super.__proto__ = x"), "must not rewrite super.__proto__: {sup_out}");
+        let chained = "var a = {}, b = {}, c = {}; a.__proto__ = b.__proto__ = c;";
+        let chained_out = js_opt::prepare_script(chained);
+        assert_eq!(chained_out.matches("__zippSetProto").count(), 2, "got: {chained_out}");
+    }
+
+    #[test]
+    fn zbc_dom_shim_boot_and_cors_cached_headers_validation() {
+        // 1. Precompiled ZBC DOM shim boots cleanly and picks up per-page `page_init`.
+        let init_json = build_page_init_json(
+            "<html><head><title>ZBC Parity</title></head><body></body></html>",
+            "https://example.test/path?q=1",
+            (1280, 720),
+        );
+        let _ig = PageInitGuard::enter(&init_json);
+        let (mut state, _) = boot_dom_shim_state().expect("boot_dom_shim_state should succeed");
+        state.set_host_call_ctx(Box::new(browser_host_call_ctx));
+        state.run_init().expect("ZBC DOM shim run_init should succeed");
+        let summary = state
+            .run_script(
+                "document.title + '|' + location.href + '|' + window.innerWidth + 'x' + window.innerHeight",
+            )
+            .expect("script against ZBC-booted shim should succeed");
+        assert_eq!(
+            summary.as_str(),
+            Some("ZBC Parity|https://example.test/path?q=1|1280x720")
+        );
+
+        // 1b. Verify an iframe sandbox (`is_subdocument = true`) boots the full DOM shim
+        // cleanly without tripping the memory budget on x86-64 JIT register reservation.
+        let mut iframe_sb = js_sandbox::SandboxContext::new(0, true);
+        let (mut iframe_state, _) = boot_dom_shim_state().expect("dom shim program");
+        iframe_sb.attach(&mut iframe_state, js_sandbox::SliceBudget::init().max_steps);
+        iframe_state.set_host_call_ctx(Box::new(browser_host_call_ctx));
+        match iframe_sb.run_slice(&mut iframe_state, js_sandbox::SliceBudget::init(), |vm| vm.run_init()) {
+            js_sandbox::SliceOutcome::Ok(Ok(_)) => {}
+            js_sandbox::SliceOutcome::Ok(Err(e)) => panic!("iframe DOM shim init error: {e}"),
+            js_sandbox::SliceOutcome::TimedOut { reason, .. } => {
+                panic!("iframe DOM shim init timed out: {reason}")
+            }
+            js_sandbox::SliceOutcome::Panicked | js_sandbox::SliceOutcome::Quarantined => {
+                panic!("iframe DOM shim init quarantined/panicked")
+            }
+        }
+
+        // 2. Cross-origin CORS cache header validation matches Fetch §4.9.
+        let wild = vec![("access-control-allow-origin".into(), "*".into())];
+        assert!(cors_allows_cached_headers(&wild, "https://a.example", CredentialsMode::SameOrigin));
+        assert!(!cors_allows_cached_headers(&wild, "https://a.example", CredentialsMode::Include));
+
+        let exact = vec![
+            ("access-control-allow-origin".into(), "https://a.example".into()),
+            ("access-control-allow-credentials".into(), "true".into()),
+        ];
+        assert!(cors_allows_cached_headers(&exact, "https://a.example", CredentialsMode::Include));
+        assert!(!cors_allows_cached_headers(&exact, "https://b.example", CredentialsMode::Include));
+        assert!(!cors_allows_cached_headers(&exact, "https://b.example", CredentialsMode::SameOrigin));
+
+        let dup = vec![
+            ("access-control-allow-origin".into(), "*".into()),
+            ("access-control-allow-origin".into(), "*".into()),
+        ];
+        assert!(!cors_allows_cached_headers(&dup, "https://a.example", CredentialsMode::SameOrigin));
     }
 }

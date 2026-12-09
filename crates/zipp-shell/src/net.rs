@@ -241,6 +241,12 @@ pub struct Provider {
     waker: Arc<dyn NetWaker>,
     /// `None` tracks [`active_user_agent()`] dynamically; `Some(ua)` pins a fixed UA.
     user_agent_override: Option<String>,
+    /// Optional per-document initiator URL (e.g. for `<iframe>` sub-documents so they
+    /// never inherit the top-level active tab's `SameSite` / `Sec-Fetch-Site` / `file:` gate).
+    initiator_override: Option<Option<url::Url>>,
+    /// Whether this document is allowed same-origin cookies/credentials (false for
+    /// `<iframe sandbox>` without `allow-same-origin`).
+    allow_same_origin: bool,
     active: Arc<AtomicUsize>,
 }
 struct SharedVec(Arc<Vec<u8>>);
@@ -261,7 +267,26 @@ impl Provider {
             client: SHARED_CLIENT.clone(),
             waker,
             user_agent_override: None,
+            initiator_override: None,
+            allow_same_origin: true,
             active: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Create a scoped clone of this provider pinned to a specific document's
+    /// initiator URL and sandbox same-origin permission (used for `<iframe>` sub-documents).
+    pub fn scoped_for_document(
+        &self,
+        initiator_url: Option<url::Url>,
+        allow_same_origin: bool,
+    ) -> Self {
+        Self {
+            client: self.client.clone(),
+            waker: self.waker.clone(),
+            user_agent_override: self.user_agent_override.clone(),
+            initiator_override: Some(initiator_url),
+            allow_same_origin,
+            active: self.active.clone(),
         }
     }
 
@@ -273,8 +298,28 @@ impl Provider {
             client: SHARED_CLIENT.clone(),
             waker,
             user_agent_override: Some(user_agent),
+            initiator_override: None,
+            allow_same_origin: true,
             active: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// Create a scoped `Arc<dyn NetProvider>` pinned to a specific document's
+    /// initiator URL and sandbox same-origin flag (for `<iframe>` sub-documents).
+    pub fn shared_scoped(
+        waker: Option<Arc<dyn NetWaker>>,
+        initiator_url: Option<url::Url>,
+        allow_same_origin: bool,
+    ) -> Arc<dyn NetProvider> {
+        let waker = waker.unwrap_or(Arc::new(NoOpNetWaker));
+        Arc::new(Self {
+            client: SHARED_CLIENT.clone(),
+            waker,
+            user_agent_override: None,
+            initiator_override: Some(initiator_url),
+            allow_same_origin,
+            active: Arc::new(AtomicUsize::new(0)),
+        })
     }
 
     /// Returns the effective User-Agent string for requests made by this provider.
@@ -309,8 +354,9 @@ pub fn set_file_gate(gate: fn(&std::path::Path) -> bool) {
 }
 
 /// Resolves in-memory `blob:` URLs registered by `URL.createObjectURL` so
-/// `<img>`, CSS `url(blob:...)`, and `<link href="blob:...">` load natively.
-pub type BlobResolver = fn(&str) -> Option<Vec<u8>>;
+/// `<img>`, CSS `url(blob:...)`, and `<link href="blob:...">` load natively,
+/// while enforcing initiator origin and sandbox isolation.
+pub type BlobResolver = fn(&str, Option<&url::Url>, bool) -> Option<Vec<u8>>;
 static BLOB_RESOLVER: std::sync::OnceLock<BlobResolver> = std::sync::OnceLock::new();
 
 pub fn set_blob_resolver(resolver: BlobResolver) {
@@ -424,6 +470,10 @@ async fn send_subresource_manual_redirects(
     mut body: Body,
     etag: Option<&str>,
     last_modified: Option<&str>,
+    #[allow(unused_variables)]
+    initiator_override: Option<&Option<url::Url>>,
+    #[allow(unused_variables)]
+    allow_same_origin: bool,
 ) -> Result<(url::Url, reqwest::Response), ProviderError> {
     let mut cur_url = initial_url;
     let mut cur_method = method;
@@ -435,27 +485,44 @@ async fn send_subresource_manual_redirects(
     let has_explicit_sfs = base_headers.contains_key("sec-fetch-site");
 
     #[cfg(feature = "cookies")]
-    let initiator = crate::cookies::active_document_url();
+    let initiator = match initiator_override {
+        Some(ov) => ov.clone(),
+        None => crate::cookies::active_document_url(),
+    };
     #[cfg(feature = "cookies")]
-    let mut chain_same_site = initiator
-        .as_ref()
-        .is_none_or(|doc| crate::cookies::is_same_site(doc, &cur_url));
+    let mut chain_same_site = allow_same_origin
+        && initiator
+            .as_ref()
+            .is_none_or(|doc| crate::cookies::is_same_site(doc, &cur_url));
     #[cfg(feature = "cookies")]
-    let mut chain_same_origin = initiator
-        .as_ref()
-        .is_none_or(|doc| doc.origin() == cur_url.origin());
+    let mut chain_same_origin = allow_same_origin
+        && initiator
+            .as_ref()
+            .is_none_or(|doc| doc.origin() == cur_url.origin());
+    #[cfg(feature = "cookies")]
+    let mut prev_hop_url: Option<url::Url> = None;
 
     let mut strip_auth = false;
     let orig_origin = cur_url.origin();
 
     for hop in 0..=20u8 {
         #[cfg(feature = "cookies")]
-        if let Some(ref doc) = initiator {
-            if !crate::cookies::is_same_site(doc, &cur_url) {
-                chain_same_site = false;
-                chain_same_origin = false;
-            } else if doc.origin() != cur_url.origin() {
-                chain_same_origin = false;
+        {
+            if let Some(ref prev) = prev_hop_url {
+                if !crate::cookies::is_same_site(prev, &cur_url) {
+                    chain_same_site = false;
+                    chain_same_origin = false;
+                } else if prev.origin() != cur_url.origin() {
+                    chain_same_origin = false;
+                }
+            }
+            if let Some(ref doc) = initiator {
+                if !crate::cookies::is_same_site(doc, &cur_url) {
+                    chain_same_site = false;
+                    chain_same_origin = false;
+                } else if doc.origin() != cur_url.origin() {
+                    chain_same_origin = false;
+                }
             }
         }
         if cur_url.origin() != orig_origin {
@@ -475,7 +542,11 @@ async fn send_subresource_manual_redirects(
                 .request(cur_method.clone(), cur_url.clone())
                 .header("User-Agent", user_agent);
             for (k, v) in base_headers.iter() {
-                if strip_auth && k == reqwest::header::AUTHORIZATION {
+                if strip_auth
+                    && (k == reqwest::header::AUTHORIZATION
+                        || k == reqwest::header::PROXY_AUTHORIZATION
+                        || k == reqwest::header::COOKIE)
+                {
                     continue;
                 }
                 req = req.header(k, v);
@@ -499,7 +570,9 @@ async fn send_subresource_manual_redirects(
             }
             #[cfg(feature = "cookies")]
             if !has_explicit_sfs {
-                let sfs = if initiator.is_none() {
+                let sfs = if !allow_same_origin {
+                    "cross-site"
+                } else if initiator.is_none() && prev_hop_url.is_none() {
                     "none"
                 } else if chain_same_origin {
                     "same-origin"
@@ -511,7 +584,7 @@ async fn send_subresource_manual_redirects(
                 req = req.header("Sec-Fetch-Site", sfs);
             }
             #[cfg(feature = "cookies")]
-            if !has_explicit_cookie {
+            if allow_same_origin && (!has_explicit_cookie || strip_auth) {
                 let ctx = crate::cookies::CookieRequestContext::Subresource {
                     is_same_site: chain_same_site,
                 };
@@ -550,7 +623,7 @@ async fn send_subresource_manual_redirects(
         };
 
         #[cfg(feature = "cookies")]
-        {
+        if allow_same_origin {
             use reqwest::cookie::CookieStore as _;
             let mut set_cookies = response.headers().get_all(reqwest::header::SET_COOKIE).iter();
             crate::cookies::jar().set_cookies(&mut set_cookies, &cur_url);
@@ -577,6 +650,10 @@ async fn send_subresource_manual_redirects(
             if matches!(status, 301..=303) && cur_method != reqwest::Method::HEAD {
                 cur_method = reqwest::Method::GET;
                 body = Body::Empty;
+            }
+            #[cfg(feature = "cookies")]
+            {
+                prev_hop_url = Some(cur_url);
             }
             cur_url = next_url;
             continue;
@@ -635,6 +712,8 @@ pub fn spawn_preload_async(
             Body::Empty,
             None,
             None,
+            None,
+            true,
         )
         .await
         {
@@ -658,11 +737,18 @@ pub fn spawn_preload_async(
             .map(|len| (len as usize).min(4 * 1024 * 1024))
             .unwrap_or(0);
         let mut buf = Vec::with_capacity(cap);
-        while let Ok(Some(chunk)) = resp.chunk().await {
-            if buf.len().saturating_add(chunk.len()) > MAX_RESOURCE_BYTES {
-                return;
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    if buf.len().saturating_add(chunk.len()) > MAX_RESOURCE_BYTES {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                // Never treat a mid-stream network error as EOF (would poison the HTTP cache).
+                Err(_) => return,
             }
-            buf.extend_from_slice(&chunk);
         }
         let shared = Arc::new(buf);
         // Only cache under the final URL when no redirect occurred (never poison
@@ -714,13 +800,23 @@ impl Provider {
         request: Request,
         user_agent: String,
         use_preload: bool,
+        initiator_override: Option<Option<url::Url>>,
+        allow_same_origin: bool,
     ) -> Result<(String, Bytes), ProviderError> {
         Ok(match request.url.scheme() {
             "blob" => {
                 let url_str = request.url.as_str();
+                #[cfg(feature = "cookies")]
+                let active_doc = crate::cookies::active_document_url();
+                #[cfg(not(feature = "cookies"))]
+                let active_doc: Option<url::Url> = None;
+                let doc_initiator = match &initiator_override {
+                    Some(over) => over.as_ref(),
+                    None => active_doc.as_ref(),
+                };
                 let bytes = BLOB_RESOLVER
                     .get()
-                    .and_then(|resolve| resolve(url_str))
+                    .and_then(|resolve| resolve(url_str, doc_initiator, allow_same_origin))
                     .ok_or_else(|| {
                         std::io::Error::new(
                             std::io::ErrorKind::NotFound,
@@ -782,6 +878,18 @@ impl Provider {
                             format!("not a valid file URL: {}", request.url),
                         )
                     })?;
+                // Scoped non-file sub-documents (e.g. web iframes) must never read local `file:` paths.
+                if let Some(ref init_opt) = initiator_override {
+                    let allowed_file_doc = allow_same_origin
+                        && init_opt.as_ref().is_some_and(|u| u.scheme() == "file");
+                    if !allowed_file_doc {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            format!("{} is not allowed from this subdocument", request.url),
+                        )
+                        .into());
+                    }
+                }
                 if FILE_GATE.get().is_some_and(|gate| !gate(&path)) {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::PermissionDenied,
@@ -848,6 +956,8 @@ impl Provider {
                     request.body,
                     etag_ref,
                     lm_ref,
+                    initiator_override.as_ref(),
+                    allow_same_origin,
                 )
                 .await?;
 
@@ -912,9 +1022,21 @@ impl Provider {
 
         let client = self.client.clone();
         let ua = self.user_agent();
-        let use_preload = self.user_agent_override.is_none();
+        let use_preload = self.user_agent_override.is_none()
+            && self.initiator_override.is_none()
+            && self.allow_same_origin;
+        let initiator_override = self.initiator_override.clone();
+        let allow_same_origin = self.allow_same_origin;
         spawn(async move {
-            let result = Self::fetch_inner(client, request, ua, use_preload).await;
+            let result = Self::fetch_inner(
+                client,
+                request,
+                ua,
+                use_preload,
+                initiator_override,
+                allow_same_origin,
+            )
+            .await;
 
             #[cfg(feature = "tracing")]
             if let Err(e) = &result {
@@ -934,8 +1056,18 @@ impl Provider {
         let url = request.url.to_string();
 
         let client = self.client.clone();
-        let use_preload = self.user_agent_override.is_none();
-        let result = Self::fetch_inner(client, request, self.user_agent(), use_preload).await;
+        let use_preload = self.user_agent_override.is_none()
+            && self.initiator_override.is_none()
+            && self.allow_same_origin;
+        let result = Self::fetch_inner(
+            client,
+            request,
+            self.user_agent(),
+            use_preload,
+            self.initiator_override.clone(),
+            self.allow_same_origin,
+        )
+        .await;
 
         #[cfg(feature = "tracing")]
         if let Err(e) = &result {
@@ -954,7 +1086,11 @@ impl NetProvider for Provider {
     fn fetch(&self, doc_id: usize, mut request: Request, handler: Box<dyn NetHandler>) {
         let client = self.client.clone();
         let ua = self.user_agent();
-        let use_preload = self.user_agent_override.is_none();
+        let use_preload = self.user_agent_override.is_none()
+            && self.initiator_override.is_none()
+            && self.allow_same_origin;
+        let initiator_override = self.initiator_override.clone();
+        let allow_same_origin = self.allow_same_origin;
 
         #[cfg(feature = "tracing")]
         tracing::info!(url = request.url.as_str(), "Fetching");
@@ -972,11 +1108,29 @@ impl NetProvider for Provider {
                 let ua2 = ua.clone();
                 AbortFetch::new(
                     signal,
-                    Box::pin(async move { Self::fetch_inner(client, request, ua2, use_preload).await }),
+                    Box::pin(async move {
+                        Self::fetch_inner(
+                            client,
+                            request,
+                            ua2,
+                            use_preload,
+                            initiator_override,
+                            allow_same_origin,
+                        )
+                        .await
+                    }),
                 )
                 .await
             } else {
-                Self::fetch_inner(client, request, ua, use_preload).await
+                Self::fetch_inner(
+                    client,
+                    request,
+                    ua,
+                    use_preload,
+                    initiator_override,
+                    allow_same_origin,
+                )
+                .await
             };
 
             match result {

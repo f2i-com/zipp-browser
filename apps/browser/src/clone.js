@@ -62,7 +62,7 @@
     e.name = "DataCloneError";
     return e;
   }
-  function out(v, seen, fastBin) {
+  function out(v, seen, fastBin, createdBlobs) {
     if (v === undefined) return { $z: "u" };
     if (v === null || typeof v === "boolean" || typeof v === "string") return v;
     if (typeof v === "number") return isFinite(v) ? (v === 0 && 1 / v < 0 ? { $z: "n", v: "-0" } : v) : { $z: "n", v: String(v) };
@@ -75,7 +75,10 @@
       var abU8 = new Uint8Array(v);
       if (fastBin && abU8.byteLength >= 4096) {
         var u = putBlobBytes(abU8);
-        if (u) return { $z: "ab_b", u: u };
+        if (u) {
+          if (createdBlobs) createdBlobs.push(u);
+          return { $z: "ab_b", u: u };
+        }
       }
       return { $z: "ab", b: toB64(abU8) };
     }
@@ -84,7 +87,10 @@
       var kind = viewKind(v.constructor && v.constructor.name);
       if (fastBin && vU8.byteLength >= 4096) {
         var vu = putBlobBytes(vU8);
-        if (vu) return { $z: "view_b", t: kind, u: vu };
+        if (vu) {
+          if (createdBlobs) createdBlobs.push(vu);
+          return { $z: "view_b", t: kind, u: vu };
+        }
       }
       return { $z: "view", t: kind, b: toB64(vU8) };
     }
@@ -95,7 +101,10 @@
       var fU8 = v._bytes || new Uint8Array(0);
       if (fastBin && fU8.byteLength >= 4096) {
         var fu = putBlobBytes(fU8);
-        if (fu) return { $z: "file_b", n: v.name || "", t: v.type || "", lm: v.lastModified || 0, u: fu };
+        if (fu) {
+          if (createdBlobs) createdBlobs.push(fu);
+          return { $z: "file_b", n: v.name || "", t: v.type || "", lm: v.lastModified || 0, u: fu };
+        }
       }
       return { $z: "file", n: v.name || "", t: v.type || "", lm: v.lastModified || 0, b: toB64(fU8) };
     }
@@ -103,26 +112,32 @@
       var bU8 = v._bytes || new Uint8Array(0);
       if (fastBin && bU8.byteLength >= 4096) {
         var bu = putBlobBytes(bU8);
-        if (bu) return { $z: "blob_b", t: v.type || "", u: bu };
+        if (bu) {
+          if (createdBlobs) createdBlobs.push(bu);
+          return { $z: "blob_b", t: v.type || "", u: bu };
+        }
       }
       return { $z: "blob", t: v.type || "", b: toB64(bU8) };
     }
-    if (v instanceof Date) return { $z: "date", v: v.getTime() };
+    if (v instanceof Date) {
+      var dt = v.getTime();
+      return { $z: "date", v: isNaN(dt) ? "NaN" : dt };
+    }
     if (v instanceof RegExp) return { $z: "re", s: v.source, f: v.flags };
     if (typeof DOMException === "function" && v instanceof DOMException) {
       return { $z: "domerr", n: v.name, m: v.message, s: v.stack };
     }
     if (v instanceof Error) {
       var errRec = { $z: "err", n: v.name, m: v.message, s: v.stack };
-      if (Object.prototype.hasOwnProperty.call(v, "cause")) errRec.c = out(v.cause, seen, fastBin);
+      if (Object.prototype.hasOwnProperty.call(v, "cause")) errRec.c = out(v.cause, seen, fastBin, createdBlobs);
       return errRec;
     }
     var list = [];
-    if (v instanceof Map) { v.forEach(function (val, key) { list.push([out(key, seen, fastBin), out(val, seen, fastBin)]); }); return { $z: "map", e: list }; }
-    if (v instanceof Set) { v.forEach(function (val) { list.push(out(val, seen, fastBin)); }); return { $z: "set", e: list }; }
-    if (Array.isArray(v)) { for (var i = 0; i < v.length; i++) list.push(out(v[i], seen, fastBin)); return list; }
+    if (v instanceof Map) { v.forEach(function (val, key) { list.push([out(key, seen, fastBin, createdBlobs), out(val, seen, fastBin, createdBlobs)]); }); return { $z: "map", e: list }; }
+    if (v instanceof Set) { v.forEach(function (val) { list.push(out(val, seen, fastBin, createdBlobs)); }); return { $z: "set", e: list }; }
+    if (Array.isArray(v)) { for (var i = 0; i < v.length; i++) list.push(out(v[i], seen, fastBin, createdBlobs)); return list; }
     var o = {};
-    for (var k in v) if (Object.prototype.hasOwnProperty.call(v, k)) o[k.charAt(0) === "$" && k.replace(/^\$+/, "") === "z" ? "$" + k : k] = out(v[k], seen, fastBin);
+    for (var k in v) if (Object.prototype.hasOwnProperty.call(v, k)) o[k.charAt(0) === "$" && k.replace(/^\$+/, "") === "z" ? "$" + k : k] = out(v[k], seen, fastBin, createdBlobs);
     return o;
   }
   function back(v, refs) {
@@ -154,7 +169,7 @@
         refs.push(r);
         return r;
       }
-      case "date": r = new Date(v.v); refs.push(r); return r;
+      case "date": r = v.v === "NaN" ? new Date(NaN) : new Date(v.v); refs.push(r); return r;
       case "re": r = new RegExp(v.s, v.f); refs.push(r); return r;
       case "domerr": {
         r = typeof DOMException === "function" ? new DOMException(v.m, v.n) : new Error(v.m);
@@ -238,10 +253,23 @@
     return o;
   }
   return {
-    encode: function (v) { return JSON.stringify(out(v, [], true)); },
+    encode: function (v, fastBin) {
+      var useFast = fastBin !== false;
+      var created = useFast ? [] : null;
+      try {
+        return JSON.stringify(out(v, [], useFast, created));
+      } catch (e) {
+        if (created && created.length && typeof __zippHostCall === "function") {
+          for (var ci = 0; ci < created.length; ci++) {
+            try { __zippHostCall("blob_revoke", created[ci]); } catch (_e) {}
+          }
+        }
+        throw e;
+      }
+    },
     decode: function (s) { return back(JSON.parse(s), []); },
     // The tree `encode` serialises, and back: IndexedDB keeps values as these (must be self-contained JSON, no transient blob URLs).
-    out: function (v) { return out(v, [], false); },
+    out: function (v) { return out(v, [], false, null); },
     back: function (v) { return back(v, []); },
   };
   })();

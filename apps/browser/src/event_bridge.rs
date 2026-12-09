@@ -21,7 +21,7 @@ use std::time::Instant;
 
 use crate::{console, devtools};
 
-use zipp_vm::embed::{JsValue, ScriptState};
+use zipp_vm::embed::{HostValue, JsValue, ScriptState};
 use zipp_dom::traits_events::{DomEvent, DomEventData, EventState, PointerCoords, PointerId, WheelDelta};
 use zipp_dom::{BaseDocument, Document, EventHandler, LocalName};
 
@@ -42,49 +42,99 @@ use zipp_dom::{BaseDocument, Document, EventHandler, LocalName};
 /// batches, so an `await` continuation ran after every timer that was due
 /// rather than before the next one -- out of order, and late enough that an
 /// IndexedDB transaction would commit under it.
-/// Deliver any messages that worker threads have posted back to the active document scope.
-pub(crate) fn deliver_worker_messages(state: &mut ScriptState) -> usize {
-    let messages = crate::worker::take_messages_for(crate::async_fetch::current_scope());
-    let count = messages.len();
-    for (id, message) in messages {
-        let (kind, payload) = match message {
-            crate::worker::FromWorker::Message(data) => ("message", data),
-            crate::worker::FromWorker::Error(err) => ("error", err),
-        };
-        let args = [
-            JsValue::Number(f64::from(id)),
-            JsValue::String(kind.into()),
-            JsValue::String(payload),
-        ];
-        if let Err(e) = state.call_global("__zippWorkerDeliver", &args) {
-            crate::blog!("[EVENT] worker message delivery failed: {e}");
-        }
+/// Deliver one worker message for the active document scope.
+fn deliver_one_worker_message(state: &mut ScriptState, id: u32, message: crate::worker::FromWorker) {
+    let (kind, payload) = match message {
+        crate::worker::FromWorker::Message(data) => ("message", data),
+        crate::worker::FromWorker::Error(err) => ("error", err),
+    };
+    let args = [
+        JsValue::Number(f64::from(id)),
+        JsValue::String(kind.into()),
+        JsValue::String(payload),
+    ];
+    if let Err(e) = state.call_global("__zippWorkerDeliver", &args) {
+        crate::blog!("[EVENT] worker message delivery failed: {e}");
+    }
+    if state.resource_limit_error().is_none() {
         state.run_microtasks();
     }
-    count
 }
 
-/// Deliver any completed background `window.fetch()` responses for the active document scope.
-pub(crate) fn deliver_async_fetches(state: &mut ScriptState) -> usize {
-    let scope = crate::async_fetch::current_scope();
-    let completed = crate::async_fetch::take_completed(scope);
-    let count = completed.len();
-    for (req_id, res) in completed {
-        let (ok, payload) = match res {
-            Ok(json) => (true, json),
-            Err(err) => (false, err),
-        };
-        let args = [
-            JsValue::Number(req_id as f64),
-            JsValue::Bool(ok),
-            JsValue::String(payload),
-        ];
-        if let Err(e) = state.call_global("__zippFetchComplete", &args) {
-            crate::blog!("[FETCH] delivering response #{req_id} failed: {e}");
-        }
+/// Deliver one completed background `window.fetch()` response for the active document scope.
+fn deliver_one_async_fetch(state: &mut ScriptState, req_id: u64, res: Result<String, String>) {
+    let (ok, payload) = match res {
+        Ok(json) => (true, json),
+        Err(err) => (false, err),
+    };
+    let args = [
+        JsValue::Number(req_id as f64),
+        JsValue::Bool(ok),
+        JsValue::String(payload),
+    ];
+    if let Err(e) = state.call_global("__zippFetchComplete", &args) {
+        crate::blog!("[FETCH] delivering response #{req_id} failed: {e}");
+    }
+    if state.resource_limit_error().is_none() {
         state.run_microtasks();
     }
-    count
+}
+
+/// Deliver queued background fetches one per sandbox slice until the queue is
+/// empty or `budget` expires (always delivering at least one when ready so
+/// progress never stalls). Returns `(delivered, more_remaining)`.
+fn deliver_async_fetches_budgeted(
+    state: &mut ScriptState,
+    sandbox: &mut crate::js_sandbox::SandboxContext,
+    scope: u64,
+    slice_budget: crate::js_sandbox::SliceBudget,
+    budget: std::time::Duration,
+) -> (usize, bool) {
+    let started = Instant::now();
+    let mut count = 0usize;
+    while !sandbox.is_quarantined() {
+        if count > 0 && started.elapsed() >= budget {
+            return (count, crate::async_fetch::has_completed(scope));
+        }
+        let Some((req_id, res)) = crate::async_fetch::take_one_completed(scope) else {
+            return (count, false);
+        };
+        match sandbox.run_slice(state, slice_budget, |vm| {
+            deliver_one_async_fetch(vm, req_id, res);
+        }) {
+            crate::js_sandbox::SliceOutcome::Ok(()) => count += 1,
+            _ => return (count, crate::async_fetch::has_completed(scope)),
+        }
+    }
+    (count, false)
+}
+
+/// Deliver queued worker messages one per sandbox slice until the queue is
+/// empty or `budget` expires. Returns `(delivered, hit_budget)`.
+fn deliver_worker_messages_budgeted(
+    state: &mut ScriptState,
+    sandbox: &mut crate::js_sandbox::SandboxContext,
+    scope: u64,
+    slice_budget: crate::js_sandbox::SliceBudget,
+    budget: std::time::Duration,
+) -> (usize, bool) {
+    let started = Instant::now();
+    let mut count = 0usize;
+    while !sandbox.is_quarantined() {
+        if count > 0 && started.elapsed() >= budget {
+            return (count, true);
+        }
+        let Some((id, message)) = crate::worker::take_one_message_for(scope) else {
+            return (count, false);
+        };
+        match sandbox.run_slice(state, slice_budget, |vm| {
+            deliver_one_worker_message(vm, id, message);
+        }) {
+            crate::js_sandbox::SliceOutcome::Ok(()) => count += 1,
+            _ => return (count, true),
+        }
+    }
+    (count, false)
 }
 
 pub(crate) fn run_page_tasks(state: &mut ScriptState, max_tasks: usize, frames: u32, budget: std::time::Duration) -> usize {
@@ -98,40 +148,68 @@ pub(crate) fn run_page_tasks_with_wait(
     budget: std::time::Duration,
     wait_for_fetches: bool,
 ) -> usize {
+    let scope = crate::async_fetch::current_scope();
+    let mut sandbox = crate::js_sandbox::SandboxContext::new(scope, crate::is_subdocument());
+    if sandbox.is_quarantined() {
+        return 0;
+    }
+    let slice_budget = crate::js_sandbox::SliceBudget::task();
     let start = Instant::now();
-    state.run_microtasks();
+    match sandbox.run_slice(state, slice_budget, |vm| vm.run_microtasks()) {
+        crate::js_sandbox::SliceOutcome::Ok(()) => {}
+        _ => return 0,
+    }
     let mut ran = 0;
-    while ran < max_tasks && start.elapsed() < budget {
-        let fetched = deliver_async_fetches(state);
-        if fetched > 0 {
-            ran += fetched;
-            continue;
+    while ran < max_tasks && start.elapsed() < budget && !sandbox.is_quarantined() {
+        if let Some((req_id, res)) = crate::async_fetch::take_one_completed(scope) {
+            match sandbox.run_slice(state, slice_budget, |vm| {
+                deliver_one_async_fetch(vm, req_id, res);
+            }) {
+                crate::js_sandbox::SliceOutcome::Ok(()) => {
+                    ran += 1;
+                    continue;
+                }
+                _ => break,
+            }
         }
-        let delivered = deliver_worker_messages(state);
-        if delivered > 0 {
-            ran += delivered;
-            continue;
+        if let Some((id, msg)) = crate::worker::take_one_message_for(scope) {
+            match sandbox.run_slice(state, slice_budget, |vm| {
+                deliver_one_worker_message(vm, id, msg);
+            }) {
+                crate::js_sandbox::SliceOutcome::Ok(()) => {
+                    ran += 1;
+                    continue;
+                }
+                _ => break,
+            }
         }
-        match state.call_global("__zippRunTask", &[JsValue::Bool(frames > 0)]) {
+        let step = match sandbox.run_slice(state, slice_budget, |vm| {
+            let r = vm.call_global("__zippRunTask", &[JsValue::Bool(frames > 0)]);
+            if vm.resource_limit_error().is_none() {
+                vm.run_microtasks();
+            }
+            r
+        }) {
+            crate::js_sandbox::SliceOutcome::Ok(r) => r,
+            _ => break,
+        };
+        match step {
             Ok(JsValue::Number(1.0)) => ran += 1,
             Ok(JsValue::Number(2.0)) => frames = frames.saturating_sub(1),
             _ => {
-                if wait_for_fetches {
-                    let scope = crate::async_fetch::current_scope();
-                    if crate::async_fetch::has_pending(scope)
-                        && let Some(rem) = budget.checked_sub(start.elapsed())
-                    {
-                        crate::async_fetch::wait_for_update(
-                            scope,
-                            rem.min(std::time::Duration::from_millis(50)),
-                        );
-                        continue;
-                    }
+                if wait_for_fetches
+                    && crate::async_fetch::has_pending(scope)
+                    && let Some(rem) = budget.checked_sub(start.elapsed())
+                {
+                    crate::async_fetch::wait_for_update(
+                        scope,
+                        rem.min(std::time::Duration::from_millis(50)),
+                    );
+                    continue;
                 }
                 break;
             }
         }
-        state.run_microtasks();
     }
     ran
 }
@@ -146,6 +224,49 @@ pub fn build_flid_map(doc: &BaseDocument) -> HashMap<u32, usize> {
 // JsEventBridge
 // ---------------------------------------------------------------------------
 
+/// Cached VM global slot indices for O(1) scalar reads (`ScriptState::get_slot`)
+/// without creating a JS call frame or draining microtasks on hot tick/frame/pointer paths.
+#[derive(Default, Clone, Copy)]
+struct VmSlots {
+    listener_version: Option<u32>,
+    dom_mutations: Option<u32>,
+    head_version: Option<u32>,
+    location_version: Option<u32>,
+    raf_pending: Option<u32>,
+    canvas_count: Option<u32>,
+}
+
+impl VmSlots {
+    fn from_state(state: &ScriptState) -> Self {
+        let mut s = Self::default();
+        for sym in state.symbols() {
+            match sym.name.as_str() {
+                "__listenerVersion" => s.listener_version = Some(sym.index),
+                "__domMutations" => s.dom_mutations = Some(sym.index),
+                "__headVersion" => s.head_version = Some(sym.index),
+                "__locationVersion" => s.location_version = Some(sym.index),
+                "__rafPendingCount" => s.raf_pending = Some(sym.index),
+                "__zippCanvasCount" => s.canvas_count = Some(sym.index),
+                _ => {}
+            }
+        }
+        s
+    }
+
+    #[inline]
+    fn read_num(state: &mut ScriptState, slot: Option<u32>, fallback: &str) -> Option<f64> {
+        if let Some(idx) = slot
+            && let HostValue::Number(n) = state.get_slot(idx)
+        {
+            return Some(n);
+        }
+        match state.call_global(fallback, &[]) {
+            Ok(JsValue::Number(n)) => Some(n),
+            _ => None,
+        }
+    }
+}
+
 /// Maps blitz-dom node IDs to the JS event types registered on them, and
 /// optionally holds a live `ScriptState` for calling handlers at runtime.
 pub struct JsEventBridge {
@@ -157,6 +278,8 @@ pub struct JsEventBridge {
     reverse_flid: HashMap<usize, u32>,
     /// The live Zipp VM state.
     js_state: Option<ScriptState>,
+    /// Cached global slot indices on `js_state` for O(1) polling.
+    vm_slots: VmSlots,
     /// If a click handler caused a DOM update, this holds the new HTML.
     /// The shell should check this after event dispatch and re-render if set.
     pub pending_rerender: Option<String>,
@@ -243,13 +366,20 @@ pub struct JsEventBridge {
     iframe_depth: u8,
     /// Last `__getHeadVersion()` synced from JS `document.head` into `BaseDocument`.
     head_version_seen: f64,
+    /// Last `__locationVersion` synced from JS `location`/`history` into the address bar.
+    location_version_seen: f64,
     /// Stylesheet links / `<style>` bodies already injected into `<head>`.
     head_extras_seen: HashSet<String>,
+    /// Sandbox flags inherited by this document (unrestricted for top-level pages).
+    sandbox: crate::SandboxFlags,
+    /// Execution sandbox (step/heap/output limits, watchdog preemption, panic &
+    /// error-storm circuit breaker) isolating this document's JS from the main UI.
+    vm_sandbox: crate::js_sandbox::SandboxContext,
     /// Async `window.fetch()` scope ID owned by this document bridge.
     fetch_scope: u64,
-    /// Text inputs (`<input>` / `<textarea>`) whose value changed since focus, so
-    /// blurring them dispatches a standard DOM `change` event.
-    dirty_text_inputs: HashSet<usize>,
+    /// Text inputs (`<input>` / `<textarea>`) whose value changed since focus, keyed
+    /// by stable JS `flid` so blurring dispatches `change` even after a DOM re-render.
+    dirty_text_inputs: HashSet<u32>,
     /// Element `data-flid` waiting for Pointer Lock once a pending DOM re-render lands.
     pending_pointer_lock: Option<u32>,
     /// Active non-blocking progressive page load state (background script fetch,
@@ -313,9 +443,19 @@ impl JsEventBridge {
             fetch_scope = crate::async_fetch::new_scope();
         }
         crate::frame_bus::register_top(fetch_scope, page_url);
-        Self::new_inner(flid_map, event_map_json, js_state, page_url, fetch_scope, false, 0)
+        Self::new_inner(
+            flid_map,
+            event_map_json,
+            js_state,
+            page_url,
+            fetch_scope,
+            false,
+            0,
+            crate::SandboxFlags::unrestricted(),
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new_inner(
         flid_map: HashMap<u32, usize>,
         event_map_json: &str,
@@ -324,6 +464,7 @@ impl JsEventBridge {
         fetch_scope: u64,
         is_subdocument: bool,
         iframe_depth: u8,
+        sandbox: crate::SandboxFlags,
     ) -> Self {
         let (flid_event_types, doc_event_types) = parse_flid_event_map(event_map_json);
         let handler_map = remap_event_map(&flid_map, &flid_event_types);
@@ -332,11 +473,13 @@ impl JsEventBridge {
             .iter()
             .map(|(&flid, &blitz_id)| (blitz_id, flid))
             .collect();
+        let vm_slots = js_state.as_ref().map(VmSlots::from_state).unwrap_or_default();
         let mut bridge = JsEventBridge {
             handler_map,
             flid_to_dom: Arc::new(flid_map),
             reverse_flid,
             js_state,
+            vm_slots,
             pending_rerender: None,
             pending_patches: Vec::new(),
             flid_event_types,
@@ -369,7 +512,10 @@ impl JsEventBridge {
             iframe_flids: HashSet::new(),
             is_subdocument,
             iframe_depth,
+            sandbox,
+            vm_sandbox: crate::js_sandbox::SandboxContext::new(fetch_scope, is_subdocument),
             head_version_seen: -1.0,
+            location_version_seen: -1.0,
             head_extras_seen: HashSet::new(),
             fetch_scope,
             dirty_text_inputs: HashSet::new(),
@@ -392,7 +538,16 @@ impl JsEventBridge {
         has_scripts: bool,
     ) -> Self {
         crate::frame_bus::register_top(fetch_scope, page_url);
-        let mut bridge = Self::new_inner(flid_map, "{}", None, page_url, fetch_scope, false, 0);
+        let mut bridge = Self::new_inner(
+            flid_map,
+            "{}",
+            None,
+            page_url,
+            fetch_scope,
+            false,
+            0,
+            crate::SandboxFlags::unrestricted(),
+        );
         bridge.live_dom = false;
         bridge.progressive = Some(if has_scripts {
             ProgressiveJs::Waiting { tab_id, nav_gen }
@@ -410,6 +565,7 @@ impl JsEventBridge {
     ///
     /// Runs JS events, timers, and DOM patches scoped to the iframe's own URL
     /// without interfering with top-level browser chrome, DevTools, or tabs.
+    #[allow(clippy::too_many_arguments)]
     pub fn new_subdocument(
         flid_map: HashMap<u32, usize>,
         event_map_json: &str,
@@ -417,6 +573,7 @@ impl JsEventBridge {
         iframe_url: &str,
         fetch_scope: u64,
         iframe_depth: u8,
+        sandbox: crate::SandboxFlags,
     ) -> Self {
         Self::new_inner(
             flid_map,
@@ -426,7 +583,32 @@ impl JsEventBridge {
             fetch_scope,
             true,
             iframe_depth,
+            sandbox,
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_subdocument_progressive(
+        flid_map: HashMap<u32, usize>,
+        iframe_url: &str,
+        fetch_scope: u64,
+        iframe_depth: u8,
+        sandbox: crate::SandboxFlags,
+        prep: crate::PreparedPageScripts,
+    ) -> Self {
+        let mut bridge = Self::new_inner(
+            flid_map,
+            "{}",
+            None,
+            iframe_url,
+            fetch_scope,
+            true,
+            iframe_depth,
+            sandbox,
+        );
+        bridge.live_dom = false;
+        bridge.progressive = Some(ProgressiveJs::Running(Box::new(ProgressiveRunner::new(prep))));
+        bridge
     }
 
     /// Return this document's unique scope identifier (for iframe/fetch routing).
@@ -456,17 +638,27 @@ impl JsEventBridge {
 // ---------------------------------------------------------------------------
 
 impl JsEventBridge {
-    /// After a click's listeners: settle the page, then see whether they
-    /// changed the DOM.
+    /// After a click's listeners: settle the page within a UI-friendly budget,
+    /// then see whether they changed the DOM.
     fn settle_after_click(&mut self) {
-        let Some(state) = self.js_state.as_mut() else {
+        if self.vm_sandbox.is_quarantined() {
             return;
+        }
+        let (max_tasks, budget) = if crate::js_sandbox::is_headless_mode() {
+            (400, std::time::Duration::from_millis(500))
+        } else {
+            (64, std::time::Duration::from_millis(40))
         };
-        // React's setState is async — the handler has only
-        // queued the re-render at this point. Do not block on slow network fetches;
-        // async_fetch wakes `run_tasks` when responses arrive.
-        run_page_tasks_with_wait(state, 400, 2, std::time::Duration::from_secs(1), false);
-        print_console(state);
+        if let Some(state) = self.js_state.as_mut() {
+            // React's setState is async — the handler has only queued the re-render
+            // at this point. Keep the slice bounded so clicking/typing never freezes the UI.
+            run_page_tasks_with_wait(state, max_tasks, 1, budget, false);
+            print_console(state);
+        }
+        if self.vm_sandbox.is_crashed() {
+            self.js_state = None;
+            return;
+        }
         self.collect_render(false);
         self.note_rendered();
         self.refresh_next_timer();
@@ -489,7 +681,7 @@ impl JsEventBridge {
         let Some(state) = self.js_state.as_mut() else {
             return;
         };
-        let Ok(JsValue::Number(version)) = state.call_global("__zippListenerVersion", &[]) else {
+        let Some(version) = VmSlots::read_num(state, self.vm_slots.listener_version, "__zippListenerVersion") else {
             return;
         };
         if version == self.listener_version {
@@ -845,15 +1037,18 @@ impl JsEventBridge {
 
     /// Whether the page changed its tree since it was last shown.
     fn dom_changed(&mut self) -> bool {
+        let slot = self.vm_slots.dom_mutations;
+        let rendered = self.rendered_mutations;
         self.js_state.as_mut().is_some_and(|state| {
-            matches!(state.call_global("__zippDomMutationCount", &[]), Ok(JsValue::Number(n)) if n != self.rendered_mutations)
+            VmSlots::read_num(state, slot, "__zippDomMutationCount").is_some_and(|n| n != rendered)
         })
     }
 
     /// The tree as it is now is the one shown.
     fn note_rendered(&mut self) {
+        let slot = self.vm_slots.dom_mutations;
         if let Some(state) = self.js_state.as_mut()
-            && let Ok(JsValue::Number(n)) = state.call_global("__zippDomMutationCount", &[])
+            && let Some(n) = VmSlots::read_num(state, slot, "__zippDomMutationCount")
         {
             self.rendered_mutations = n;
         }
@@ -875,13 +1070,30 @@ impl JsEventBridge {
     }
 
     /// Run what has come due -- timers, then the promises they settled --
-    /// and render the tree again if that changed it.
+    /// within a bounded budget and render the tree again if that changed it.
     fn run_due_work(&mut self) {
+        let budget = if crate::js_sandbox::is_headless_mode() {
+            std::time::Duration::from_millis(250)
+        } else {
+            std::time::Duration::from_millis(24)
+        };
+        self.run_due_work_budgeted(budget);
+    }
+
+    fn run_due_work_budgeted(&mut self, budget: std::time::Duration) {
+        if self.vm_sandbox.is_quarantined() || budget.is_zero() {
+            return;
+        }
         let Some(state) = self.js_state.as_mut() else {
             return;
         };
-        run_page_tasks_with_wait(state, 250, 0, std::time::Duration::from_millis(250), false);
+        let max_tasks = if crate::js_sandbox::is_headless_mode() { 250 } else { 64 };
+        run_page_tasks_with_wait(state, max_tasks, 0, budget, false);
         print_console(state);
+        if self.vm_sandbox.is_crashed() {
+            self.js_state = None;
+            return;
+        }
         if self.dom_changed() {
             self.collect_render(true);
             self.note_rendered();
@@ -900,13 +1112,36 @@ impl JsEventBridge {
         };
         for code in console::take_submitted() {
             console::push(console::Level::Input, code.clone());
-            match state.call_global("__zippConsoleEval", &[JsValue::String(code)]) {
-                Ok(JsValue::String(text)) => match text.strip_prefix('\u{1}') {
-                    Some(error) => console::push(console::Level::Error, error),
-                    None => console::push(console::Level::Result, text),
-                },
-                Ok(other) => console::push(console::Level::Result, format!("{other:?}")),
-                Err(e) => console::push(console::Level::Error, e.to_string()),
+            match self.vm_sandbox.run_slice(
+                state,
+                crate::js_sandbox::SliceBudget::console_eval(),
+                |vm| vm.call_global("__zippConsoleEval", &[JsValue::String(code)]),
+            ) {
+                crate::js_sandbox::SliceOutcome::Ok(Ok(JsValue::String(text))) => {
+                    match text.strip_prefix('\u{1}') {
+                        Some(error) => console::push(console::Level::Error, error),
+                        None => console::push(console::Level::Result, text),
+                    }
+                }
+                crate::js_sandbox::SliceOutcome::Ok(Ok(other)) => {
+                    console::push(console::Level::Result, format!("{other:?}"));
+                }
+                crate::js_sandbox::SliceOutcome::Ok(Err(e)) => {
+                    console::push(console::Level::Error, e);
+                }
+                crate::js_sandbox::SliceOutcome::TimedOut { reason, .. } => {
+                    console::push_system(
+                        console::Level::Error,
+                        format!("Console evaluation stopped ({reason})."),
+                    );
+                }
+                crate::js_sandbox::SliceOutcome::Panicked
+                | crate::js_sandbox::SliceOutcome::Quarantined => {
+                    if self.vm_sandbox.is_crashed() {
+                        self.js_state = None;
+                    }
+                    return;
+                }
             }
         }
         self.run_due_work();
@@ -978,9 +1213,8 @@ impl JsEventBridge {
         let Some(state) = self.js_state.as_mut() else {
             return;
         };
-        let version = match state.call_global("__getHeadVersion", &[]) {
-            Ok(JsValue::Number(v)) => v,
-            _ => return,
+        let Some(version) = VmSlots::read_num(state, self.vm_slots.head_version, "__getHeadVersion") else {
+            return;
         };
         if version == self.head_version_seen {
             return;
@@ -1084,6 +1318,14 @@ impl JsEventBridge {
         let Some(state) = self.js_state.as_mut() else {
             return;
         };
+        if let Some(loc_slot) = self.vm_slots.location_version
+            && let HostValue::Number(v) = state.get_slot(loc_slot)
+        {
+            if v == self.location_version_seen {
+                return;
+            }
+            self.location_version_seen = v;
+        }
         let Ok(JsValue::String(href)) = state.call_global("__getLocationHref", &[]) else {
             return;
         };
@@ -1205,7 +1447,7 @@ impl JsEventBridge {
             ProgressiveJs::Running(mut runner) => {
                 let tab_id = runner.prep.tab_id;
                 let nav_gen = runner.prep.nav_gen;
-                if !crate::tabs::is_active_nav_gen(tab_id, nav_gen) {
+                if !self.is_subdocument && !crate::tabs::is_active_nav_gen(tab_id, nav_gen) {
                     return None;
                 }
                 const SLICE_BUDGET: std::time::Duration = std::time::Duration::from_millis(25);
@@ -1219,6 +1461,7 @@ impl JsEventBridge {
                         &self.page_url,
                         self.fetch_scope,
                         self.is_subdocument,
+                        self.sandbox,
                     );
                     loop {
                         match runner.phase {
@@ -1341,8 +1584,16 @@ impl JsEventBridge {
                                 // Lifecycle finish (`DOMContentLoaded`, `load`, `pageshow`) +
                                 // brief non-blocking microtask/timer pump (never blocking 3s!).
                                 if let Some(mut st) = runner.state.take() {
-                                    let _ = st.call_global("__zippFinishDocumentLoad", &[]);
-                                    st.run_microtasks();
+                                    let _ = self.vm_sandbox.run_slice(
+                                        &mut st,
+                                        crate::js_sandbox::SliceBudget::init(),
+                                        |vm| {
+                                            let _ = vm.call_global("__zippFinishDocumentLoad", &[]);
+                                            if vm.resource_limit_error().is_none() {
+                                                vm.run_microtasks();
+                                            }
+                                        },
+                                    );
                                     run_page_tasks_with_wait(
                                         &mut st,
                                         120,
@@ -1350,24 +1601,34 @@ impl JsEventBridge {
                                         std::time::Duration::from_millis(25),
                                         false,
                                     );
-                                    let _ = st.call_global("__zippEndSettle", &[]);
-                                    if matches!(
-                                        st.call_global("__zippWebGLContexts", &[]),
-                                        Ok(JsValue::Number(n)) if n > 0.0
-                                    ) {
-                                        let _ = st.call_global(
-                                            "__zippAnimationFrame",
-                                            &[JsValue::Number(0.0)],
-                                        );
-                                        st.run_microtasks();
-                                    }
+                                    let _ = self.vm_sandbox.run_slice(
+                                        &mut st,
+                                        crate::js_sandbox::SliceBudget::frame(),
+                                        |vm| {
+                                            let _ = vm.call_global("__zippEndSettle", &[]);
+                                            if matches!(
+                                                vm.call_global("__zippWebGLContexts", &[]),
+                                                Ok(JsValue::Number(n)) if n > 0.0
+                                            ) {
+                                                let _ = vm.call_global(
+                                                    "__zippAnimationFrame",
+                                                    &[JsValue::Number(0.0)],
+                                                );
+                                                if vm.resource_limit_error().is_none() {
+                                                    vm.run_microtasks();
+                                                }
+                                            }
+                                        },
+                                    );
                                     print_console(&mut st);
                                     crate::blog!(
                                         "[PERF] Progressive JS: compile={}ms total={}ms",
                                         runner.compile_ms,
                                         runner.started.elapsed().as_millis()
                                     );
-                                    finished_js = Some(st);
+                                    if !self.vm_sandbox.is_crashed() {
+                                        finished_js = Some(st);
+                                    }
                                 }
                                 runner.phase = 99;
                                 break;
@@ -1381,6 +1642,7 @@ impl JsEventBridge {
                 }
 
                 if let Some(st) = finished_js {
+                    self.vm_slots = VmSlots::from_state(&st);
                     self.js_state = Some(st);
                     self.live_dom = true;
                     {
@@ -1390,6 +1652,7 @@ impl JsEventBridge {
                             &self.page_url,
                             self.fetch_scope,
                             self.is_subdocument,
+                            self.sandbox,
                         );
                         self.refresh_listeners(doc);
                         self.collect_render(false);
@@ -1397,27 +1660,33 @@ impl JsEventBridge {
                         self.refresh_next_timer();
                     }
                     self.iframes_dirty = true;
-                    self.progressive = Some(ProgressiveJs::Settling {
-                        tab_id,
-                        nav_gen,
-                        since: Instant::now(),
-                    });
+                    if !self.is_subdocument {
+                        self.progressive = Some(ProgressiveJs::Settling {
+                            tab_id,
+                            nav_gen,
+                            since: Instant::now(),
+                        });
+                    }
                     doc.shell_provider.request_redraw();
                     return Some(Instant::now() + std::time::Duration::from_millis(16));
                 }
 
                 if runner.phase >= 99 {
-                    self.progressive = Some(ProgressiveJs::Settling {
-                        tab_id,
-                        nav_gen,
-                        since: Instant::now(),
-                    });
-                    return Some(Instant::now() + std::time::Duration::from_millis(25));
+                    if !self.is_subdocument {
+                        self.progressive = Some(ProgressiveJs::Settling {
+                            tab_id,
+                            nav_gen,
+                            since: Instant::now(),
+                        });
+                        return Some(Instant::now() + std::time::Duration::from_millis(25));
+                    }
+                    return None;
                 }
 
-                // More JS slices remain: yield to paint the loading wheel & keep UI responsive!
+                // More JS slices remain: yield to keep UI responsive without forcing
+                // a full-page layout/repaint when no DOM patches landed yet.
                 self.progressive = Some(ProgressiveJs::Running(runner));
-                doc.shell_provider.request_redraw();
+                doc.shell_provider.request_animation_tick();
                 Some(Instant::now() + std::time::Duration::from_millis(4))
             }
             ProgressiveJs::Settling {
@@ -1605,6 +1874,8 @@ impl Drop for JsEventBridge {
             crate::webgl::drop_scope(self.fetch_scope);
             crate::webgpu::drop_scope(self.fetch_scope);
         }
+        crate::js_sandbox::clear_scope(self.fetch_scope);
+        crate::drop_pending_iframes_for_scope(self.fetch_scope);
         crate::drop_blobs_for_scope(self.fetch_scope);
         crate::drop_chosen_files_for_scope(self.fetch_scope);
         if self.is_subdocument {
@@ -1621,20 +1892,20 @@ impl EventHandler for JsEventBridge {
     /// live WebGL contexts. Pages with neither return `false` immediately so
     /// idle pages spend zero CPU.
     fn animation_frame(&mut self, doc: &mut BaseDocument) -> bool {
+        if self.vm_sandbox.is_quarantined() {
+            self.raf_active = false;
+            return false;
+        }
         let (more_raf, focus_dirty) = {
-            let _layout = LayoutScope::enter(doc, &self.flid_to_dom, &self.page_url, self.fetch_scope, self.is_subdocument);
+            let _layout = LayoutScope::enter(doc, &self.flid_to_dom, &self.page_url, self.fetch_scope, self.is_subdocument, self.sandbox);
             let Some(state) = self.js_state.as_mut() else {
                 self.raf_active = false;
                 return false;
             };
-            let has_raf = matches!(
-                state.call_global("__zippHasAnimationFrame", &[]),
-                Ok(JsValue::Number(n)) if n > 0.0
-            );
-            let has_gl = matches!(
-                state.call_global("__zippWebGLContexts", &[]),
-                Ok(JsValue::Number(n)) if n > 0.0
-            );
+            let has_raf = VmSlots::read_num(state, self.vm_slots.raf_pending, "__zippHasAnimationFrame")
+                .is_some_and(|n| n > 0.0);
+            let has_gl = VmSlots::read_num(state, self.vm_slots.canvas_count, "__zippWebGLContexts")
+                .is_some_and(|n| n > 0.0);
             if !has_raf && !has_gl {
                 self.raf_active = false;
                 return false;
@@ -1642,30 +1913,58 @@ impl EventHandler for JsEventBridge {
             let layout_epoch = doc.layout_epoch();
             self.layout_epoch_told = layout_epoch;
             let now = self.started.elapsed().as_secs_f64() * 1000.0;
-            let flags = match state.call_global(
-                "__zippAnimationFrame",
-                &[JsValue::Number(now), JsValue::Number(layout_epoch as f64)],
-            ) {
-                Ok(JsValue::Number(n)) => n as u32,
-                Ok(_) => 0,
-                Err(e) => {
-                    crate::blog!("[WEBGL] animation frame failed: {e}");
-                    0
+            let raf_slot = self.vm_slots.raf_pending;
+            let frame_res = self.vm_sandbox.run_slice(
+                state,
+                crate::js_sandbox::SliceBudget::frame(),
+                |vm| {
+                    let t_af = Instant::now();
+                    let flags = match vm.call_global(
+                        "__zippAnimationFrame",
+                        &[JsValue::Number(now), JsValue::Number(layout_epoch as f64)],
+                    ) {
+                        Ok(JsValue::Number(n)) => n as u32,
+                        Ok(_) => 0,
+                        Err(e) => {
+                            crate::blog!("[WEBGL] animation frame failed: {e}");
+                            0
+                        }
+                    };
+                    let af_ms = t_af.elapsed().as_millis();
+                    let t_mt = Instant::now();
+                    if vm.resource_limit_error().is_none() {
+                        vm.run_microtasks();
+                    }
+                    let mt_ms = t_mt.elapsed().as_millis();
+                    if af_ms + mt_ms >= 500 {
+                        crate::blog!("[PERF] Slow rAF breakdown: af={af_ms}ms microtasks={mt_ms}ms");
+                    }
+                    print_console(vm);
+                    if vm.resource_limit_error().is_some() {
+                        return (0, true);
+                    }
+                    let more_raf = (flags & 1 != 0)
+                        || VmSlots::read_num(vm, raf_slot, "__zippHasAnimationFrame")
+                            .is_some_and(|n| n > 0.0);
+                    if has_gl {
+                        let _ = vm.call_global("__zippPresentCanvases", &[]);
+                    }
+                    (flags, more_raf)
+                },
+            );
+            let (flags, more_raf) = match frame_res {
+                crate::js_sandbox::SliceOutcome::Ok(pair) => pair,
+                crate::js_sandbox::SliceOutcome::TimedOut { .. } => (0u32, !self.vm_sandbox.is_quarantined()),
+                crate::js_sandbox::SliceOutcome::Panicked
+                | crate::js_sandbox::SliceOutcome::Quarantined => {
+                    if self.vm_sandbox.is_crashed() {
+                        self.js_state = None;
+                    }
+                    self.raf_active = false;
+                    return false;
                 }
             };
             let focus_dirty = (flags & 4) != 0;
-            state.run_microtasks();
-            print_console(state);
-            // Re-check rAF and canvas presentation after microtasks (e.g. a Promise
-            // continuation scheduled the next rAF or mutated the DOM/canvas).
-            let more_raf = (flags & 1 != 0)
-                || matches!(
-                    state.call_global("__zippHasAnimationFrame", &[]),
-                    Ok(JsValue::Number(n)) if n > 0.0
-                );
-            if has_gl {
-                let _ = state.call_global("__zippPresentCanvases", &[]);
-            }
             // The frame (or its microtasks) changed the DOM as well: lay the page out again.
             if (flags & 2 != 0) || self.dom_changed() {
                 self.collect_render(false);
@@ -1684,7 +1983,7 @@ impl EventHandler for JsEventBridge {
             doc.shell_provider.request_paint();
         }
         {
-            let _ctx = PageContextGuard::enter(&self.page_url, self.fetch_scope, self.is_subdocument);
+            let _ctx = PageContextGuard::enter(&self.page_url, self.fetch_scope, self.is_subdocument, self.sandbox);
             if focus_dirty || self.pending_focus.is_some() {
                 self.apply_focus_request(doc);
             }
@@ -1706,7 +2005,7 @@ impl EventHandler for JsEventBridge {
         // OS-level Pointer Lock release (Escape / window focus loss): inform JS
         // so `document.pointerLockElement` clears and `pointerlockchange` fires.
         if matches!(event.data, DomEventData::PointerLockLost) {
-            let _ctx = PageContextGuard::enter(&self.page_url, self.fetch_scope, self.is_subdocument);
+            let _ctx = PageContextGuard::enter(&self.page_url, self.fetch_scope, self.is_subdocument, self.sandbox);
             {
                 let _layout = LayoutScope::enter(
                     &_doc.inner(),
@@ -1714,6 +2013,7 @@ impl EventHandler for JsEventBridge {
                     &self.page_url,
                     self.fetch_scope,
                     self.is_subdocument,
+                    self.sandbox,
                 );
                 self.notify_pointer_lock_lost(false);
             }
@@ -1725,7 +2025,7 @@ impl EventHandler for JsEventBridge {
         // OS window lost focus (Alt-Tab): dispatch a non-bubbling `blur` to
         // `window`/`document` so games release held movement keys.
         if matches!(event.data, DomEventData::WindowBlur) {
-            let _ctx = PageContextGuard::enter(&self.page_url, self.fetch_scope, self.is_subdocument);
+            let _ctx = PageContextGuard::enter(&self.page_url, self.fetch_scope, self.is_subdocument, self.sandbox);
             {
                 let _layout = LayoutScope::enter(
                     &_doc.inner(),
@@ -1733,6 +2033,7 @@ impl EventHandler for JsEventBridge {
                     &self.page_url,
                     self.fetch_scope,
                     self.is_subdocument,
+                    self.sandbox,
                 );
                 if let Some(state) = self.js_state.as_mut() {
                     let _ = state.call_global("__zippWindowBlur", &[]);
@@ -1825,7 +2126,7 @@ impl EventHandler for JsEventBridge {
                 }
                 inner.shell_provider.request_redraw();
             }
-            let _layout = LayoutScope::enter(&_doc.inner(), &self.flid_to_dom, &self.page_url, self.fetch_scope, self.is_subdocument);
+            let _layout = LayoutScope::enter(&_doc.inner(), &self.flid_to_dom, &self.page_url, self.fetch_scope, self.is_subdocument, self.sandbox);
             if let Some(state) = self.js_state.as_mut() {
                 let _ = state.call_global("__zippSetMobileMode", &[JsValue::Bool(now_mobile)]);
                 let _ = state.call_global(
@@ -2066,17 +2367,17 @@ impl EventHandler for JsEventBridge {
         {
             if let Some(&flid) = self.reverse_flid.get(&event.target) {
                 {
-                    let _layout = LayoutScope::enter(&_doc.inner(), &self.flid_to_dom, &self.page_url, self.fetch_scope, self.is_subdocument);
+                    let _layout = LayoutScope::enter(&_doc.inner(), &self.flid_to_dom, &self.page_url, self.fetch_scope, self.is_subdocument, self.sandbox);
                     self.files_chosen(flid, &input.value);
                 }
-                let _ctx = PageContextGuard::enter(&self.page_url, self.fetch_scope, self.is_subdocument);
+                let _ctx = PageContextGuard::enter(&self.page_url, self.fetch_scope, self.is_subdocument, self.sandbox);
                 self.apply_focus_request(&mut _doc.inner_mut());
             }
             return;
         }
         let prev_timer = self.next_timer;
         let ran_listener = {
-            let _layout = LayoutScope::enter(&_doc.inner(), &self.flid_to_dom, &self.page_url, self.fetch_scope, self.is_subdocument);
+            let _layout = LayoutScope::enter(&_doc.inner(), &self.flid_to_dom, &self.page_url, self.fetch_scope, self.is_subdocument, self.sandbox);
             self.sync_layout_epoch(&_doc.inner());
             self.refresh_listeners(&_doc.inner());
             // An element or the viewport scrolled: sync scroll positions and
@@ -2109,13 +2410,13 @@ impl EventHandler for JsEventBridge {
             // BEFORE listeners run, as browsers do prior to `input`/`change`.
             if let DomEventData::Input(input) = &event.data {
                 if is_text_field(_doc, event.target) {
-                    self.dirty_text_inputs.insert(event.target);
-                    if let (Some(&flid), Some(state)) =
-                        (self.reverse_flid.get(&event.target), self.js_state.as_mut())
-                    {
-                        let args = [JsValue::Number(f64::from(flid)), JsValue::String(input.value.clone())];
-                        if let Err(e) = state.call_global("__zippSetValue", &args) {
-                            crate::blog!("[EVENT] passing on what was typed failed: {e}");
+                    if let Some(&flid) = self.reverse_flid.get(&event.target) {
+                        self.dirty_text_inputs.insert(flid);
+                        if let Some(state) = self.js_state.as_mut() {
+                            let args = [JsValue::Number(f64::from(flid)), JsValue::String(input.value.clone())];
+                            if let Err(e) = state.call_global("__zippSetValue", &args) {
+                                crate::blog!("[EVENT] passing on what was typed failed: {e}");
+                            }
                         }
                     }
                 } else if is_check_input(_doc, event.target)
@@ -2134,9 +2435,9 @@ impl EventHandler for JsEventBridge {
 
             // If blurring a text input that was edited while focused, fire `change` first.
             if matches!(event.data, DomEventData::Blur(_))
-                && self.dirty_text_inputs.remove(&event.target)
-                && let (Some(&flid), Some(state)) =
-                    (self.reverse_flid.get(&event.target), self.js_state.as_mut())
+                && let Some(&flid) = self.reverse_flid.get(&event.target)
+                && self.dirty_text_inputs.remove(&flid)
+                && let Some(state) = self.js_state.as_mut()
             {
                 let change_res = state.call_global(
                     "__zippDispatchFullEvent",
@@ -2162,6 +2463,18 @@ impl EventHandler for JsEventBridge {
                 .enumerate()
                 .find_map(|(idx, id)| self.reverse_flid.get(id).map(|&flid| (idx, flid)));
             let target_flid = target_entry.map(|(_, flid)| flid).unwrap_or(0);
+
+            // Always mirror native focus/blur into `document._activeElement`, even when
+            // no JS `focus`/`blur` listener is registered on the page.
+            if !event_in_chrome
+                && matches!(event_name, "focus" | "blur")
+                && let Some(state) = self.js_state.as_mut()
+            {
+                let _ = state.call_global(
+                    "__zippSyncActiveElement",
+                    &[JsValue::Number(f64::from(target_flid)), JsValue::Bool(event_name == "focus")],
+                );
+            }
 
             let bubbles = event.bubbles && !scrolled;
             // Check ALL ancestors on `chain` even for non-bubbling events (`focus`/`blur`)
@@ -2189,19 +2502,35 @@ impl EventHandler for JsEventBridge {
                         (p.x, p.y)
                     });
                 let details = event_details_with_flids(&event.data, &self.reverse_flid, target_origin);
-                if let Some(state) = self.js_state.as_mut() {
-                    let result = state.call_global(
-                        "__zippDispatchFullEvent",
-                        &[
-                            JsValue::Number(f64::from(target_flid)),
-                            JsValue::String(event_name.to_string()),
-                            JsValue::String(details),
-                            JsValue::Bool(bubbles),
-                            JsValue::Bool(event.cancelable),
-                        ],
+                if !self.vm_sandbox.is_quarantined()
+                    && let Some(state) = self.js_state.as_mut()
+                {
+                    let outcome = self.vm_sandbox.run_slice(
+                        state,
+                        crate::js_sandbox::SliceBudget::event(),
+                        |vm| {
+                            let res = vm.call_global(
+                                "__zippDispatchFullEvent",
+                                &[
+                                    JsValue::Number(f64::from(target_flid)),
+                                    JsValue::String(event_name.to_string()),
+                                    JsValue::String(details),
+                                    JsValue::Bool(bubbles),
+                                    JsValue::Bool(event.cancelable),
+                                ],
+                            );
+                            if let Ok(JsValue::Number(n)) = res
+                                && (n as u32) & 1 != 0
+                                && vm.resource_limit_error().is_none()
+                            {
+                                vm.run_microtasks();
+                                print_console(vm);
+                            }
+                            res
+                        },
                     );
-                    match result {
-                        Ok(JsValue::Number(n)) => {
+                    match outcome {
+                        crate::js_sandbox::SliceOutcome::Ok(Ok(JsValue::Number(n))) => {
                             let bits = n as u32;
                             if debug_events && bits != 0 {
                                 crate::blog!(
@@ -2217,13 +2546,20 @@ impl EventHandler for JsEventBridge {
                             if bits & 4 != 0 {
                                 event_state.stop_propagation();
                             }
-                            if bits & 1 != 0 {
-                                state.run_microtasks();
-                                print_console(state);
+                        }
+                        crate::js_sandbox::SliceOutcome::Ok(Ok(_)) => {}
+                        crate::js_sandbox::SliceOutcome::Ok(Err(e)) => {
+                            crate::blog!("[EVENT] handler for \"{event_name}\" failed: {e}");
+                        }
+                        crate::js_sandbox::SliceOutcome::TimedOut { reason, .. } => {
+                            crate::blog!("[EVENT] handler for \"{event_name}\" preempted ({reason})");
+                        }
+                        crate::js_sandbox::SliceOutcome::Panicked
+                        | crate::js_sandbox::SliceOutcome::Quarantined => {
+                            if self.vm_sandbox.is_crashed() {
+                                self.js_state = None;
                             }
                         }
-                        Ok(_) => {}
-                        Err(e) => crate::blog!("[EVENT] handler for \"{event_name}\" failed: {e}"),
                     }
                 }
             }
@@ -2232,14 +2568,19 @@ impl EventHandler for JsEventBridge {
             {
                 self.settle_after_click();
             } else if ran_listener && (self.dom_changed() || scrolled) {
-                self.run_due_work();
+                let budget = if scrolled && !crate::js_sandbox::is_headless_mode() {
+                    std::time::Duration::from_millis(12)
+                } else {
+                    std::time::Duration::from_millis(24)
+                };
+                self.run_due_work_budgeted(budget);
             } else if ran_listener {
                 self.refresh_next_timer();
             }
             ran_listener
         };
         if ran_listener {
-            let _ctx = PageContextGuard::enter(&self.page_url, self.fetch_scope, self.is_subdocument);
+            let _ctx = PageContextGuard::enter(&self.page_url, self.fetch_scope, self.is_subdocument, self.sandbox);
             let mut doc = _doc.inner_mut();
             self.apply_pending_video_ops(&mut doc);
             self.apply_focus_request(&mut doc);
@@ -2250,7 +2591,8 @@ impl EventHandler for JsEventBridge {
             if crate::apply_canvas_frames_with_map(&mut doc, self.fetch_scope, &self.flid_to_dom) {
                 doc.shell_provider.request_paint();
             } else if let Some(state) = self.js_state.as_mut()
-                && matches!(state.call_global("__zippHasAnimationFrame", &[]), Ok(JsValue::Number(n)) if n > 0.0)
+                && VmSlots::read_num(state, self.vm_slots.raf_pending, "__zippHasAnimationFrame")
+                    .is_some_and(|n| n > 0.0)
             {
                 doc.shell_provider.request_paint();
             }
@@ -2266,75 +2608,129 @@ impl EventHandler for JsEventBridge {
     }
 
     fn run_tasks(&mut self, doc: &mut BaseDocument) -> Option<Instant> {
-        let _ctx = PageContextGuard::enter(&self.page_url, self.fetch_scope, self.is_subdocument);
+        let _ctx = PageContextGuard::enter(&self.page_url, self.fetch_scope, self.is_subdocument, self.sandbox);
         let now = Instant::now();
-        let progressive_due = if !self.is_subdocument {
+        let tick_budget = if crate::js_sandbox::is_headless_mode() {
+            std::time::Duration::from_millis(250)
+        } else {
+            std::time::Duration::from_millis(24)
+        };
+        let progressive_due = if self.progressive.is_some() && !self.vm_sandbox.is_quarantined() {
             self.step_progressive(doc, now)
         } else {
             None
         };
         let mut reset_console_form = false;
         let mut wake_raf_tick = false;
-        {
-            let _layout = LayoutScope::enter(doc, &self.flid_to_dom, &self.page_url, self.fetch_scope, self.is_subdocument);
+        let mut did_js_work = false;
+        let mut more_queued_work = false;
+        let quarantined = self.vm_sandbox.is_quarantined();
+        if !quarantined {
+            let _layout = LayoutScope::enter(doc, &self.flid_to_dom, &self.page_url, self.fetch_scope, self.is_subdocument, self.sandbox);
             let first_layout = self.layout_epoch_told == 0 && doc.layout_epoch() > 0;
             self.sync_layout_epoch(doc);
             self.refresh_listeners(doc);
-            // Execute any `javascript:` link payloads clicked on the top-level document.
-            if !self.is_subdocument {
-                let js_urls = crate::take_pending_js_urls();
+            // Execute any `javascript:` link payloads queued for this document's own scope.
+            if self.sandbox.scripts {
+                let js_urls = crate::take_pending_js_urls_for_scope(self.fetch_scope, !self.is_subdocument);
                 if !js_urls.is_empty() {
                     if let Some(state) = self.js_state.as_mut() {
                         for code in js_urls {
-                            if let Err(e) = state.run_script(&code) {
+                            if let crate::js_sandbox::SliceOutcome::Ok(Err(e)) = self.vm_sandbox.run_slice(
+                                state,
+                                crate::js_sandbox::SliceBudget::event(),
+                                |vm| {
+                                    let r = vm.run_script(&code);
+                                    if vm.resource_limit_error().is_none() {
+                                        vm.run_microtasks();
+                                    }
+                                    r
+                                },
+                            ) {
                                 crate::blog!("[JS] javascript: URL error: {e}");
                                 crate::console::push(crate::console::Level::Error, e);
                             }
-                            state.run_microtasks();
+                            if self.vm_sandbox.is_quarantined() {
+                                break;
+                            }
                         }
                     }
-                    self.run_due_work();
+                    did_js_work = true;
                 }
             }
-            // Deliver any background `window.fetch()` responses that arrived for this document.
-            let fetched = self.js_state.as_mut().map_or(0, deliver_async_fetches);
-            if fetched > 0 {
-                self.run_due_work();
+            // Deliver completed background `window.fetch()` responses one per
+            // sandbox slice within the shared tick budget so bursts of 20-30
+            // responses never pile up into a single multi-second UI stall.
+            if !self.vm_sandbox.is_quarantined()
+                && let Some(state) = self.js_state.as_mut()
+            {
+                let rem = tick_budget.saturating_sub(now.elapsed());
+                let (fetched, more) = deliver_async_fetches_budgeted(
+                    state,
+                    &mut self.vm_sandbox,
+                    self.fetch_scope,
+                    crate::js_sandbox::SliceBudget::task(),
+                    rem,
+                );
+                if fetched > 0 {
+                    did_js_work = true;
+                }
+                if more {
+                    more_queued_work = true;
+                }
             }
             // Deliver queued `<iframe>` `load` events and cross-document `postMessage`s
             // (parent <-> mounted iframe sub-documents).
-            let iframe_loads = crate::frame_bus::take_iframe_loads(self.fetch_scope);
-            let frame_msgs = crate::frame_bus::take_messages(self.fetch_scope);
-            if !iframe_loads.is_empty() || !frame_msgs.is_empty() {
-                if let Some(state) = self.js_state.as_mut() {
-                    for flid in iframe_loads {
-                        if let Err(e) = state.call_global(
-                            "__zippDispatchIframeLoad",
-                            &[JsValue::Number(f64::from(flid))],
-                        ) {
-                            crate::blog!("[IFRAME] dispatching load on flid {flid} failed: {e}");
-                        }
-                        state.run_microtasks();
+            if !self.vm_sandbox.is_quarantined() {
+                let iframe_loads = crate::frame_bus::take_iframe_loads(self.fetch_scope);
+                let frame_msgs = crate::frame_bus::take_messages(self.fetch_scope);
+                if !iframe_loads.is_empty() || !frame_msgs.is_empty() {
+                    if let Some(state) = self.js_state.as_mut() {
+                        let _ = self.vm_sandbox.run_slice(
+                            state,
+                            crate::js_sandbox::SliceBudget::task(),
+                            |vm| {
+                                for flid in iframe_loads {
+                                    if vm.resource_limit_error().is_some() {
+                                        break;
+                                    }
+                                    if let Err(e) = vm.call_global(
+                                        "__zippDispatchIframeLoad",
+                                        &[JsValue::Number(f64::from(flid))],
+                                    ) {
+                                        crate::blog!("[IFRAME] dispatching load on flid {flid} failed: {e}");
+                                    }
+                                    if vm.resource_limit_error().is_none() {
+                                        vm.run_microtasks();
+                                    }
+                                }
+                                for msg in frame_msgs {
+                                    if vm.resource_limit_error().is_some() {
+                                        break;
+                                    }
+                                    let (src_kind, src_flid) = match msg.source {
+                                        crate::frame_bus::FrameSource::Child(flid) => ("child", f64::from(flid)),
+                                        crate::frame_bus::FrameSource::Parent => ("parent", 0.0),
+                                        crate::frame_bus::FrameSource::Unknown => ("unknown", 0.0),
+                                    };
+                                    let args = [
+                                        JsValue::String(src_kind.into()),
+                                        JsValue::Number(src_flid),
+                                        JsValue::String(msg.sender_origin),
+                                        JsValue::String(msg.payload),
+                                    ];
+                                    if let Err(e) = vm.call_global("__zippFrameDeliver", &args) {
+                                        crate::blog!("[IFRAME] postMessage delivery failed: {e}");
+                                    }
+                                    if vm.resource_limit_error().is_none() {
+                                        vm.run_microtasks();
+                                    }
+                                }
+                            },
+                        );
                     }
-                    for msg in frame_msgs {
-                        let (src_kind, src_flid) = match msg.source {
-                            crate::frame_bus::FrameSource::Child(flid) => ("child", f64::from(flid)),
-                            crate::frame_bus::FrameSource::Parent => ("parent", 0.0),
-                            crate::frame_bus::FrameSource::Unknown => ("unknown", 0.0),
-                        };
-                        let args = [
-                            JsValue::String(src_kind.into()),
-                            JsValue::Number(src_flid),
-                            JsValue::String(msg.sender_origin),
-                            JsValue::String(msg.payload),
-                        ];
-                        if let Err(e) = state.call_global("__zippFrameDeliver", &args) {
-                            crate::blog!("[IFRAME] postMessage delivery failed: {e}");
-                        }
-                        state.run_microtasks();
-                    }
+                    did_js_work = true;
                 }
-                self.run_due_work();
             }
             // The viewport changed size (the screen's new mode, a resized
             // window): the script's innerWidth and innerHeight follow, and it
@@ -2344,19 +2740,28 @@ impl EventHandler for JsEventBridge {
                 (viewport.window_size.0 as f32 / viewport.scale()).round() as u32,
                 (viewport.window_size.1 as f32 / viewport.scale()).round() as u32,
             );
-            if self.js_state.is_some()
+            if !self.vm_sandbox.is_quarantined()
+                && self.js_state.is_some()
                 && self.viewport_told != Some(size)
                 && size.0 > 0
                 && size.1 > 0
             {
                 if let Some(state) = self.js_state.as_mut() {
                     let args = [JsValue::Number(size.0 as f64), JsValue::Number(size.1 as f64)];
-                    if let Err(e) = state.call_global("__zippViewportResized", &args) {
-                        crate::blog!("[ZIPP] telling the page its new size failed: {e}");
-                    }
-                    state.run_microtasks();
+                    let _ = self.vm_sandbox.run_slice(
+                        state,
+                        crate::js_sandbox::SliceBudget::task(),
+                        |vm| {
+                            if let Err(e) = vm.call_global("__zippViewportResized", &args) {
+                                crate::blog!("[ZIPP] telling the page its new size failed: {e}");
+                            }
+                            if vm.resource_limit_error().is_none() {
+                                vm.run_microtasks();
+                            }
+                        },
+                    );
                 }
-                self.run_due_work();
+                did_js_work = true;
             }
             if self.js_state.is_some() {
                 self.viewport_told = Some(size);
@@ -2364,55 +2769,73 @@ impl EventHandler for JsEventBridge {
             // Catch any viewport scroll offset change (wheel, keyboard, anchor
             // jump, resize clamping) so `IntersectionObserver` and `scroll`
             // listeners always stay in sync with the visible viewport.
-            if self.sync_viewport_scroll(doc) {
-                self.run_due_work();
+            if !self.vm_sandbox.is_quarantined() && self.sync_viewport_scroll(doc) {
+                did_js_work = true;
             }
             // Deliver real post-layout boxes to `ResizeObserver` /
             // `IntersectionObserver` immediately once the first layout lands
             // (after viewport size and scroll are synced), even when the OS
             // window matches the default 1280x800 shim dimensions.
-            if first_layout && let Some(state) = self.js_state.as_mut() {
-                let _ = state.call_global("__zippOnLayoutUpdated", &[]);
-                state.run_microtasks();
-                print_console(state);
-                self.run_due_work();
+            if first_layout
+                && !self.vm_sandbox.is_quarantined()
+                && let Some(state) = self.js_state.as_mut()
+            {
+                let _ = self.vm_sandbox.run_slice(
+                    state,
+                    crate::js_sandbox::SliceBudget::task(),
+                    |vm| {
+                        let _ = vm.call_global("__zippOnLayoutUpdated", &[]);
+                        if vm.resource_limit_error().is_none() {
+                            vm.run_microtasks();
+                        }
+                        print_console(vm);
+                    },
+                );
+                did_js_work = true;
             }
             // What this document's own workers sent (top-level page OR embedded
-            // iframe): scoped by `fetch_scope` so parents and iframes never steal
-            // each other's worker replies.
-            let messages = crate::worker::take_messages_for(self.fetch_scope);
-            if !messages.is_empty() {
-                if let Some(state) = self.js_state.as_mut() {
-                    for (id, message) in messages {
-                        let (kind, payload) = match message {
-                            crate::worker::FromWorker::Message(data) => ("message", data),
-                            crate::worker::FromWorker::Error(error) => ("error", error),
-                        };
-                        let args = [JsValue::Number(f64::from(id)), JsValue::String(kind.into()), JsValue::String(payload)];
-                        if let Err(e) = state.call_global("__zippWorkerDeliver", &args) {
-                            crate::blog!("[WORKER] delivering a {kind} failed: {e}");
-                        }
-                        state.run_microtasks();
-                    }
+            // iframe): scoped by `fetch_scope` and delivered one message per
+            // slice within the tick budget so worker bursts never freeze the UI.
+            if !self.vm_sandbox.is_quarantined()
+                && let Some(state) = self.js_state.as_mut()
+            {
+                let rem = tick_budget.saturating_sub(now.elapsed());
+                let (delivered, more) = deliver_worker_messages_budgeted(
+                    state,
+                    &mut self.vm_sandbox,
+                    self.fetch_scope,
+                    crate::js_sandbox::SliceBudget::task(),
+                    rem,
+                );
+                if delivered > 0 {
+                    did_js_work = true;
                 }
-                self.run_due_work();
+                if more {
+                    more_queued_work = true;
+                }
             }
-            if !self.is_subdocument {
+            if !self.is_subdocument && !self.vm_sandbox.is_quarantined() {
                 // What programs on the page's terminals printed, and their ends (pty.rs).
                 #[cfg(target_os = "linux")]
                 {
                     let events = crate::pty::take_events();
                     if !events.is_empty() {
                         if let Some(state) = self.js_state.as_mut() {
-                            for (id, kind, data) in events {
-                                let args = [JsValue::Number(id as f64), JsValue::String(kind.into()), JsValue::String(data)];
-                                if let Err(e) = state.call_global("__zippPtyEvent", &args) {
-                                    crate::blog!("[ZIPP] delivering a terminal's output failed: {e}");
-                                }
-                                state.run_microtasks();
-                            }
+                            let _ = self.vm_sandbox.run_slice(
+                                state,
+                                crate::js_sandbox::SliceBudget::task(),
+                                |vm| {
+                                    for (id, kind, data) in events {
+                                        let args = [JsValue::Number(id as f64), JsValue::String(kind.into()), JsValue::String(data)];
+                                        if let Err(e) = vm.call_global("__zippPtyEvent", &args) {
+                                            crate::blog!("[ZIPP] delivering a terminal's output failed: {e}");
+                                        }
+                                        vm.run_microtasks();
+                                    }
+                                },
+                            );
                         }
-                        self.run_due_work();
+                        did_js_work = true;
                     }
                 }
                 // Linux apps' windows (wayland.rs): what became of them, then their
@@ -2422,15 +2845,21 @@ impl EventHandler for JsEventBridge {
                     let events = crate::wayland::take_events();
                     if !events.is_empty() {
                         if let Some(state) = self.js_state.as_mut() {
-                            for (kind, id, json) in events {
-                                let args = [JsValue::String(kind.into()), JsValue::Number(id as f64), JsValue::String(json)];
-                                if let Err(e) = state.call_global("__zippWaylandEvent", &args) {
-                                    crate::blog!("[ZIPP] delivering a Linux app's window failed: {e}");
-                                }
-                                state.run_microtasks();
-                            }
+                            let _ = self.vm_sandbox.run_slice(
+                                state,
+                                crate::js_sandbox::SliceBudget::task(),
+                                |vm| {
+                                    for (kind, id, json) in events {
+                                        let args = [JsValue::String(kind.into()), JsValue::Number(id as f64), JsValue::String(json)];
+                                        if let Err(e) = vm.call_global("__zippWaylandEvent", &args) {
+                                            crate::blog!("[ZIPP] delivering a Linux app's window failed: {e}");
+                                        }
+                                        vm.run_microtasks();
+                                    }
+                                },
+                            );
                         }
-                        self.run_due_work();
+                        did_js_work = true;
                     }
                     for frame in crate::wayland::take_frames() {
                         crate::canvas::push_frame(frame);
@@ -2440,15 +2869,21 @@ impl EventHandler for JsEventBridge {
                 let done = crate::system::take_completions();
                 if !done.is_empty() {
                     if let Some(state) = self.js_state.as_mut() {
-                        for (id, result) in done {
-                            let args = [JsValue::Number(id as f64), JsValue::String(result)];
-                            if let Err(e) = state.call_global("__zippSystemComplete", &args) {
-                                crate::blog!("[ZIPP] delivering a program's result failed: {e}");
-                            }
-                            state.run_microtasks();
-                        }
+                        let _ = self.vm_sandbox.run_slice(
+                            state,
+                            crate::js_sandbox::SliceBudget::task(),
+                            |vm| {
+                                for (id, result) in done {
+                                    let args = [JsValue::Number(id as f64), JsValue::String(result)];
+                                    if let Err(e) = vm.call_global("__zippSystemComplete", &args) {
+                                        crate::blog!("[ZIPP] delivering a program's result failed: {e}");
+                                    }
+                                    vm.run_microtasks();
+                                }
+                            },
+                        );
                     }
-                    self.run_due_work();
+                    did_js_work = true;
                 }
                 // USB transfers that finished (usb.rs): each settles its promise.
                 #[cfg(target_os = "linux")]
@@ -2456,15 +2891,21 @@ impl EventHandler for JsEventBridge {
                     let done = crate::usb::take_completions();
                     if !done.is_empty() {
                         if let Some(state) = self.js_state.as_mut() {
-                            for (id, result) in done {
-                                let args = [JsValue::Number(id as f64), JsValue::String(result)];
-                                if let Err(e) = state.call_global("__zippUsbComplete", &args) {
-                                    crate::blog!("[USB] delivering a transfer failed: {e}");
-                                }
-                                state.run_microtasks();
-                            }
+                            let _ = self.vm_sandbox.run_slice(
+                                state,
+                                crate::js_sandbox::SliceBudget::task(),
+                                |vm| {
+                                    for (id, result) in done {
+                                        let args = [JsValue::Number(id as f64), JsValue::String(result)];
+                                        if let Err(e) = vm.call_global("__zippUsbComplete", &args) {
+                                            crate::blog!("[USB] delivering a transfer failed: {e}");
+                                        }
+                                        vm.run_microtasks();
+                                    }
+                                },
+                            );
                         }
-                        self.run_due_work();
+                        did_js_work = true;
                     }
                 }
                 if console::has_submitted() {
@@ -2472,13 +2913,27 @@ impl EventHandler for JsEventBridge {
                     reset_console_form = true;
                 }
             }
-            if self.next_timer.is_some_and(|due| due <= now) {
-                self.run_due_work();
+            if self.vm_sandbox.is_crashed() {
+                self.js_state = None;
+            }
+            // Single shared due-work drain capped by `tick_budget` (instead of
+            // stacking 10 separate 250ms drains in one event-loop pass).
+            if !self.vm_sandbox.is_quarantined()
+                && (did_js_work || self.next_timer.is_some_and(|due| due <= now))
+            {
+                let rem = tick_budget.saturating_sub(now.elapsed());
+                if !rem.is_zero() {
+                    self.run_due_work_budgeted(rem);
+                } else {
+                    self.refresh_next_timer();
+                }
             }
             // What canvases (WebGL, WebGPU, or Canvas 2D) drew in that work,
             // shown now: no animation frame may follow a timer/worker paint.
-            if let Some(state) = self.js_state.as_mut()
-                && matches!(state.call_global("__zippWebGLContexts", &[]), Ok(JsValue::Number(n)) if n > 0.0)
+            if !self.vm_sandbox.is_quarantined()
+                && let Some(state) = self.js_state.as_mut()
+                && VmSlots::read_num(state, self.vm_slots.canvas_count, "__zippWebGLContexts")
+                    .is_some_and(|n| n > 0.0)
             {
                 let _ = state.call_global("__zippPresentCanvases", &[]);
             }
@@ -2487,10 +2942,38 @@ impl EventHandler for JsEventBridge {
             // tick without forcing a full-screen repaint on every background timer (e.g.
             // Web Audio's pump interval).
             if !self.raf_active
+                && !self.vm_sandbox.is_quarantined()
                 && let Some(state) = self.js_state.as_mut()
-                && matches!(state.call_global("__zippHasAnimationFrame", &[]), Ok(JsValue::Number(n)) if n > 0.0)
+                && VmSlots::read_num(state, self.vm_slots.raf_pending, "__zippHasAnimationFrame")
+                    .is_some_and(|n| n > 0.0)
             {
                 wake_raf_tick = true;
+            }
+        } else if !self.is_subdocument && console::has_submitted() {
+            // Even if page JS is quarantined, drain console submissions cleanly.
+            for code in console::take_submitted() {
+                console::push(console::Level::Input, code);
+                console::push_system(
+                    console::Level::Error,
+                    "[Sandbox] Scripts on this page are paused. Reload to restart.",
+                );
+            }
+            reset_console_form = true;
+        }
+        // Prevent 0ms busy-spin starvation of the winit event loop when a page
+        // continuously re-schedules zero-delay timers or hits our tick budget.
+        let mut scheduled_timer = if self.vm_sandbox.is_quarantined() {
+            None
+        } else {
+            self.next_timer
+        };
+        if !crate::js_sandbox::is_headless_mode()
+            && now.elapsed() >= std::time::Duration::from_millis(12)
+            && let Some(t) = scheduled_timer
+        {
+            let min_yield = Instant::now() + std::time::Duration::from_millis(8);
+            if t < min_yield {
+                scheduled_timer = Some(min_yield);
             }
         }
         if reset_console_form && let Some(form) = find_chrome_element(doc, "__zipp_console_form") {
@@ -2510,17 +2993,40 @@ impl EventHandler for JsEventBridge {
         self.sync_scrolls(doc);
         self.sync_head_extras(doc);
         self.sync_location_url(doc);
+        if !self.iframes_dirty && crate::has_ready_iframes_for(self.fetch_scope) {
+            self.iframes_dirty = true;
+        }
         if self.iframes_dirty {
             self.iframes_dirty = false;
-            crate::sync_iframes(doc, &self.page_url, self.fetch_scope, self.iframe_depth);
+            crate::sync_iframes_with_sandbox(doc, &self.page_url, self.fetch_scope, self.iframe_depth, self.sandbox);
             self.refresh_iframe_flids(doc);
         }
+        let iframe_due = crate::has_inflight_iframes_for(self.fetch_scope)
+            .then(|| now + std::time::Duration::from_millis(50));
         let video_due = self.sync_videos(doc, now);
-        let fetch_due = crate::async_fetch::has_pending(self.fetch_scope)
+        let fetch_due = (!self.vm_sandbox.is_quarantined()
+            && crate::async_fetch::has_pending(self.fetch_scope))
             .then(|| now + std::time::Duration::from_millis(30));
-        let frame_due = crate::frame_bus::has_pending(self.fetch_scope).then_some(now);
+        let queued_work_due = (!self.vm_sandbox.is_quarantined()
+            && (more_queued_work || crate::async_fetch::has_completed(self.fetch_scope)))
+            .then(|| {
+                if crate::js_sandbox::is_headless_mode() {
+                    now
+                } else {
+                    Instant::now() + std::time::Duration::from_millis(8)
+                }
+            });
+        let frame_due = (!self.vm_sandbox.is_quarantined()
+            && crate::frame_bus::has_pending(self.fetch_scope))
+            .then(|| {
+                if crate::js_sandbox::is_headless_mode() {
+                    now
+                } else {
+                    now + std::time::Duration::from_millis(4)
+                }
+            });
         if self.is_subdocument {
-            return [self.next_timer, video_due, fetch_due, frame_due]
+            return [progressive_due, scheduled_timer, video_due, fetch_due, queued_work_due, frame_due, iframe_due]
                 .into_iter()
                 .flatten()
                 .min();
@@ -2538,11 +3044,13 @@ impl EventHandler for JsEventBridge {
         let console_due = self.refresh_console(doc, now, false);
         [
             progressive_due,
-            self.next_timer,
+            scheduled_timer,
             console_due,
             video_due,
             fetch_due,
+            queued_work_due,
             frame_due,
+            iframe_due,
             self.console_copied_until,
         ]
         .into_iter()
@@ -2612,7 +3120,7 @@ impl EventHandler for JsEventBridge {
     /// The event map is re-read from the VM at the same time: a re-render can
     /// mount new components, and those register their own listeners.
     fn document_rerendered(&mut self, doc: &mut BaseDocument) {
-        let _ctx = PageContextGuard::enter(&self.page_url, self.fetch_scope, self.is_subdocument);
+        let _ctx = PageContextGuard::enter(&self.page_url, self.fetch_scope, self.is_subdocument, self.sandbox);
         // The script's tree is showing now, whatever it was before.
         self.live_dom = true;
         // Its scroll containers are new nodes: find them again.
@@ -2677,10 +3185,10 @@ impl EventHandler for JsEventBridge {
         self.sync_head_extras(doc);
         self.sync_location_url(doc);
         self.iframes_dirty = false;
-        crate::sync_iframes(doc, &self.page_url, self.fetch_scope, self.iframe_depth);
+        crate::sync_iframes_with_sandbox(doc, &self.page_url, self.fetch_scope, self.iframe_depth, self.sandbox);
         self.refresh_iframe_flids(doc);
         if let Some(state) = self.js_state.as_mut() {
-            let _layout = LayoutScope::enter(doc, &self.flid_to_dom, &self.page_url, self.fetch_scope, self.is_subdocument);
+            let _layout = LayoutScope::enter(doc, &self.flid_to_dom, &self.page_url, self.fetch_scope, self.is_subdocument, self.sandbox);
             let _ = state.call_global("__zippOnLayoutUpdated", &[]);
             state.run_microtasks();
             print_console(state);
@@ -2885,14 +3393,16 @@ struct PageContextGuard {
     _page_guard: crate::ThreadPageGuard,
     _fetch_guard: crate::async_fetch::ScopeGuard,
     _subdoc_guard: crate::SubdocumentGuard,
+    _sandbox_guard: crate::SandboxGuard,
 }
 
 impl PageContextGuard {
-    fn enter(page_url: &str, fetch_scope: u64, is_subdocument: bool) -> Self {
+    fn enter(page_url: &str, fetch_scope: u64, is_subdocument: bool, sandbox: crate::SandboxFlags) -> Self {
         Self {
             _page_guard: crate::ThreadPageGuard::enter(page_url),
             _fetch_guard: crate::async_fetch::ScopeGuard::enter(fetch_scope),
             _subdoc_guard: crate::SubdocumentGuard::enter(is_subdocument),
+            _sandbox_guard: crate::SandboxGuard::enter(sandbox),
         }
     }
 }
@@ -2905,6 +3415,7 @@ struct LayoutScope {
     _page_guard: crate::ThreadPageGuard,
     _fetch_guard: crate::async_fetch::ScopeGuard,
     _subdoc_guard: crate::SubdocumentGuard,
+    _sandbox_guard: crate::SandboxGuard,
 }
 
 impl LayoutScope {
@@ -2914,13 +3425,15 @@ impl LayoutScope {
         page_url: &str,
         fetch_scope: u64,
         is_subdocument: bool,
+        sandbox: crate::SandboxFlags,
     ) -> Self {
         let prev_doc = LAYOUT_DOC.with(|d| d.replace(doc));
         let prev_flids = LAYOUT_FLIDS.with(|f| f.borrow_mut().replace(Arc::clone(flids)));
         let _page_guard = crate::ThreadPageGuard::enter(page_url);
         let _fetch_guard = crate::async_fetch::ScopeGuard::enter(fetch_scope);
         let _subdoc_guard = crate::SubdocumentGuard::enter(is_subdocument);
-        LayoutScope { prev_doc, prev_flids, _page_guard, _fetch_guard, _subdoc_guard }
+        let _sandbox_guard = crate::SandboxGuard::enter(sandbox);
+        LayoutScope { prev_doc, prev_flids, _page_guard, _fetch_guard, _subdoc_guard, _sandbox_guard }
     }
 }
 
@@ -3108,7 +3621,8 @@ fn is_file_input(doc: &dyn Document, node: usize) -> bool {
         .get_node(node)
         .and_then(|n| n.element_data())
         .is_some_and(|el| {
-            &*el.name.local == "input" && el.attr(LocalName::from("type")) == Some("file")
+            &*el.name.local == "input"
+                && el.attr(LocalName::from("type")).is_some_and(|t| t.eq_ignore_ascii_case("file"))
         })
 }
 
@@ -3437,7 +3951,9 @@ fn print_console(state: &mut ScriptState) {
     }
     for line in state.take_errput() {
         crate::blog!("[JS] {line}");
-        console::push(console::Level::Error, line);
+        if !crate::js_sandbox::is_host_limit_message(&line) {
+            console::push(console::Level::Error, line);
+        }
     }
 }
 
@@ -3823,6 +4339,7 @@ mod tests {
                 &bridge.page_url,
                 bridge.fetch_scope,
                 bridge.is_subdocument,
+                bridge.sandbox,
             );
             if let Some(st) = bridge.js_state.as_mut() {
                 let _ = st.call_global("__startObserver", &[]);

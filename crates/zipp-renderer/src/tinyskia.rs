@@ -784,14 +784,14 @@ struct LayerEntry {
     /// looked like before the layer drew anything, plus the alpha.
     opacity: Option<OpacityGroup>,
     /// If this layer uses a non-normal `mix-blend-mode`, the saved surface,
-    /// tiny-skia blend mode, and layer opacity.
-    blend_offscreen: Option<(Pixmap, tiny_skia::BlendMode, f32)>,
+    /// tiny-skia blend mode, layer opacity, and chronological surface push sequence.
+    blend_offscreen: Option<(Pixmap, tiny_skia::BlendMode, f32, u64)>,
     /// The enclosing group's dirty region, restored (and re-unioned) on pop so
     /// that the layer's own region can be measured in isolation.
     saved_dirty: Option<DirtyRect>,
-    /// How many `filter` layers were capturing when this layer was pushed —
-    /// i.e. which surface it composites against.
-    blur_depth: usize,
+    /// Unified offscreen surface depth (`blur_stack` + active `blend_offscreen` swaps)
+    /// when this layer was pushed — i.e. which surface it composites against.
+    surface_depth: usize,
 }
 
 /// The surface underneath an `opacity` group, kept one row at a time.
@@ -861,17 +861,407 @@ pub enum FilterOp {
     },
 }
 
-/// Offscreen surface captured for CSS `filter` or `mask-image`.
+/// Offscreen surface captured for CSS `filter`, `mask-image`, or `isolation: isolate`.
 struct BlurEntry {
     /// The surface the element is being painted *over*.
     saved: Pixmap,
     ops: Vec<FilterOp>,
     saved_dirty: Option<DirtyRect>,
+    /// `true` for an element's own `mask-image` or `isolation: isolate` wrapper
+    /// pushed *before* `backdrop-filter`; `false` for ancestor CSS `filter` roots.
+    transparent_for_backdrop: bool,
+    /// Chronological surface push sequence for resolving `backdrop-filter` backdrop.
+    seq: u64,
 }
 
 /// Device-space `[x0, y0, x1, y1]` with an exclusive maximum, always clamped to
 /// the framebuffer.
 type DirtyRect = [i32; 4];
+
+/// Cache key for prescaled smooth axis-aligned raster images.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct ScaledImageKey {
+    blob_id: u64,
+    dst_w: u32,
+    dst_h: u32,
+    flip_y: bool,
+    is_premul: bool,
+}
+
+/// Cached prescaled RGBA8 raster buffer (4 bytes/pixel, row-major).
+struct CachedScaledImage {
+    pixels: Vec<u8>,
+    last_used: u64,
+}
+
+const MAX_SCALED_IMAGE_CACHE_BYTES: usize = 48 * 1024 * 1024;
+const MAX_SCALED_IMAGE_ENTRY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SCALED_IMAGE_ENTRIES: usize = 256;
+const MAX_SEEN_SCALED_KEYS: usize = 512;
+
+/// Fast 1:1 axis-aligned RGBA8 blit into `framebuffer` (both unmasked and masked).
+/// Skips 4-pixel transparent and zero-mask runs in 1 check and copies opaque
+/// 4-pixel runs at near-memcpy speed.
+#[allow(clippy::too_many_arguments)]
+fn blit_1to1_axis_aligned(
+    framebuffer: &mut [u8],
+    fb_w: usize,
+    fb_row_stride: usize,
+    source_pixels: &[u8],
+    src_row_stride: usize,
+    src_h: usize,
+    dest_x_i: i32,
+    dest_y_i: i32,
+    min_px_x: i32,
+    min_px_y: i32,
+    max_px_x: i32,
+    max_px_y: i32,
+    mask_data: Option<&[u8]>,
+    flip_y: bool,
+    is_premul: bool,
+) {
+    let span_cols = (max_px_x - min_px_x) as usize;
+    let src_x0 = (min_px_x - dest_x_i) as usize * 4;
+    let row_bytes = span_cols * 4;
+    if let Some(mdata) = mask_data {
+        for py in min_px_y..max_px_y {
+            let dy = (py - dest_y_i) as usize;
+            let sy = if flip_y { src_h - 1 - dy } else { dy };
+            let src_row =
+                &source_pixels[sy * src_row_stride + src_x0..sy * src_row_stride + src_x0 + row_bytes];
+            let dst_start = (py as usize) * fb_row_stride + (min_px_x as usize) * 4;
+            let dst_row = &mut framebuffer[dst_start..dst_start + row_bytes];
+            let m_start = (py as usize) * fb_w + (min_px_x as usize);
+            let m_row = &mdata[m_start..m_start + span_cols];
+
+            let mut col = 0usize;
+            while col + 4 <= span_cols {
+                let m4 = u32::from_ne_bytes([
+                    m_row[col],
+                    m_row[col + 1],
+                    m_row[col + 2],
+                    m_row[col + 3],
+                ]);
+                if m4 == 0 {
+                    col += 4;
+                    continue;
+                }
+                let i = col * 4;
+                let s = &src_row[i..i + 16];
+                if u128::from_ne_bytes(s.try_into().unwrap()) == 0 {
+                    col += 4;
+                    continue;
+                }
+                if m4 == u32::MAX {
+                    if s[3] == 255 && s[7] == 255 && s[11] == 255 && s[15] == 255 {
+                        dst_row[i..i + 16].copy_from_slice(s);
+                    } else {
+                        for p in 0..4 {
+                            let k = p * 4;
+                            let sa = s[k + 3];
+                            if sa == 255 {
+                                dst_row[i + k..i + k + 4].copy_from_slice(&s[k..k + 4]);
+                            } else if is_premul {
+                                blend_premul_pixel(
+                                    &mut dst_row[i + k..i + k + 4],
+                                    s[k],
+                                    s[k + 1],
+                                    s[k + 2],
+                                    sa,
+                                );
+                            } else if sa > 0 {
+                                blend_pixel(
+                                    &mut dst_row[i + k..i + k + 4],
+                                    s[k],
+                                    s[k + 1],
+                                    s[k + 2],
+                                    sa,
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    for p in 0..4 {
+                        let mc = m_row[col + p] as u32;
+                        if mc == 0 {
+                            continue;
+                        }
+                        let k = p * 4;
+                        let sa = s[k + 3];
+                        if mc == 255 && sa == 255 {
+                            dst_row[i + k..i + k + 4].copy_from_slice(&s[k..k + 4]);
+                        } else if is_premul {
+                            blend_premul_pixel_cov(
+                                &mut dst_row[i + k..i + k + 4],
+                                s[k],
+                                s[k + 1],
+                                s[k + 2],
+                                sa,
+                                mc,
+                            );
+                        } else if sa > 0 {
+                            let eff_a = if mc == 255 {
+                                sa as u32
+                            } else {
+                                div255(sa as u32 * mc)
+                            };
+                            if eff_a > 0 {
+                                blend_pixel(
+                                    &mut dst_row[i + k..i + k + 4],
+                                    s[k],
+                                    s[k + 1],
+                                    s[k + 2],
+                                    eff_a as u8,
+                                );
+                            }
+                        }
+                    }
+                }
+                col += 4;
+            }
+            while col < span_cols {
+                let mc = m_row[col] as u32;
+                if mc > 0 {
+                    let i = col * 4;
+                    let sa = src_row[i + 3];
+                    if mc == 255 && sa == 255 {
+                        dst_row[i..i + 4].copy_from_slice(&src_row[i..i + 4]);
+                    } else if is_premul {
+                        blend_premul_pixel_cov(
+                            &mut dst_row[i..i + 4],
+                            src_row[i],
+                            src_row[i + 1],
+                            src_row[i + 2],
+                            sa,
+                            mc,
+                        );
+                    } else if sa > 0 {
+                        let eff_a = if mc == 255 {
+                            sa as u32
+                        } else {
+                            div255(sa as u32 * mc)
+                        };
+                        if eff_a > 0 {
+                            blend_pixel(
+                                &mut dst_row[i..i + 4],
+                                src_row[i],
+                                src_row[i + 1],
+                                src_row[i + 2],
+                                eff_a as u8,
+                            );
+                        }
+                    }
+                }
+                col += 1;
+            }
+        }
+    } else {
+        for py in min_px_y..max_px_y {
+            let dy = (py - dest_y_i) as usize;
+            let sy = if flip_y { src_h - 1 - dy } else { dy };
+            let src_row =
+                &source_pixels[sy * src_row_stride + src_x0..sy * src_row_stride + src_x0 + row_bytes];
+            let dst_start = (py as usize) * fb_row_stride + (min_px_x as usize) * 4;
+            let dst_row = &mut framebuffer[dst_start..dst_start + row_bytes];
+            let mut i = 0;
+            while i + 16 <= row_bytes {
+                let s = &src_row[i..i + 16];
+                if s[3] == 255 && s[7] == 255 && s[11] == 255 && s[15] == 255 {
+                    dst_row[i..i + 16].copy_from_slice(s);
+                } else if u128::from_ne_bytes(s.try_into().unwrap()) != 0 {
+                    for k in (0..16).step_by(4) {
+                        let sa = s[k + 3];
+                        if sa == 255 {
+                            dst_row[i + k..i + k + 4].copy_from_slice(&s[k..k + 4]);
+                        } else if is_premul {
+                            blend_premul_pixel(
+                                &mut dst_row[i + k..i + k + 4],
+                                s[k],
+                                s[k + 1],
+                                s[k + 2],
+                                sa,
+                            );
+                        } else if sa > 0 {
+                            blend_pixel(
+                                &mut dst_row[i + k..i + k + 4],
+                                s[k],
+                                s[k + 1],
+                                s[k + 2],
+                                sa,
+                            );
+                        }
+                    }
+                }
+                i += 16;
+            }
+            while i + 4 <= row_bytes {
+                let sa = src_row[i + 3];
+                if sa == 255 {
+                    dst_row[i..i + 4].copy_from_slice(&src_row[i..i + 4]);
+                } else if is_premul {
+                    blend_premul_pixel(
+                        &mut dst_row[i..i + 4],
+                        src_row[i],
+                        src_row[i + 1],
+                        src_row[i + 2],
+                        sa,
+                    );
+                } else if sa > 0 {
+                    blend_pixel(
+                        &mut dst_row[i..i + 4],
+                        src_row[i],
+                        src_row[i + 1],
+                        src_row[i + 2],
+                        sa,
+                    );
+                }
+                i += 4;
+            }
+        }
+    }
+}
+
+/// Prescale an RGBA8 image into an exact `(dst_w, dst_h)` buffer using the same
+/// box-average (> 2x downscale) or 8.8 bilinear filter as the direct draw path.
+#[allow(clippy::too_many_arguments)]
+fn prescale_rgba_image(
+    source_pixels: &[u8],
+    iw: usize,
+    ih: usize,
+    dst_w: usize,
+    dst_h: usize,
+    flip_y: bool,
+    scratch_box_x: &mut Vec<[usize; 4]>,
+    scratch_x_taps: &mut Vec<(usize, usize, u32)>,
+) -> Vec<u8> {
+    let mut out = vec![0u8; dst_w * dst_h * 4];
+    let src_row_stride = iw * 4;
+    let dst_row_stride = dst_w * 4;
+    let sample_ratio_x = iw as f32 / dst_w as f32;
+    let sample_ratio_y = ih as f32 / dst_h as f32;
+    let use_box_downscale = sample_ratio_x > 2.0 || sample_ratio_y > 2.0;
+
+    if use_box_downscale {
+        let taps_x = (sample_ratio_x.ceil() as usize).clamp(2, 4);
+        let taps_y = (sample_ratio_y.ceil() as usize).clamp(2, 4);
+        let step_x = sample_ratio_x / taps_x as f32;
+        let step_y = sample_ratio_y / taps_y as f32;
+        let tap_count = (taps_x * taps_y) as u32;
+        let half_taps = tap_count >> 1;
+        let recip = (1u32 << 20).div_ceil(tap_count);
+
+        scratch_box_x.clear();
+        scratch_box_x.reserve(dst_w);
+        for dx in 0..dst_w {
+            let col_f = dx as f32 * sample_ratio_x;
+            let mut sx_arr = [0usize; 4];
+            for (tx, slot) in sx_arr.iter_mut().enumerate().take(taps_x) {
+                *slot = ((col_f + (tx as f32 + 0.5) * step_x) as usize).min(iw - 1) * 4;
+            }
+            scratch_box_x.push(sx_arr);
+        }
+
+        for dy in 0..dst_h {
+            let row_f = dy as f32 * sample_ratio_y;
+            let mut sy_offsets = [0usize; 4];
+            for (ty, slot) in sy_offsets.iter_mut().enumerate().take(taps_y) {
+                let sy_raw = ((row_f + (ty as f32 + 0.5) * step_y) as usize).min(ih - 1);
+                let sy = if flip_y { ih - 1 - sy_raw } else { sy_raw };
+                *slot = sy * src_row_stride;
+            }
+            let dst_row = &mut out[dy * dst_row_stride..(dy + 1) * dst_row_stride];
+            for (dx, sx_arr) in scratch_box_x.iter().enumerate() {
+                let (mut sr, mut sg, mut sb, mut sa) = (0u32, 0u32, 0u32, 0u32);
+                for &rbase in sy_offsets.iter().take(taps_y) {
+                    for &sx in sx_arr.iter().take(taps_x) {
+                        let si = rbase + sx;
+                        unsafe {
+                            sr += *source_pixels.get_unchecked(si) as u32;
+                            sg += *source_pixels.get_unchecked(si + 1) as u32;
+                            sb += *source_pixels.get_unchecked(si + 2) as u32;
+                            sa += *source_pixels.get_unchecked(si + 3) as u32;
+                        }
+                    }
+                }
+                let di = dx * 4;
+                dst_row[di] = (((sr + half_taps) * recip) >> 20) as u8;
+                dst_row[di + 1] = (((sg + half_taps) * recip) >> 20) as u8;
+                dst_row[di + 2] = (((sb + half_taps) * recip) >> 20) as u8;
+                dst_row[di + 3] = (((sa + half_taps) * recip) >> 20) as u8;
+            }
+        }
+    } else {
+        let max_src_col = (iw - 1) as f32;
+        let max_src_row = (ih - 1) as f32;
+        let dst_h_f = dst_h as f32;
+        scratch_x_taps.clear();
+        scratch_x_taps.reserve(dst_w);
+        for dx in 0..dst_w {
+            let u = (dx as f32 + 0.5) * sample_ratio_x - 0.5;
+            let u_clamped = u.clamp(0.0, max_src_col);
+            let x0 = u_clamped.floor() as usize;
+            let x1 = (x0 + 1).min(iw - 1);
+            let fx = ((u_clamped - x0 as f32) * 256.0).round() as u32;
+            scratch_x_taps.push((x0 * 4, x1 * 4, fx));
+        }
+
+        for dy in 0..dst_h {
+            let row = dy as f32;
+            let v = if flip_y {
+                (dst_h_f - (row + 0.5)) * sample_ratio_y - 0.5
+            } else {
+                (row + 0.5) * sample_ratio_y - 0.5
+            };
+            let v_clamped = v.clamp(0.0, max_src_row);
+            let y0 = v_clamped.floor() as usize;
+            let y1 = (y0 + 1).min(ih - 1);
+            let fy = ((v_clamped - y0 as f32) * 256.0).round() as u32;
+            let inv_fy = 256 - fy;
+            let row0 = y0 * src_row_stride;
+            let row1 = y1 * src_row_stride;
+            let dst_row = &mut out[dy * dst_row_stride..(dy + 1) * dst_row_stride];
+            for (dx, &(x0b, x1b, fx)) in scratch_x_taps.iter().enumerate() {
+                let inv_fx = 256 - fx;
+                let w00 = inv_fx * inv_fy;
+                let w10 = fx * inv_fy;
+                let w01 = inv_fx * fy;
+                let w11 = fx * fy;
+                let i00 = row0 + x0b;
+                let i10 = row0 + x1b;
+                let i01 = row1 + x0b;
+                let i11 = row1 + x1b;
+                let di = dx * 4;
+                unsafe {
+                    dst_row[di] = ((*source_pixels.get_unchecked(i00) as u32 * w00
+                        + *source_pixels.get_unchecked(i10) as u32 * w10
+                        + *source_pixels.get_unchecked(i01) as u32 * w01
+                        + *source_pixels.get_unchecked(i11) as u32 * w11
+                        + 32768)
+                        >> 16) as u8;
+                    dst_row[di + 1] = ((*source_pixels.get_unchecked(i00 + 1) as u32 * w00
+                        + *source_pixels.get_unchecked(i10 + 1) as u32 * w10
+                        + *source_pixels.get_unchecked(i01 + 1) as u32 * w01
+                        + *source_pixels.get_unchecked(i11 + 1) as u32 * w11
+                        + 32768)
+                        >> 16) as u8;
+                    dst_row[di + 2] = ((*source_pixels.get_unchecked(i00 + 2) as u32 * w00
+                        + *source_pixels.get_unchecked(i10 + 2) as u32 * w10
+                        + *source_pixels.get_unchecked(i01 + 2) as u32 * w01
+                        + *source_pixels.get_unchecked(i11 + 2) as u32 * w11
+                        + 32768)
+                        >> 16) as u8;
+                    dst_row[di + 3] = ((*source_pixels.get_unchecked(i00 + 3) as u32 * w00
+                        + *source_pixels.get_unchecked(i10 + 3) as u32 * w10
+                        + *source_pixels.get_unchecked(i01 + 3) as u32 * w01
+                        + *source_pixels.get_unchecked(i11 + 3) as u32 * w11
+                        + 32768)
+                        >> 16) as u8;
+                }
+            }
+        }
+    }
+    out
+}
 
 pub struct TinySkiaPainter {
     /// The RGBA pixel buffer that accumulates all drawing operations.
@@ -879,8 +1269,12 @@ pub struct TinySkiaPainter {
 
     /// Stack of saved layer states, pushed/popped alongside layers.
     layer_stack: Vec<LayerEntry>,
-    /// Offscreen surfaces captured for `filter: blur()`, with their radii.
+    /// Offscreen surfaces captured for `filter: blur()`, `mask-image`, or `isolation: isolate`.
     blur_stack: Vec<BlurEntry>,
+    /// Unified count of active offscreen surface swaps (`blur_stack` + `blend_offscreen`).
+    surface_depth: usize,
+    /// Monotonic sequence counter for chronological offscreen surface ordering.
+    surface_seq: u64,
 
     /// Bounding box of every pixel written since the current group was pushed.
     ///
@@ -931,6 +1325,14 @@ pub struct TinySkiaPainter {
     #[cfg(feature = "svg")]
     svg_cache_bytes: usize,
 
+    /// Bounded LRU cache of prescaled smooth raster images keyed by
+    /// `(blob_id, dst_w, dst_h, flip_y, is_premul)` with 2-hit admission so
+    /// per-frame animated `<canvas>` / `<video>` buffers do not evict static images.
+    scaled_image_cache: FxHashMap<ScaledImageKey, CachedScaledImage>,
+    scaled_image_cache_bytes: usize,
+    scaled_image_clock: u64,
+    seen_scaled_images: FxHashMap<ScaledImageKey, u64>,
+
     /// Reusable column-lookup scratch buffer for scaled image / background blits.
     scratch_src_x: Vec<usize>,
     /// Reusable bilinear X-tap scratch buffer (`(x0_bytes, x1_bytes, frac_256)`).
@@ -942,10 +1344,15 @@ pub struct TinySkiaPainter {
 impl TinySkiaPainter {
     /// Create a new painter with the given framebuffer dimensions (minimum 1x1).
     pub fn new(width: u32, height: u32) -> Self {
+        let pixmap = Pixmap::new(width.clamp(1, 16384), height.clamp(1, 16384))
+            .or_else(|| Pixmap::new(1, 1))
+            .expect("1x1 Pixmap allocation failed");
         Self {
-            pixmap: Pixmap::new(width.max(1), height.max(1)).unwrap(),
+            pixmap,
             layer_stack: Vec::new(),
             blur_stack: Vec::new(),
+            surface_depth: 0,
+            surface_seq: 0,
             active_clip: None,
             clip_mask: None,
             clip_mask_rows: (0, 0),
@@ -962,6 +1369,10 @@ impl TinySkiaPainter {
             svg_cache: FxHashMap::default(),
             #[cfg(feature = "svg")]
             svg_cache_bytes: 0,
+            scaled_image_cache: FxHashMap::default(),
+            scaled_image_cache_bytes: 0,
+            scaled_image_clock: 0,
+            seen_scaled_images: FxHashMap::default(),
             scratch_src_x: Vec::new(),
             scratch_x_taps: Vec::new(),
             scratch_box_x: Vec::new(),
@@ -1008,6 +1419,40 @@ impl TinySkiaPainter {
     /// canvas overwrites its own pixels and background layers are skipped).
     pub fn reset_damage_preserve(&mut self, x0: f64, y0: f64, x1: f64, y1: f64) {
         self.reset_damage_inner(x0, y0, x1, y1, false);
+    }
+
+    /// Shift rows inside `[band_top..band_bot]` vertically by `-dy_px` in-place
+    /// (`dy_px > 0` scrolls content upward for downward page scroll).
+    /// Returns the newly exposed horizontal strip `(strip_y0, strip_y1)` to repaint.
+    pub fn scroll_band_y(&mut self, band_top: u32, band_bot: u32, dy_px: i32) -> Option<(f64, f64)> {
+        if dy_px == 0 {
+            return None;
+        }
+        let h = self.pixmap.height();
+        let top = band_top.min(h);
+        let bot = band_bot.min(h);
+        if bot <= top {
+            return None;
+        }
+        let band_h = bot - top;
+        let shift = dy_px.unsigned_abs();
+        if band_h < 32 || shift >= band_h || shift.saturating_mul(2) >= band_h {
+            return None;
+        }
+        let stride = (self.pixmap.width() as usize) * 4;
+        let top_u = top as usize;
+        let bot_u = bot as usize;
+        let s = shift as usize;
+        let data = self.pixmap.data_mut();
+        if dy_px > 0 {
+            data.copy_within((top_u + s) * stride..bot_u * stride, top_u * stride);
+            let strip_y0 = (bot_u - s).saturating_sub(1).max(top_u) as f64;
+            Some((strip_y0, bot_u as f64))
+        } else {
+            data.copy_within(top_u * stride..(bot_u - s) * stride, (top_u + s) * stride);
+            let strip_y1 = (top_u + s + 1).min(bot_u) as f64;
+            Some((top_u as f64, strip_y1))
+        }
     }
 
     fn reset_damage_inner(&mut self, x0: f64, y0: f64, x1: f64, y1: f64, clear_damage: bool) {
@@ -1105,12 +1550,12 @@ impl TinySkiaPainter {
         // not sample them. Its turn comes when `pop_blur_layer` records the
         // composite back onto the real surface.
         if !self.layer_stack.is_empty() {
-            let depth = self.blur_stack.len();
+            let depth = self.surface_depth;
             let stride = self.pixmap.width() as usize * 4;
             // Disjoint fields: the surface is read while the stack is updated.
             let data = self.pixmap.data();
             for entry in self.layer_stack.iter_mut() {
-                if entry.blur_depth != depth {
+                if entry.surface_depth != depth {
                     continue;
                 }
                 let Some(group) = entry.opacity.as_mut() else {
@@ -1139,15 +1584,44 @@ impl TinySkiaPainter {
         }
     }
 
-    /// Resize the framebuffer. Ignored if either dimension is zero.
+    /// Resize the framebuffer. Ignored if either dimension is zero or allocation fails.
     pub fn resize(&mut self, width: u32, height: u32) {
-        if width > 0 && height > 0 {
-            self.pixmap = Pixmap::new(width, height).unwrap();
+        if width > 0 && height > 0
+            && let Some(pm) = Pixmap::new(width.min(16384), height.min(16384))
+        {
+            self.pixmap = pm;
             self.mask_pool.clear();
             self.blur_pool.clear();
             self.clip_mask = None;
             self.clip_mask_rows = (0, 0);
         }
+    }
+
+    /// Blit a pixmap clipped to this painter's active clip region (used by `rasterize_css_mask`).
+    pub(crate) fn draw_pixmap_clipped(
+        &mut self,
+        pm: tiny_skia::PixmapRef<'_>,
+        paint: &tiny_skia::PixmapPaint,
+        ts_tf: tiny_skia::Transform,
+    ) {
+        let w = pm.width() as f64;
+        let h = pm.height() as f64;
+        let af = Affine::new([
+            ts_tf.sx as f64,
+            ts_tf.ky as f64,
+            ts_tf.kx as f64,
+            ts_tf.sy as f64,
+            ts_tf.tx as f64,
+            ts_tf.ty as f64,
+        ]);
+        let bounds = device_bounds(&Rect::new(0.0, 0.0, w, h), af);
+        if self.is_culled(bounds) {
+            return;
+        }
+        self.mark_dirty(bounds);
+        let clip_mask = self.clip_mask_for(bounds);
+        self.pixmap
+            .draw_pixmap(0, 0, pm, paint, ts_tf, clip_mask.as_deref());
     }
 
     /// Raw premultiplied RGBA8 framebuffer bytes (4 bytes per pixel, row-major).
@@ -1252,6 +1726,14 @@ pub trait BlurLayer {
     /// Begin capturing into an offscreen surface to be alpha-masked on pop.
     fn push_mask_layer(&mut self) {
         self.push_filter_layer(Vec::new());
+    }
+    /// Begin capturing into an isolated offscreen surface for `isolation: isolate`.
+    fn push_isolated_layer(&mut self) {
+        self.push_filter_layer(Vec::new());
+    }
+    /// Composite an `isolation: isolate` offscreen surface back onto the surface below.
+    fn pop_isolated_layer(&mut self) {
+        self.pop_filter_layer();
     }
     /// Multiply the captured layer by `mask`'s alpha (or luminance when `luminance == true`)
     /// at `(dst_x, dst_y)` and composite onto the surface below.
@@ -1871,7 +2353,9 @@ impl TinySkiaPainter {
                 return pm;
             }
         }
-        Pixmap::new(w, h).unwrap()
+        Pixmap::new(w.clamp(1, 16384), h.clamp(1, 16384))
+            .or_else(|| Pixmap::new(1, 1))
+            .expect("1x1 Pixmap allocation failed")
     }
 
     /// Software rasterizer for CSS `conic-gradient()` / `repeating-conic-gradient()`.
@@ -2131,11 +2615,29 @@ impl BlurLayer for TinySkiaPainter {
         let (w, h) = (self.pixmap.width().max(1), self.pixmap.height().max(1));
         let offscreen = self.take_offscreen_pixmap(w, h);
         let saved = std::mem::replace(&mut self.pixmap, offscreen);
+        self.surface_depth += 1;
+        self.surface_seq += 1;
         self.blur_stack.push(BlurEntry {
             saved,
             ops,
             saved_dirty: self.dirty.take(),
+            transparent_for_backdrop: false,
+            seq: self.surface_seq,
         });
+    }
+
+    fn push_mask_layer(&mut self) {
+        self.push_filter_layer(Vec::new());
+        if let Some(last) = self.blur_stack.last_mut() {
+            last.transparent_for_backdrop = true;
+        }
+    }
+
+    fn push_isolated_layer(&mut self) {
+        self.push_filter_layer(Vec::new());
+        if let Some(last) = self.blur_stack.last_mut() {
+            last.transparent_for_backdrop = true;
+        }
     }
 
     fn apply_backdrop_blur(&mut self, radius_px: f32, rect: (f32, f32, f32, f32)) {
@@ -2391,17 +2893,53 @@ impl BlurLayer for TinySkiaPainter {
         let Some(mut region) = Pixmap::new(w, h) else {
             return;
         };
-        let backdrop_ref = if let Some(entry) = self.blur_stack.first() {
-            entry.saved.as_ref()
-        } else if let Some((saved, _, _)) = self
+        // Resolve the true backdrop surface in chronological push order:
+        // peel back only the current element's own pre-backdrop wrappers
+        // (`mask-image` / `isolation: isolate` / empty `mix-blend-mode`), while
+        // stopping at any ancestor backdrop root (e.g. ancestor `filter` or
+        // non-empty `mix-blend-mode`) so we never sample a blank offscreen buffer
+        // or pierce an ancestor's backdrop root.
+        let mut backdrop_ref = self.pixmap.as_ref();
+        let mut blur_idx = self.blur_stack.len();
+        let mut blend_indices: Vec<usize> = self
             .layer_stack
             .iter()
-            .find_map(|e| e.blend_offscreen.as_ref())
-        {
-            saved.as_ref()
-        } else {
-            self.pixmap.as_ref()
-        };
+            .enumerate()
+            .filter_map(|(i, e)| e.blend_offscreen.as_ref().map(|_| i))
+            .collect();
+        let mut cur_dirty = self.dirty;
+        loop {
+            let top_blur_seq = blur_idx.checked_sub(1).map(|i| self.blur_stack[i].seq);
+            let top_blend_seq = blend_indices
+                .last()
+                .and_then(|&i| self.layer_stack[i].blend_offscreen.as_ref().map(|b| b.3));
+            match (top_blur_seq, top_blend_seq) {
+                (Some(bs), ls) if ls.is_none_or(|s| bs >= s) => {
+                    let entry = &self.blur_stack[blur_idx - 1];
+                    if entry.transparent_for_backdrop && cur_dirty.is_none() {
+                        backdrop_ref = entry.saved.as_ref();
+                        cur_dirty = entry.saved_dirty;
+                        blur_idx -= 1;
+                        continue;
+                    }
+                    break;
+                }
+                (_, Some(_)) => {
+                    let li = *blend_indices.last().unwrap();
+                    let layer = &self.layer_stack[li];
+                    if cur_dirty.is_none()
+                        && let Some((ref saved, _, _, _)) = layer.blend_offscreen
+                    {
+                        backdrop_ref = saved.as_ref();
+                        cur_dirty = layer.saved_dirty;
+                        blend_indices.pop();
+                        continue;
+                    }
+                    break;
+                }
+                _ => break,
+            }
+        }
         region.draw_pixmap(
             -px0,
             -py0,
@@ -2572,12 +3110,12 @@ impl BlurLayer for TinySkiaPainter {
         let sx = w_px as f64 / svg_w;
         let sy = h_px as f64 / svg_h;
         let ab = svg.root().abs_bounding_box();
-        let pad_l = ((-ab.left() as f64 * sx).ceil() as i32).max(0);
-        let pad_t = ((-ab.top() as f64 * sy).ceil() as i32).max(0);
-        let pad_r = (((ab.right() as f64 - svg_w) * sx).ceil() as i32).max(0);
-        let pad_b = (((ab.bottom() as f64 - svg_h) * sy).ceil() as i32).max(0);
-        let cw = w_px.saturating_add((pad_l + pad_r) as u32);
-        let ch = h_px.saturating_add((pad_t + pad_b) as u32);
+        let pad_l = ((-ab.left() as f64 * sx).ceil().clamp(0.0, MAX_CACHED_SVG_DIM as f64 + 1.0)) as i32;
+        let pad_t = ((-ab.top() as f64 * sy).ceil().clamp(0.0, MAX_CACHED_SVG_DIM as f64 + 1.0)) as i32;
+        let pad_r = (((ab.right() as f64 - svg_w) * sx).ceil().clamp(0.0, MAX_CACHED_SVG_DIM as f64 + 1.0)) as i32;
+        let pad_b = (((ab.bottom() as f64 - svg_h) * sy).ceil().clamp(0.0, MAX_CACHED_SVG_DIM as f64 + 1.0)) as i32;
+        let cw = w_px.saturating_add(pad_l.saturating_add(pad_r) as u32);
+        let ch = h_px.saturating_add(pad_t.saturating_add(pad_b) as u32);
         let bounds = Rect::new(
             tx - pad_l as f64,
             ty - pad_t as f64,
@@ -2643,6 +3181,7 @@ impl BlurLayer for TinySkiaPainter {
         let Some(entry) = self.blur_stack.pop() else {
             return;
         };
+        self.surface_depth = self.surface_depth.saturating_sub(1);
         let layer = std::mem::replace(&mut self.pixmap, entry.saved);
 
         // What the element actually painted into the offscreen surface.
@@ -2689,6 +3228,7 @@ impl BlurLayer for TinySkiaPainter {
         let Some(entry) = self.blur_stack.pop() else {
             return;
         };
+        self.surface_depth = self.surface_depth.saturating_sub(1);
         let layer = std::mem::replace(&mut self.pixmap, entry.saved);
         let content = self.dirty;
         self.dirty = entry.saved_dirty;
@@ -3316,6 +3856,8 @@ impl PaintScene for TinySkiaPainter {
         self.clip_mask_rows = (0, 0);
         self.layer_stack.clear();
         self.blur_stack.clear();
+        self.surface_depth = 0;
+        self.surface_seq = 0;
         self.active_clip = None;
         self.dirty = None;
     }
@@ -3332,12 +3874,15 @@ impl PaintScene for TinySkiaPainter {
         let shape = transform_clip_shape(transform, clip);
         let (old_clip, old_mask, old_rows) = self.push_clip(shape);
         let ts_blend = mix_to_tiny_skia_blend(blend.into().mix);
+        let outer_depth = self.surface_depth;
 
         let (opacity, blend_offscreen) = if let Some(bm) = ts_blend {
             let (w, h) = (self.pixmap.width().max(1), self.pixmap.height().max(1));
             let offscreen = self.take_offscreen_pixmap(w, h);
             let saved = std::mem::replace(&mut self.pixmap, offscreen);
-            (None, Some((saved, bm, alpha)))
+            self.surface_depth += 1;
+            self.surface_seq += 1;
+            (None, Some((saved, bm, alpha, self.surface_seq)))
         } else {
             (
                 (alpha < 1.0).then(|| OpacityGroup::new(alpha, self.pixmap.height() as usize)),
@@ -3352,7 +3897,7 @@ impl PaintScene for TinySkiaPainter {
             opacity,
             blend_offscreen,
             saved_dirty: self.dirty.take(),
-            blur_depth: self.blur_stack.len(),
+            surface_depth: outer_depth,
         });
     }
 
@@ -3367,7 +3912,7 @@ impl PaintScene for TinySkiaPainter {
             opacity: None,
             blend_offscreen: None,
             saved_dirty: self.dirty.take(),
-            blur_depth: self.blur_stack.len(),
+            surface_depth: self.surface_depth,
         });
     }
 
@@ -3385,7 +3930,8 @@ impl PaintScene for TinySkiaPainter {
             let content = self.dirty;
             self.dirty = entry.saved_dirty;
 
-            if let Some((saved, bm, alpha)) = entry.blend_offscreen {
+            if let Some((saved, bm, alpha, _)) = entry.blend_offscreen {
+                self.surface_depth = self.surface_depth.saturating_sub(1);
                 let layer = std::mem::replace(&mut self.pixmap, saved);
                 if let Some(d) = content {
                     let (w, h) = (self.pixmap.width() as i32, self.pixmap.height() as i32);
@@ -3916,10 +4462,10 @@ impl PaintScene for TinySkiaPainter {
                             });
                             if let Some(path) = path_opt {
                                 let b = path.bounds();
-                                let ox = b.left().floor() as i32 - 1;
-                                let oy = b.top().floor() as i32 - 1;
-                                let gw = (b.right().ceil() as i32 + 1 - ox).max(1) as u32;
-                                let gh = (b.bottom().ceil() as i32 + 1 - oy).max(1) as u32;
+                                let ox = (b.left().floor() as i32).saturating_sub(1);
+                                let oy = (b.top().floor() as i32).saturating_sub(1);
+                                let gw = (b.right().ceil() as i32).saturating_add(1).saturating_sub(ox).max(1) as u32;
+                                let gh = (b.bottom().ceil() as i32).saturating_add(1).saturating_sub(oy).max(1) as u32;
                                 if gw <= 512 && gh <= 512 {
                                     if let Some(mut mask) = tiny_skia::Mask::new(gw, gh) {
                                         mask.fill_path(
@@ -4123,8 +4669,12 @@ impl PaintScene for TinySkiaPainter {
             if outline.draw(settings, &mut pen).is_ok() {
                 if let Some(path) = path_builder.finish() {
                     let final_tf = if let Some(gx) = glyph_transform {
+                        // Parley/skrifa synthesized italic passes positive skew in Y-up space;
+                        // negate `c[2]` for screen Y-down coordinates so italics slant right.
+                        let gc = gx.as_coeffs();
+                        let y_down_gx = Affine::new([gc[0], gc[1], -gc[2], gc[3], gc[4], gc[5]]);
                         affine_to_transform(
-                            transform * Affine::translate((glyph.x as f64, glyph.y as f64)) * gx,
+                            transform * Affine::translate((glyph.x as f64, glyph.y as f64)) * y_down_gx,
                         )
                     } else {
                         skia_transform
@@ -4303,10 +4853,10 @@ impl PaintScene for TinySkiaPainter {
                 max_px_x = max_px_x.min(bbox.x1.round() as i32);
                 max_px_y = max_px_y.min(bbox.y1.round() as i32);
             } else {
-                min_px_x = min_px_x.max(bbox.x0.ceil() as i32);
-                min_px_y = min_px_y.max(bbox.y0.ceil() as i32);
-                max_px_x = max_px_x.min(bbox.x1.floor() as i32);
-                max_px_y = max_px_y.min(bbox.y1.floor() as i32);
+                min_px_x = min_px_x.max(bbox.x0.floor() as i32);
+                min_px_y = min_px_y.max(bbox.y0.floor() as i32);
+                max_px_x = max_px_x.min(bbox.x1.ceil() as i32);
+                max_px_y = max_px_y.min(bbox.y1.ceil() as i32);
             }
         }
         if min_px_x >= max_px_x || min_px_y >= max_px_y {
@@ -4317,7 +4867,6 @@ impl PaintScene for TinySkiaPainter {
         let fb_w = framebuffer_width as usize;
         let fb_row_stride = fb_w * 4;
         let span_cols = (max_px_x - min_px_x) as usize;
-        let framebuffer = self.pixmap.data_mut();
         let mask_data = clip_mask.as_deref().map(|m| m.data());
         let iw = image_width as usize;
         let ih = image_height as usize;
@@ -4334,129 +4883,23 @@ impl PaintScene for TinySkiaPainter {
             && (max_px_x - dest_x_i) <= image_width as i32
             && (max_px_y - dest_y_i) <= image_height as i32
         {
-            let src_x0 = (min_px_x - dest_x_i) as usize * 4;
-            let row_bytes = span_cols * 4;
-            if let Some(mdata) = mask_data {
-                for py in min_px_y..max_px_y {
-                    let dy = (py - dest_y_i) as usize;
-                    let sy = if flip_y { ih - 1 - dy } else { dy };
-                    let src_row = &source_pixels[sy * src_row_stride + src_x0..sy * src_row_stride + src_x0 + row_bytes];
-                    let dst_start = (py as usize) * fb_row_stride + (min_px_x as usize) * 4;
-                    let dst_row = &mut framebuffer[dst_start..dst_start + row_bytes];
-                    let m_start = (py as usize) * fb_w + (min_px_x as usize);
-                    let m_row = &mdata[m_start..m_start + span_cols];
-
-                    let mut col = 0usize;
-                    while col + 4 <= span_cols {
-                        let m4 = u32::from_ne_bytes([m_row[col], m_row[col + 1], m_row[col + 2], m_row[col + 3]]);
-                        if m4 == 0 {
-                            col += 4;
-                            continue;
-                        }
-                        let i = col * 4;
-                        let s = &src_row[i..i + 16];
-                        if u128::from_ne_bytes(s.try_into().unwrap()) == 0 {
-                            col += 4;
-                            continue;
-                        }
-                        if m4 == u32::MAX {
-                            if s[3] == 255 && s[7] == 255 && s[11] == 255 && s[15] == 255 {
-                                dst_row[i..i + 16].copy_from_slice(s);
-                            } else {
-                                for p in 0..4 {
-                                    let k = p * 4;
-                                    let sa = s[k + 3];
-                                    if sa == 255 {
-                                        dst_row[i + k..i + k + 4].copy_from_slice(&s[k..k + 4]);
-                                    } else if is_premul {
-                                        blend_premul_pixel(&mut dst_row[i + k..i + k + 4], s[k], s[k + 1], s[k + 2], sa);
-                                    } else if sa > 0 {
-                                        blend_pixel(&mut dst_row[i + k..i + k + 4], s[k], s[k + 1], s[k + 2], sa);
-                                    }
-                                }
-                            }
-                        } else {
-                            for p in 0..4 {
-                                let mc = m_row[col + p] as u32;
-                                if mc == 0 {
-                                    continue;
-                                }
-                                let k = p * 4;
-                                let sa = s[k + 3];
-                                if mc == 255 && sa == 255 {
-                                    dst_row[i + k..i + k + 4].copy_from_slice(&s[k..k + 4]);
-                                } else if is_premul {
-                                    blend_premul_pixel_cov(&mut dst_row[i + k..i + k + 4], s[k], s[k + 1], s[k + 2], sa, mc);
-                                } else if sa > 0 {
-                                    let eff_a = if mc == 255 { sa as u32 } else { div255(sa as u32 * mc) };
-                                    if eff_a > 0 {
-                                        blend_pixel(&mut dst_row[i + k..i + k + 4], s[k], s[k + 1], s[k + 2], eff_a as u8);
-                                    }
-                                }
-                            }
-                        }
-                        col += 4;
-                    }
-                    while col < span_cols {
-                        let mc = m_row[col] as u32;
-                        if mc > 0 {
-                            let i = col * 4;
-                            let sa = src_row[i + 3];
-                            if mc == 255 && sa == 255 {
-                                dst_row[i..i + 4].copy_from_slice(&src_row[i..i + 4]);
-                            } else if is_premul {
-                                blend_premul_pixel_cov(&mut dst_row[i..i + 4], src_row[i], src_row[i + 1], src_row[i + 2], sa, mc);
-                            } else if sa > 0 {
-                                let eff_a = if mc == 255 { sa as u32 } else { div255(sa as u32 * mc) };
-                                if eff_a > 0 {
-                                    blend_pixel(&mut dst_row[i..i + 4], src_row[i], src_row[i + 1], src_row[i + 2], eff_a as u8);
-                                }
-                            }
-                        }
-                        col += 1;
-                    }
-                }
-            } else {
-                for py in min_px_y..max_px_y {
-                    let dy = (py - dest_y_i) as usize;
-                    let sy = if flip_y { ih - 1 - dy } else { dy };
-                    let src_row = &source_pixels[sy * src_row_stride + src_x0..sy * src_row_stride + src_x0 + row_bytes];
-                    let dst_start = (py as usize) * fb_row_stride + (min_px_x as usize) * 4;
-                    let dst_row = &mut framebuffer[dst_start..dst_start + row_bytes];
-                    // Process 4 pixels (16 bytes) at a time: fully transparent runs skip
-                    // in 1 check and fully opaque runs copy directly with no branches.
-                    let mut i = 0;
-                    while i + 16 <= row_bytes {
-                        let s = &src_row[i..i + 16];
-                        if s[3] == 255 && s[7] == 255 && s[11] == 255 && s[15] == 255 {
-                            dst_row[i..i + 16].copy_from_slice(s);
-                        } else if u128::from_ne_bytes(s.try_into().unwrap()) != 0 {
-                            for k in (0..16).step_by(4) {
-                                let sa = s[k + 3];
-                                if sa == 255 {
-                                    dst_row[i + k..i + k + 4].copy_from_slice(&s[k..k + 4]);
-                                } else if is_premul {
-                                    blend_premul_pixel(&mut dst_row[i + k..i + k + 4], s[k], s[k + 1], s[k + 2], sa);
-                                } else if sa > 0 {
-                                    blend_pixel(&mut dst_row[i + k..i + k + 4], s[k], s[k + 1], s[k + 2], sa);
-                                }
-                            }
-                        }
-                        i += 16;
-                    }
-                    while i + 4 <= row_bytes {
-                        let sa = src_row[i + 3];
-                        if sa == 255 {
-                            dst_row[i..i + 4].copy_from_slice(&src_row[i..i + 4]);
-                        } else if is_premul {
-                            blend_premul_pixel(&mut dst_row[i..i + 4], src_row[i], src_row[i + 1], src_row[i + 2], sa);
-                        } else if sa > 0 {
-                            blend_pixel(&mut dst_row[i..i + 4], src_row[i], src_row[i + 1], src_row[i + 2], sa);
-                        }
-                        i += 4;
-                    }
-                }
-            }
+            blit_1to1_axis_aligned(
+                self.pixmap.data_mut(),
+                fb_w,
+                fb_row_stride,
+                source_pixels,
+                src_row_stride,
+                ih,
+                dest_x_i,
+                dest_y_i,
+                min_px_x,
+                min_px_y,
+                max_px_x,
+                max_px_y,
+                mask_data,
+                flip_y,
+                is_premul,
+            );
             return;
         }
 
@@ -4465,6 +4908,123 @@ impl PaintScene for TinySkiaPainter {
         let max_src_col = image_width - 1;
         let max_src_row = image_height - 1;
         let use_nearest = matches!(image.sampler.quality, peniko::ImageQuality::Low);
+
+        // Prescaled raster image LRU cache for smooth axis-aligned scaled images
+        // (avoids re-running 16-tap box downscaling or 4-tap bilinear filtering on
+        // every scroll / animation frame). Uses 2-hit admission so one-shot static
+        // renders and per-frame animated `<canvas>`/`<video>` buffers skip caching.
+        if !use_nearest
+            && sampler_alpha == 255
+            && dest_w_i > 0
+            && dest_h_i > 0
+            && dest_w_i <= 2048
+            && dest_h_i <= 2048
+            && min_px_x >= dest_x_i
+            && min_px_y >= dest_y_i
+            && (max_px_x - dest_x_i) <= dest_w_i
+            && (max_px_y - dest_y_i) <= dest_h_i
+        {
+            let dst_w = dest_w_i as u32;
+            let dst_h = dest_h_i as u32;
+            let entry_bytes = (dst_w as usize)
+                .saturating_mul(dst_h as usize)
+                .saturating_mul(4);
+            if entry_bytes <= MAX_SCALED_IMAGE_ENTRY_BYTES {
+                let key = ScaledImageKey {
+                    blob_id: image.image.data.id(),
+                    dst_w,
+                    dst_h,
+                    flip_y,
+                    is_premul,
+                };
+                self.scaled_image_clock = self.scaled_image_clock.wrapping_add(1);
+                let clock = self.scaled_image_clock;
+                if let Some(entry) = self.scaled_image_cache.get_mut(&key) {
+                    entry.last_used = clock;
+                    blit_1to1_axis_aligned(
+                        self.pixmap.data_mut(),
+                        fb_w,
+                        fb_row_stride,
+                        &entry.pixels,
+                        (dst_w as usize) * 4,
+                        dst_h as usize,
+                        dest_x_i,
+                        dest_y_i,
+                        min_px_x,
+                        min_px_y,
+                        max_px_x,
+                        max_px_y,
+                        mask_data,
+                        false,
+                        is_premul,
+                    );
+                    return;
+                }
+                if self.seen_scaled_images.contains_key(&key) {
+                    let pixels = prescale_rgba_image(
+                        source_pixels,
+                        iw,
+                        ih,
+                        dst_w as usize,
+                        dst_h as usize,
+                        flip_y,
+                        &mut self.scratch_box_x,
+                        &mut self.scratch_x_taps,
+                    );
+                    while self.scaled_image_cache_bytes.saturating_add(entry_bytes)
+                        > MAX_SCALED_IMAGE_CACHE_BYTES
+                        || self.scaled_image_cache.len() >= MAX_SCALED_IMAGE_ENTRIES
+                    {
+                        let Some((&oldest_key, _)) = self
+                            .scaled_image_cache
+                            .iter()
+                            .min_by_key(|(_, v)| v.last_used)
+                        else {
+                            break;
+                        };
+                        if let Some(evicted) = self.scaled_image_cache.remove(&oldest_key) {
+                            self.scaled_image_cache_bytes =
+                                self.scaled_image_cache_bytes.saturating_sub(evicted.pixels.len());
+                        }
+                    }
+                    self.scaled_image_cache_bytes += pixels.len();
+                    self.scaled_image_cache.insert(
+                        key,
+                        CachedScaledImage {
+                            pixels,
+                            last_used: clock,
+                        },
+                    );
+                    if let Some(entry) = self.scaled_image_cache.get(&key) {
+                        blit_1to1_axis_aligned(
+                            self.pixmap.data_mut(),
+                            fb_w,
+                            fb_row_stride,
+                            &entry.pixels,
+                            (dst_w as usize) * 4,
+                            dst_h as usize,
+                            dest_x_i,
+                            dest_y_i,
+                            min_px_x,
+                            min_px_y,
+                            max_px_x,
+                            max_px_y,
+                            mask_data,
+                            false,
+                            is_premul,
+                        );
+                        return;
+                    }
+                } else {
+                    if self.seen_scaled_images.len() >= MAX_SEEN_SCALED_KEYS {
+                        self.seen_scaled_images.clear();
+                    }
+                    self.seen_scaled_images.insert(key, clock);
+                }
+            }
+        }
+
+        let framebuffer = self.pixmap.data_mut();
 
         if use_nearest {
             // Crisp nearest-neighbor for `image-rendering: pixelated | crisp-edges`.
@@ -5627,6 +6187,23 @@ pub trait CachedFramePresenter {
     {
         false
     }
+
+    /// Vertical scroll-blit fast path: shifts pixels inside `[band_top..band_bot]`
+    /// vertically by `-dy_px`, then clears and repaints only the newly exposed
+    /// horizontal strip via `draw_fn`. Returns `false` if no cached frame is
+    /// available or the shift is too large, so the caller falls back to full `render`.
+    fn render_scroll_blit_y<F: FnOnce(&mut <Self as WindowRenderer>::ScenePainter<'_>)>(
+        &mut self,
+        _band_top: u32,
+        _band_bot: u32,
+        _dy_px: i32,
+        _draw_fn: F,
+    ) -> bool
+    where
+        Self: WindowRenderer,
+    {
+        false
+    }
 }
 
 /// Window renderer that uses [`TinySkiaPainter`] for CPU rasterization and
@@ -5865,6 +6442,7 @@ impl CachedFramePresenter for TinySkiaWindowRenderer {
             return true;
         };
         let (rotation, _, _) = screen_transform();
+        let prev_rotation = self.last_rotation;
         let (surf_w, _) = surface_size(self.width, self.height);
         let ix0 = (damage.0.floor() as i32).clamp(0, self.width as i32) as usize;
         let iy0 = (damage.1.floor() as i32).clamp(0, self.height as i32) as usize;
@@ -5872,7 +6450,7 @@ impl CachedFramePresenter for TinySkiaWindowRenderer {
         let iy1 = (damage.3.ceil() as i32).clamp(0, self.height as i32) as usize;
 
         if rotation == 0
-            && rotation == self.last_rotation
+            && rotation == prev_rotation
             && buffer.age() == 1
             && ix1 > ix0
             && iy1 > iy0
@@ -5895,6 +6473,104 @@ impl CachedFramePresenter for TinySkiaWindowRenderer {
                 width: dw,
                 height: dh,
             };
+            self.last_rotation = rotation;
+            let _ = buffer.present_with_damage(&[rect]);
+        } else {
+            blit_rgba_to_bgr0(
+                self.painter.pixmap.data(),
+                self.width as usize,
+                self.height as usize,
+                &mut buffer,
+                surf_w.get() as usize,
+                rotation,
+            );
+            self.last_rotation = rotation;
+            let _ = buffer.present();
+        }
+        true
+    }
+
+    fn render_scroll_blit_y<F: FnOnce(&mut <Self as WindowRenderer>::ScenePainter<'_>)>(
+        &mut self,
+        band_top: u32,
+        band_bot: u32,
+        dy_px: i32,
+        draw_fn: F,
+    ) -> bool
+    where
+        Self: WindowRenderer,
+    {
+        if !self.has_cached_frame || self.width == 0 || self.height == 0 {
+            return false;
+        }
+        let Some((strip_y0, strip_y1)) = self.painter.scroll_band_y(band_top, band_bot, dy_px)
+        else {
+            return false;
+        };
+        self.painter
+            .reset_damage(0.0, strip_y0, self.width as f64, strip_y1);
+        draw_fn(&mut self.painter);
+
+        let Some(ref mut surface) = self.surface else {
+            return true;
+        };
+        let Ok(mut buffer) = surface.buffer_mut() else {
+            return true;
+        };
+        let (rotation, _, _) = screen_transform();
+        let prev_rotation = self.last_rotation;
+        let (surf_w, _) = surface_size(self.width, self.height);
+        let top = band_top.min(self.height) as usize;
+        let bot = band_bot.min(self.height) as usize;
+        let sy0 = (strip_y0.floor() as i32).clamp(0, self.height as i32) as usize;
+        let sy1 = (strip_y1.ceil() as i32).clamp(0, self.height as i32) as usize;
+
+        if rotation == 0
+            && rotation == prev_rotation
+            && buffer.age() == 1
+            && bot > top
+            && let Some(dw) = NonZeroU32::new(self.width)
+            && let Some(dh) = NonZeroU32::new((bot - top) as u32)
+        {
+            let stride = surf_w.get() as usize;
+            let s = dy_px.unsigned_abs() as usize;
+            if stride == self.width as usize && bot.saturating_mul(stride) <= buffer.len() {
+                if dy_px > 0 {
+                    buffer.copy_within((top + s) * stride..bot * stride, top * stride);
+                } else {
+                    buffer.copy_within(top * stride..(bot - s) * stride, (top + s) * stride);
+                }
+                if sy1 > sy0 {
+                    blit_rgba_to_bgr0_rect(
+                        self.painter.pixmap.data(),
+                        self.width as usize,
+                        &mut buffer,
+                        stride,
+                        0,
+                        sy0,
+                        self.width as usize,
+                        sy1,
+                    );
+                }
+            } else {
+                blit_rgba_to_bgr0_rect(
+                    self.painter.pixmap.data(),
+                    self.width as usize,
+                    &mut buffer,
+                    stride,
+                    0,
+                    top,
+                    self.width as usize,
+                    bot,
+                );
+            }
+            let rect = softbuffer::Rect {
+                x: 0,
+                y: top as u32,
+                width: dw,
+                height: dh,
+            };
+            self.last_rotation = rotation;
             let _ = buffer.present_with_damage(&[rect]);
         } else {
             blit_rgba_to_bgr0(
@@ -5955,6 +6631,9 @@ impl WindowRenderer for TinySkiaWindowRenderer {
 
     /// Resize the framebuffer and surface to new dimensions (or rotation change).
     fn set_size(&mut self, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
         let (rotation, _, _) = screen_transform();
         if self.width == width && self.height == height && self.last_rotation == rotation {
             return;
@@ -5985,6 +6664,7 @@ impl WindowRenderer for TinySkiaWindowRenderer {
         };
 
         let (rotation, _, _) = screen_transform();
+        self.last_rotation = rotation;
         let (surf_w, _) = surface_size(self.width, self.height);
         blit_rgba_to_bgr0(
             self.painter.pixmap.data(),
@@ -6092,5 +6772,86 @@ mod perf_fast_path_tests {
             0.0,
         );
         assert_eq!(painter.pixmap.data(), cold.as_slice());
+    }
+
+    #[test]
+    fn prescaled_image_cache_two_hit_admission_matches_direct() {
+        // 32x32 checkerboard source downscaled >2x to 8x8 (exercises box filter).
+        let mut rgba = vec![0u8; 32 * 32 * 4];
+        for y in 0..32 {
+            for x in 0..32 {
+                let i = (y * 32 + x) * 4;
+                if (x + y) % 2 == 0 {
+                    rgba[i..i + 4].copy_from_slice(&[240, 60, 20, 255]);
+                } else {
+                    rgba[i..i + 4].copy_from_slice(&[20, 80, 220, 255]);
+                }
+            }
+        }
+        let img = peniko::ImageBrush {
+            image: peniko::ImageData {
+                data: peniko::Blob::new(Arc::new(rgba)),
+                format: peniko::ImageFormat::Rgba8,
+                width: 32,
+                height: 32,
+                alpha_type: peniko::ImageAlphaType::Alpha,
+            },
+            sampler: peniko::ImageSampler {
+                quality: peniko::ImageQuality::Medium,
+                ..Default::default()
+            },
+        };
+        let tf = Affine::new([0.25, 0.0, 0.0, 0.25, 4.0, 4.0]);
+
+        let mut painter = TinySkiaPainter::new(24, 24);
+        // 1st draw: seen once (not yet cached -> avoids caching one-shot/video frames).
+        painter.draw_image(img.as_ref(), tf);
+        assert!(painter.scaled_image_cache.is_empty());
+        let first_frame = painter.pixmap.data().to_vec();
+
+        // 2nd draw: admitted to cache and blitted via prescaled 1:1 path.
+        painter.pixmap.data_mut().fill(0);
+        painter.draw_image(img.as_ref(), tf);
+        assert_eq!(painter.scaled_image_cache.len(), 1);
+        let second_frame = painter.pixmap.data().to_vec();
+        assert_eq!(second_frame, first_frame, "prescaled cache must match direct draw bit-for-bit");
+
+        // 3rd draw at a scrolled position: cache HIT (still 1 entry) and identical pixels shifted.
+        painter.pixmap.data_mut().fill(0);
+        let scrolled = Affine::new([0.25, 0.0, 0.0, 0.25, 4.0, 10.0]);
+        painter.draw_image(img.as_ref(), scrolled);
+        assert_eq!(painter.scaled_image_cache.len(), 1);
+        for y in 0..8 {
+            let src_row = &first_frame[((4 + y) * 24 + 4) * 4..((4 + y) * 24 + 12) * 4];
+            let dst_row = &painter.pixmap.data()[((10 + y) * 24 + 4) * 4..((10 + y) * 24 + 12) * 4];
+            assert_eq!(dst_row, src_row);
+        }
+    }
+
+    #[test]
+    fn scroll_band_y_shifts_rows_without_touching_fixed_chrome() {
+        let mut painter = TinySkiaPainter::new(8, 100);
+        // Paint each row with its row index in R so we can verify exact shifts.
+        let data = painter.pixmap.data_mut();
+        for y in 0..100usize {
+            for x in 0..8usize {
+                let i = (y * 8 + x) * 4;
+                data[i] = y as u8;
+                data[i + 3] = 255;
+            }
+        }
+        // Chrome occupies rows 0..20, scroll band is 20..100, scroll down by 10px.
+        let strip = painter.scroll_band_y(20, 100, 10).expect("valid downward shift");
+        assert!(strip.0 <= 90.0 && strip.1 == 100.0);
+        // Chrome row 5 untouched; row 20 now holds old row 30.
+        assert_eq!(painter.pixmap.data()[5 * 8 * 4], 5);
+        assert_eq!(painter.pixmap.data()[20 * 8 * 4], 30);
+        assert_eq!(painter.pixmap.data()[89 * 8 * 4], 99);
+
+        // Scroll back up by 10px inside 20..100.
+        let strip_up = painter.scroll_band_y(20, 100, -10).expect("valid upward shift");
+        assert!(strip_up.0 == 20.0 && strip_up.1 >= 30.0);
+        assert_eq!(painter.pixmap.data()[5 * 8 * 4], 5);
+        assert_eq!(painter.pixmap.data()[30 * 8 * 4], 30);
     }
 }

@@ -456,7 +456,11 @@ pub(crate) fn collect_table_cells(
         }
         DisplayInside::TableRow => {
             node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
-            *row += 1;
+            const MAX_TABLE_ROWS: u16 = 16_384;
+            if *row >= MAX_TABLE_ROWS {
+                return;
+            }
+            *row = row.saturating_add(1);
             *col = 0;
 
             rows.push(TableRow {
@@ -512,9 +516,15 @@ pub(crate) fn collect_table_cells(
             };
 
             // Step over columns still covered by a rowspan from an earlier row.
-            while (*col as usize) < occupied.len() && occupied[*col as usize] >= *row {
-                *col += 1;
+            const MAX_TABLE_COLS: usize = 16_384;
+            let mut col_idx = *col as usize;
+            while col_idx < occupied.len() && col_idx < MAX_TABLE_COLS && occupied[col_idx] >= *row {
+                col_idx += 1;
             }
+            if col_idx >= MAX_TABLE_COLS {
+                return;
+            }
+            *col = col_idx as u16;
             let cell_style_owner = (*stylo_style).clone();
             let mut style = crate::stylo_bridge::to_taffy_style(&stylo_style);
             let cell_v_align = cell_vertical_align_to_align_content(&stylo_style);
@@ -541,12 +551,12 @@ pub(crate) fn collect_table_cells(
 
             // Record explicit column widths for single-column cells (from any row if
             // not already set by `<col>` or an earlier row), honoring `box-sizing`.
-            let col_idx = *col as usize;
-            let end_col_idx = col_idx.saturating_add(colspan as usize);
+            let clamped_colspan = (colspan as usize).min(MAX_TABLE_COLS - col_idx).max(1) as u16;
+            let end_col_idx = col_idx + clamped_colspan as usize;
             if columns.len() < end_col_idx {
                 columns.resize(end_col_idx, style_helpers::auto());
             }
-            if colspan == 1 && columns[col_idx] == style_helpers::auto() {
+            if clamped_colspan == 1 && columns[col_idx] == style_helpers::auto() {
                 let track = match style.size.width.tag() {
                     taffy::CompactLength::LENGTH_TAG => {
                         let len = style.size.width.value();
@@ -582,13 +592,13 @@ pub(crate) fn collect_table_cells(
             }
 
             let col_start = *col;
-            let col_end = col_start.saturating_add(colspan);
+            let col_end = end_col_idx as u16;
             let row_start = row.saturating_sub(1);
             let row_end = row_start.saturating_add(rowspan);
 
             style.grid_column = taffy::Line {
                 start: style_helpers::line(col_start.saturating_add(1).min(i16::MAX as u16) as i16),
-                end: style_helpers::span(colspan),
+                end: style_helpers::span(clamped_colspan),
             };
             style.grid_row = taffy::Line {
                 start: style_helpers::line((*row).min(i16::MAX as u16) as i16),
@@ -701,8 +711,19 @@ impl taffy::LayoutPartialTree for TableTreeWrapper<'_> {
         inputs: taffy::tree::LayoutInput,
     ) -> taffy::LayoutOutput {
         let cell = &self.ctx.cells[usize::from(node_id)];
-        let node_id = taffy::NodeId::from(cell.node_id);
-        self.doc.compute_child_layout(node_id, inputs)
+        let cell_node_id = cell.node_id;
+        // Re-apply table-cell layout overrides (`vertical-align` -> `align_content`
+        // and `border-collapse: collapse` zeroed cell borders) after `flush_styles_to_layout`
+        // so interior cell layout honors them instead of using clobbered defaults.
+        if let Some(node) = self.doc.nodes.get_mut(cell_node_id) {
+            if let Some(ac) = cell.style.align_content {
+                node.style.align_content = Some(ac);
+            }
+            if self.ctx.border_collapse == BorderCollapse::Collapse {
+                node.style.border = taffy::Rect::ZERO.map(style_helpers::length);
+            }
+        }
+        self.doc.compute_child_layout(taffy::NodeId::from(cell_node_id), inputs)
     }
 }
 

@@ -3,6 +3,7 @@
 // WebGPU, WebUSB, or Web Workers avoid parsing ~190 KB of unused JS.
 var __zippAnimationFrame, __zippHasAnimationFrame, __zippWebGLContexts, __zippPresentCanvases, createImageBitmap, Image, ImageBitmap;
 var __zippCanvasContexts = [];
+var __zippCanvasCount = 0;
 var __zippWorkerDeliver = function (id, kind, payload) {
   if (typeof globalThis.__zippWorkerDeliverImpl === "function") {
     return globalThis.__zippWorkerDeliverImpl(id, kind, payload);
@@ -136,12 +137,28 @@ var __zippVideoSync = function (json) {
     configurable: true,
     get: function () { var v = this.getAttribute("src"); return v === null ? "" : v; },
     set: function (v) {
-      this.setAttribute("src", String(v));
+      var next = String(v);
+      this.setAttribute("src", next);
       if (this.tagName !== "IMG") return;
       var img = this;
-      setTimeout(function () {
+      var token = (img.__srcToken = (img.__srcToken || 0) + 1);
+      img.complete = false;
+      img.__sizeOf = undefined;
+      if (!next) {
         img.complete = true;
-        if (img.dispatchEvent) { try { img.dispatchEvent(typeof Event === "function" ? new Event("load") : { type: "load", target: img }); } catch (e) {} }
+        return;
+      }
+      setTimeout(function () {
+        if (img.__srcToken !== token) return;
+        var sz = imageSize(img);
+        var ok = sz && sz[0] > 0 && sz[1] > 0;
+        img.complete = true;
+        var evName = ok ? "load" : "error";
+        if (img.dispatchEvent) {
+          try {
+            img.dispatchEvent(typeof Event === "function" ? new Event(evName) : { type: evName, target: img });
+          } catch (e) {}
+        }
       }, 0);
     },
   });
@@ -199,12 +216,19 @@ var __zippVideoSync = function (json) {
     }
     var mutations = __domMutations;
     var ts = typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : now;
+    var t0 = Date.now();
     __zippRunAnimationFrame(ts);
-    __zippDrainQueues(8);
+    var rafMs = Date.now() - t0;
+    // Skip draining timers inside the same rAF slice if the frame callback
+    // itself already used a full frame budget; timers will run on the next
+    // `run_tasks` tick instead of stacking on top of a heavy hydration pass.
+    if (rafMs < 16) {
+      __zippDrainQueues(8);
+    }
     for (var i = 0; i < __zippCanvasContexts.length; i++) {
       var ctx = __zippCanvasContexts[i];
       if (!ctx._dirty && (!ctx._cmds || ctx._cmds.length === 0)) continue;
-      try { ctx._present(); } catch (e) { console.error("canvas: " + e); }
+      try { ctx._present(); } catch (e) { if (typeof __isHostLimitErr === "function" && __isHostLimitErr(e)) throw e; console.error("canvas: " + e); }
     }
     return (__rafQueue.length > 0 ? 1 : 0)
       | (__domMutations !== mutations ? 2 : 0)
@@ -216,7 +240,7 @@ var __zippVideoSync = function (json) {
     for (var i = 0; i < __zippCanvasContexts.length; i++) {
       var ctx = __zippCanvasContexts[i];
       if (!ctx._dirty && (!ctx._cmds || ctx._cmds.length === 0)) continue;
-      try { ctx._present(); } catch (e) { console.error("canvas: " + e); }
+      try { ctx._present(); } catch (e) { if (typeof __isHostLimitErr === "function" && __isHostLimitErr(e)) throw e; console.error("canvas: " + e); }
     }
   };
 })();

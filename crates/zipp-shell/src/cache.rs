@@ -58,10 +58,27 @@ pub struct CachedEntry {
     pub must_revalidate: bool,
     pub private: bool,
     pub cookie_gen: u64,
+    /// When the response varied on `Sec-Fetch-*`, the active document origin that
+    /// stored it so cross-origin/cross-site callers never receive a mismatched copy.
+    pub sec_fetch_origin: Option<String>,
     /// Safe response headers (`set-cookie`/`set-cookie2` stripped) preserved for
     /// cache hits and `304 Not Modified` header merging.
     pub headers: Vec<(String, String)>,
     pub body: Arc<Vec<u8>>,
+}
+
+#[cfg(feature = "cookies")]
+#[inline]
+fn current_doc_origin() -> String {
+    crate::cookies::active_document_url()
+        .map(|u| u.origin().ascii_serialization())
+        .unwrap_or_default()
+}
+
+#[cfg(not(feature = "cookies"))]
+#[inline]
+fn current_doc_origin() -> String {
+    String::new()
 }
 
 #[cfg(feature = "cookies")]
@@ -211,7 +228,7 @@ impl MemState {
 }
 
 enum DiskOp {
-    Write { key: String, entry: CachedEntry, max_disk_bytes: u64 },
+    Write { key: String, entry: Box<CachedEntry>, max_disk_bytes: u64 },
     Remove(String),
     Trim(u64),
     Flush(SyncSender<()>),
@@ -727,7 +744,7 @@ fn evaluate_policy(
 
 fn encode_disk_header(entry: &CachedEntry) -> String {
     let mut header = String::with_capacity(256 + entry.url.len());
-    header.push_str("ZCACHE1\n");
+    header.push_str("ZCACHE2\n");
     header.push_str("url=");
     header.push_str(&sanitize_header(&entry.url));
     header.push('\n');
@@ -750,7 +767,19 @@ fn encode_disk_header(entry: &CachedEntry) -> String {
     }
     header.push_str(&format!("stored_at={}\n", entry.stored_at));
     header.push_str(&format!("expires_at={}\n", entry.expires_at));
-    header.push_str(&format!("must_revalidate={}\n\n", u8::from(entry.must_revalidate)));
+    header.push_str(&format!("must_revalidate={}\n", u8::from(entry.must_revalidate)));
+    for (k, v) in &entry.headers {
+        let sk = sanitize_header(k);
+        let sv = sanitize_header(v);
+        if !sk.is_empty() && !sk.contains(':') {
+            header.push_str("hdr=");
+            header.push_str(&sk);
+            header.push(':');
+            header.push_str(&sv);
+            header.push('\n');
+        }
+    }
+    header.push('\n');
     header
 }
 
@@ -765,11 +794,13 @@ fn decode_disk_entry(mut raw: Vec<u8>) -> Option<CachedEntry> {
     let mut stored_at = 0u64;
     let mut expires_at = 0u64;
     let mut must_revalidate = false;
+    let mut hdrs: Vec<(String, String)> = Vec::new();
 
     {
         let head = std::str::from_utf8(&raw[..split]).ok()?;
         let mut lines = head.lines();
-        if lines.next()? != "ZCACHE1" {
+        let magic = lines.next()?;
+        if magic != "ZCACHE1" && magic != "ZCACHE2" {
             return None;
         }
         for line in lines {
@@ -784,6 +815,14 @@ fn decode_disk_entry(mut raw: Vec<u8>) -> Option<CachedEntry> {
                 "stored_at" => stored_at = v.parse().unwrap_or(0),
                 "expires_at" => expires_at = v.parse().unwrap_or(0),
                 "must_revalidate" => must_revalidate = v == "1",
+                "hdr" => {
+                    if let Some((hk, hv)) = v.split_once(':') {
+                        let hk_lower = hk.to_ascii_lowercase();
+                        if hk_lower != "set-cookie" && hk_lower != "set-cookie2" {
+                            hdrs.push((hk_lower, hv.to_string()));
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -793,8 +832,7 @@ fn decode_disk_entry(mut raw: Vec<u8>) -> Option<CachedEntry> {
     if url.is_empty() {
         return None;
     }
-    let mut hdrs = Vec::new();
-    if !content_type.is_empty() {
+    if hdrs.is_empty() && !content_type.is_empty() {
         hdrs.push(("content-type".to_string(), content_type.clone()));
     }
     Some(CachedEntry {
@@ -809,6 +847,7 @@ fn decode_disk_entry(mut raw: Vec<u8>) -> Option<CachedEntry> {
         must_revalidate,
         private: false,
         cookie_gen: current_cookie_gen(),
+        sec_fetch_origin: None,
         headers: hdrs,
         body: Arc::new(raw),
     })
@@ -1087,6 +1126,12 @@ impl HttpCache {
             self.misses.fetch_add(1, Ordering::Relaxed);
             return Lookup::Miss;
         }
+        if let Some(ref origin) = entry.sec_fetch_origin
+            && *origin != current_doc_origin()
+        {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            return Lookup::Miss;
+        }
 
         let now = unix_now();
         if entry.expires_at > now {
@@ -1137,6 +1182,7 @@ impl HttpCache {
             return;
         };
 
+        let (_, varies_sec_fetch) = inspect_vary(headers, bucket);
         let entry = CachedEntry {
             url: url.to_string(),
             bucket: eff.into_owned(),
@@ -1149,6 +1195,7 @@ impl HttpCache {
             must_revalidate: policy.must_revalidate,
             private: policy.private,
             cookie_gen: current_cookie_gen(),
+            sec_fetch_origin: varies_sec_fetch.then(current_doc_origin),
             headers: collect_safe_headers(headers),
             body,
         };
@@ -1213,11 +1260,13 @@ impl HttpCache {
                 must_revalidate: true,
                 private: previous.private,
                 cookie_gen: cgen,
+                sec_fetch_origin: previous.sec_fetch_origin,
                 headers: merged_headers,
                 body: previous.body,
             };
         };
 
+        let (_, varies_sec_fetch) = inspect_vary(&merged_map, bucket);
         let effective_private = previous.private || policy.private;
         let effective_disk_persist = policy.disk_persist && !effective_private;
         let updated = CachedEntry {
@@ -1232,6 +1281,11 @@ impl HttpCache {
             must_revalidate: policy.must_revalidate,
             private: effective_private,
             cookie_gen: cgen,
+            sec_fetch_origin: if varies_sec_fetch {
+                Some(current_doc_origin())
+            } else {
+                previous.sec_fetch_origin
+            },
             headers: merged_headers,
             body: previous.body,
         };
@@ -1379,7 +1433,7 @@ impl HttpCache {
         if let Some(ref tx) = *guard {
             let _ = tx.send(DiskOp::Write {
                 key: key.to_string(),
-                entry: entry.clone(),
+                entry: Box::new(entry.clone()),
                 max_disk_bytes: self.max_disk_bytes(),
             });
             return;
@@ -1652,6 +1706,56 @@ mod tests {
         // Extreme HTTP-date years must return None instead of overflowing.
         assert!(parse_http_date("Sun, 06 Nov 99999999999999999 08:49:37 GMT").is_none());
         assert!(parse_http_date("Sun, 06 Nov 10000 08:49:37 GMT").is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_regression_zcache2_headers_roundtrip_and_sec_fetch_origin_isolation() {
+        let dir = temp_dir("zcache2_headers");
+        let cache = HttpCache::with_dir(Some(dir.clone()));
+
+        // 1. ZCACHE2 persists safe headers (such as X-Content-Type-Options: nosniff) across cold restarts.
+        let url = "https://cdn.example/plain.txt";
+        let mut h = HeaderMap::new();
+        h.insert(CACHE_CONTROL, HeaderValue::from_static("public, max-age=3600"));
+        h.insert(CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+        h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+        cache.store("doc", url, 200, &h, b"%PDF-1.7 fake".to_vec());
+        cache.flush_disk_writer();
+
+        let cold = HttpCache::with_dir(Some(dir.clone()));
+        match cold.lookup("doc", url) {
+            Lookup::Fresh(e) => {
+                assert_eq!(e.body.as_slice(), b"%PDF-1.7 fake");
+                assert!(
+                    e.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("x-content-type-options") && v == "nosniff"),
+                    "expected nosniff header persisted in ZCACHE2, got {:?}",
+                    e.headers
+                );
+            }
+            other => panic!("expected Fresh from disk ZCACHE2, got {other:?}"),
+        }
+
+        // 2. Vary: Sec-Fetch-Site subresources are partitioned by active document origin.
+        #[cfg(feature = "cookies")]
+        {
+            let font_url = "https://fonts.example/css2?family=Inter";
+            let mut hf = HeaderMap::new();
+            hf.insert(CACHE_CONTROL, HeaderValue::from_static("private, max-age=3600"));
+            hf.insert(VARY, HeaderValue::from_static("Sec-Fetch-Site"));
+
+            crate::cookies::set_active_document_url(Some("https://site-a.example/page"));
+            cache.store("sub", font_url, 200, &hf, b"from-a".to_vec());
+            assert!(matches!(cache.lookup("sub", font_url), Lookup::Fresh(_)));
+
+            crate::cookies::set_active_document_url(Some("https://site-b.example/page"));
+            assert!(
+                matches!(cache.lookup("sub", font_url), Lookup::Miss),
+                "Vary: Sec-Fetch-* entry must not leak across document origins"
+            );
+            crate::cookies::set_active_document_url(None);
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

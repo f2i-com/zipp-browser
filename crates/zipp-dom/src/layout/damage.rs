@@ -40,6 +40,36 @@ pub(crate) const ALL_DAMAGE: RestyleDamage =
 
 impl BaseDocument {
     #[cfg(feature = "incremental")]
+    fn mark_hidden_subtree_oof_ancestors(&mut self, root_id: usize) {
+        let mut stack = vec![root_id];
+        let mut hidden_set = std::collections::HashSet::new();
+        while let Some(id) = stack.pop() {
+            if !hidden_set.insert(id) {
+                continue;
+            }
+            let Some(node) = self.nodes.get(id) else {
+                continue;
+            };
+            let dom_parent = node.parent;
+            if let Some(lp) = node.layout_parent.get()
+                && Some(lp) != dom_parent
+            {
+                self.oof_structure_dirty = true;
+                self.dirty_oof_ancestors.push(lp);
+            }
+            if let Some(b) = node.before {
+                stack.push(b);
+            }
+            if let Some(a) = node.after {
+                stack.push(a);
+            }
+            stack.extend_from_slice(&node.children);
+        }
+        // Only ancestors outside the hidden subtree need rebuilding (those inside will be skipped).
+        self.dirty_oof_ancestors.retain(|id| !hidden_set.contains(id));
+    }
+
+    #[cfg(feature = "incremental")]
     pub(crate) fn propagate_damage_flags(
         &mut self,
         node_id: usize,
@@ -50,6 +80,11 @@ impl BaseDocument {
         {
             data.damage
         } else {
+            // Stylo clears `stylo_element_data` on descendants of a newly `display: none`
+            // ancestor. Any adopted `position: fixed`/`absolute` node inside this
+            // unstyled subtree must still dirty its adopting `layout_parent` so it
+            // gets detached instead of staying visible as a ghost overlay or panicking.
+            self.mark_hidden_subtree_oof_ancestors(node_id);
             return RestyleDamage::empty();
         };
         damage |= damage_from_parent;
@@ -64,16 +99,30 @@ impl BaseDocument {
         {
             damage.insert(CONSTRUCT_BOX | ONLY_RELAYOUT);
         }
-        let self_damage = damage;
-        if self_damage.intersects(CONSTRUCT_BOX | CONSTRUCT_FC)
-            && self.nodes[node_id].is_element()
-        {
+        let mut self_damage = damage;
+        if self_damage.intersects(CONSTRUCT_BOX | CONSTRUCT_FC) {
             self.oof_structure_dirty = true;
             let dom_parent = self.nodes[node_id].parent;
             if let Some(lp) = self.nodes[node_id].layout_parent.get()
                 && Some(lp) != dom_parent
             {
                 self.dirty_oof_ancestors.push(lp);
+            }
+            for pe_id in [self.nodes[node_id].before, self.nodes[node_id].after]
+                .into_iter()
+                .flatten()
+            {
+                if let Some(lp) = self.nodes.get(pe_id).and_then(|n| n.layout_parent.get())
+                    && lp != node_id
+                {
+                    self.dirty_oof_ancestors.push(lp);
+                }
+            }
+            if self.nodes[node_id]
+                .primary_styles()
+                .is_some_and(|s| s.clone_display().is_none())
+            {
+                self.mark_hidden_subtree_oof_ancestors(node_id);
             }
         }
 
@@ -211,6 +260,19 @@ impl BaseDocument {
         }
         if let Some(after_id) = self.nodes[node_id].after {
             damage |= self.propagate_damage_flags(after_id, damage_for_children);
+        }
+
+        // Inline `<svg>` trees rasterize their descendants during box construction,
+        // so any paint/style damage bubbling up from an SVG child (e.g. `<path>`
+        // `style` or `class` update) must also trigger `<svg>` re-construction.
+        if !damage.is_empty()
+            && !damage.contains(CONSTRUCT_BOX)
+            && self.nodes[node_id]
+                .element_data()
+                .is_some_and(|el| el.name.local.as_ref() == "svg")
+        {
+            damage.insert(CONSTRUCT_BOX | ONLY_RELAYOUT);
+            self_damage.insert(CONSTRUCT_BOX | ONLY_RELAYOUT);
         }
 
         let node = &mut self.nodes[node_id];
@@ -478,17 +540,27 @@ pub(crate) fn compute_layout_damage(old: &ComputedValues, new: &ComputedValues) 
         let new_eff = new.get_effects();
         let old_box = old.get_box();
         let new_box = new.get_box();
-        let stacking_changed = (!std::ptr::eq(old_eff, new_eff)
-            && (old_eff.opacity != new_eff.opacity
-                || old_eff.filter != new_eff.filter
-                || old_eff.mix_blend_mode != new_eff.mix_blend_mode))
-            || (!std::ptr::eq(old_box, new_box)
-                && (old_box.transform != new_box.transform
-                    || old_box.translate != new_box.translate
-                    || old_box.scale != new_box.scale
-                    || old_box.rotate != new_box.rotate
-                    || old_box.isolation != new_box.isolation));
-        if stacking_changed {
+        let old_bg = old.get_background();
+        let new_bg = new.get_background();
+        let old_svg = old.get_svg();
+        let new_svg = new.get_svg();
+        // Only trigger a full-tree `flush_styles_to_layout` stacking-context /
+        // asset-URL rebuild when stacking-context membership, paint order, or
+        // background/mask URLs actually change. Animating `transform` between two
+        // active transforms or `opacity` between two translucent values (`< 1.0`)
+        // stays pure `REPAINT`, skipping both Taffy layout and stacking rebuilds.
+        let stacking_or_asset_changed = (!std::ptr::eq(old_eff, new_eff)
+            && ((old_eff.opacity < 1.0) != (new_eff.opacity < 1.0)
+                || (old_eff.mix_blend_mode != style::computed_values::mix_blend_mode::T::Normal)
+                    != (new_eff.mix_blend_mode
+                        != style::computed_values::mix_blend_mode::T::Normal)))
+            || (!std::ptr::eq(old_box, new_box) && old_box.isolation != new_box.isolation)
+            || (!std::ptr::eq(old_bg, new_bg)
+                && old_bg.background_image != new_bg.background_image)
+            || (!std::ptr::eq(old_svg, new_svg)
+                && (old_svg.clip_path != new_svg.clip_path
+                    || old_svg.mask_image != new_svg.mask_image));
+        if stacking_or_asset_changed {
             RestyleDamage::REBUILD_STACKING_CONTEXT
         } else {
             RestyleDamage::REPAINT
@@ -822,9 +894,7 @@ impl BaseDocument {
                                 StyloImage::Url(ComputedUrl::Valid(new_url)) => {
                                     let url_str = new_url.as_str();
                                     // `data:` URLs are decoded synchronously by the renderer.
-                                    if url_str.len() >= 5
-                                        && url_str[..5].eq_ignore_ascii_case("data:")
-                                    {
+                                    if new_url.scheme().eq_ignore_ascii_case("data") {
                                         None
                                     } else {
                                         let old_url =
@@ -932,12 +1002,17 @@ impl BaseDocument {
             paint_children.clear();
             paint_children.reserve(children.len());
 
-            // Push children to either paint_children or layout_children depending on
+            // Push children to either paint_children or stacking_context depending on z-index
             for &child_id in children.iter() {
-                let child = &self.nodes[child_id];
+                let Some(child) = self.nodes.get(child_id) else {
+                    continue;
+                };
 
                 let Some(style) = child.primary_styles() else {
-                    paint_children.push(child_id);
+                    // Never paint unstyled regular elements (e.g. descendants cleared by `display: none`).
+                    if !child.is_element() {
+                        paint_children.push(child_id);
+                    }
                     continue;
                 };
 
@@ -2281,5 +2356,135 @@ mod tests {
         );
         doc.resolve(1.0);
         assert_order(&doc, "after incremental class update");
+    }
+
+    #[test]
+    fn audit_regression_table_span_cap_utf8_mask_oof_hide_and_checked_state() {
+        let html = r##"<!doctype html><html><head><style>
+            body { margin: 0; }
+            #wrap { position: relative; }
+            #wrap.off { display: none; }
+            #fix { position: fixed; left: 10px; top: 10px; width: 40px; height: 40px; }
+            #utf8mask { width: 20px; height: 20px; mask-image: url("€"); }
+            #cb:checked + #lbl { width: 200px; display: block; }
+            #lbl { width: 50px; display: block; }
+            #clipbox { width: 100px; height: 40px; overflow: hidden; }
+            #clipped-child { width: 100px; height: 120px; }
+        </style></head><body>
+            <table><tr><td colspan="65535" rowspan="65535">wide</td></tr></table>
+            <ol start="2147483647"><li>one</li><li>two</li></ol>
+            <div id="utf8mask"></div>
+            <div id="wrap"><div id="fix">F</div></div>
+            <input id="cb" type="checkbox"><label id="lbl" for="cb">L</label>
+            <div id="clipbox"><div id="clipped-child">C</div></div>
+        </body></html>"##;
+        let mut doc = HtmlDocument::from_html(html, DocumentConfig::default());
+        doc.set_viewport(Viewport::new(800, 600, 1.0, Default::default()));
+        doc.resolve(0.0);
+
+        // 1. Hiding an ancestor of a fixed descendant must remove it cleanly without panicking.
+        let wrap = doc.get_element_by_id("wrap").unwrap();
+        let fix = doc.get_element_by_id("fix").unwrap();
+        let root_el = doc.root_element().id;
+        doc.mutate().set_attribute(
+            wrap,
+            markup5ever::QualName::new(None, markup5ever::ns!(), markup5ever::local_name!("class")),
+            "off",
+        );
+        doc.resolve(0.5);
+        let root_paint = doc.nodes[root_el].paint_children.borrow().clone().unwrap_or_default();
+        assert!(!root_paint.contains(&fix), "hidden fixed descendant must be pruned from root paint_children");
+
+        // 2. Overflow: hidden must clip hit-testing outside the container's border box.
+        let clip_id = doc.get_element_by_id("clipbox").unwrap();
+        let clip_child = doc.get_element_by_id("clipped-child").unwrap();
+        let pos = doc.nodes[clip_id].absolute_position(0.0, 0.0);
+        let hit_below = doc.hit(pos.x + 20.0, pos.y + 80.0).map(|h| h.node_id);
+        assert_ne!(hit_below, Some(clip_child), "overflow:hidden child outside clip box must not be hit");
+
+        // 3. Toggling checkbox checked attribute must invalidate `:checked + #lbl` sibling style.
+        let cb = doc.get_element_by_id("cb").unwrap();
+        let lbl = doc.get_element_by_id("lbl").unwrap();
+        assert!((doc.nodes[lbl].final_layout.size.width - 50.0).abs() < 1.0);
+        doc.mutate().set_attribute(
+            cb,
+            markup5ever::QualName::new(None, markup5ever::ns!(), markup5ever::local_name!("checked")),
+            "",
+        );
+        doc.resolve(1.0);
+        assert!(
+            (doc.nodes[lbl].final_layout.size.width - 200.0).abs() < 1.0,
+            ":checked + #lbl must update width to 200px, got {}",
+            doc.nodes[lbl].final_layout.size.width
+        );
+    }
+
+    #[test]
+    fn surgical_style_and_class_paint_only_skips_relayout() {
+        let html = r#"<!doctype html><html><head><style>
+            body { margin: 0; }
+            #box { width: 100px; height: 40px; color: rgb(10, 20, 30); transform: translateX(10px); opacity: 0.5; }
+            #box.alt { color: rgb(200, 10, 10); }
+        </style></head><body>
+            <div id="box">hello</div>
+        </body></html>"#;
+        let mut doc = HtmlDocument::from_html(html, DocumentConfig::default());
+        doc.set_viewport(Viewport::new(800, 600, 1.0, Default::default()));
+        doc.resolve(0.0);
+
+        let box_id = doc.get_element_by_id("box").unwrap();
+        let initial_epoch = doc.layout_epoch;
+
+        // 1. Paint-only inline style change (active transform + translucent opacity + color)
+        // must update styles without bumping `layout_epoch` (skipping Taffy layout).
+        doc.mutate().set_attribute(
+            box_id,
+            markup5ever::QualName::new(None, markup5ever::ns!(), markup5ever::local_name!("style")),
+            "color: rgb(0, 128, 0); transform: translateX(25px); opacity: 0.75",
+        );
+        doc.resolve(0.1);
+        assert_eq!(
+            doc.layout_epoch, initial_epoch,
+            "paint-only inline style update must skip Taffy relayout"
+        );
+        let c = doc.nodes[box_id]
+            .primary_styles()
+            .unwrap()
+            .clone_color()
+            .to_color_space(style::color::ColorSpace::Srgb);
+        assert_eq!(
+            (c.components.1 * 255.0).round() as u8,
+            128,
+            "updated inline color should take effect"
+        );
+
+        // 2. Paint-only class toggle must also skip Taffy relayout.
+        doc.mutate().set_attribute(
+            box_id,
+            markup5ever::QualName::new(None, markup5ever::ns!(), markup5ever::local_name!("class")),
+            "alt",
+        );
+        doc.resolve(0.2);
+        assert_eq!(
+            doc.layout_epoch, initial_epoch,
+            "paint-only class toggle must skip Taffy relayout"
+        );
+
+        // 3. Geometry-affecting inline style change MUST bump `layout_epoch` and resize.
+        doc.mutate().set_attribute(
+            box_id,
+            markup5ever::QualName::new(None, markup5ever::ns!(), markup5ever::local_name!("style")),
+            "width: 240px; height: 40px; transform: translateX(25px); opacity: 0.75",
+        );
+        doc.resolve(0.3);
+        assert!(
+            doc.layout_epoch > initial_epoch,
+            "width change must trigger relayout"
+        );
+        assert!(
+            (doc.nodes[box_id].final_layout.size.width - 240.0).abs() < 0.5,
+            "expected width 240, got {}",
+            doc.nodes[box_id].final_layout.size.width
+        );
     }
 }

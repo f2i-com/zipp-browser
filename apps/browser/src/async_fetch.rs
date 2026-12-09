@@ -34,7 +34,7 @@ struct PoolQueue {
 }
 
 struct Results {
-    completed: HashMap<u64, Vec<FetchOutcome>>,
+    completed: HashMap<u64, VecDeque<FetchOutcome>>,
     pending: HashMap<u64, usize>,
 }
 
@@ -105,7 +105,7 @@ fn worker_loop() {
                     .completed
                     .entry(job.scope)
                     .or_default()
-                    .push((job.req_id, res));
+                    .push_back((job.req_id, res));
             }
             // If `job.scope` was already dropped via `drop_scope`, discard silently.
         }
@@ -219,13 +219,28 @@ where
     Some(req_id)
 }
 
-/// Drain all completed fetch results for `scope`.
-pub(crate) fn take_completed(scope: u64) -> Vec<FetchOutcome> {
+/// Pop one completed fetch result (FIFO) for `scope`, leaving remaining ready
+/// responses queued so interactive delivery can yield between responses.
+pub(crate) fn take_one_completed(scope: u64) -> Option<FetchOutcome> {
     if scope == 0 {
-        return Vec::new();
+        return None;
     }
     let mut state = RESULTS.0.lock().unwrap_or_else(|e| e.into_inner());
-    state.completed.remove(&scope).unwrap_or_default()
+    let q = state.completed.get_mut(&scope)?;
+    let item = q.pop_front();
+    if q.is_empty() {
+        state.completed.remove(&scope);
+    }
+    item
+}
+
+/// Whether `scope` has any already-completed fetch responses waiting for JS delivery.
+pub(crate) fn has_completed(scope: u64) -> bool {
+    if scope == 0 {
+        return false;
+    }
+    let state = RESULTS.0.lock().unwrap_or_else(|e| e.into_inner());
+    state.completed.get(&scope).is_some_and(|q| !q.is_empty())
 }
 
 /// Whether `scope` still has in-flight background fetches.

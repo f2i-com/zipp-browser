@@ -694,9 +694,15 @@ impl BaseDocument {
         self.navigation_provider = navigation_provider;
     }
 
-    /// Set the document's shell provider.
+    /// Set the document's shell provider (propagating recursively to mounted sub-documents).
     pub fn set_shell_provider(&mut self, shell_provider: Arc<dyn ShellProvider>) {
         self.update_media_shell_providers(&shell_provider);
+        let sub_ids: Vec<usize> = self.sub_document_nodes.iter().copied().collect();
+        for id in sub_ids {
+            if let Some(sub_doc) = self.nodes.get_mut(id).and_then(|n| n.subdoc_mut()) {
+                sub_doc.inner_mut().set_shell_provider(shell_provider.clone());
+            }
+        }
         self.shell_provider = shell_provider;
     }
 
@@ -781,18 +787,28 @@ impl BaseDocument {
     // Label / form helpers
     // -----------------------------------------------------------------------
 
-    /// Find the label's bound input element.
+    /// Find the label's bound labelable control (`<input>`, `<textarea>`, `<select>`, `<button>`).
     ///
-    /// Returns the element referenced by the label's `for` attribute, or the first
-    /// `<input>` nested inside the label.
+    /// Returns the control referenced by the label's `for` attribute, or the first
+    /// labelable descendant nested inside the label.
     pub fn label_bound_input_element(&self, label_node_id: usize) -> Option<&Node> {
-        let label_element = self.nodes[label_node_id].element_data()?;
+        let is_labelable = |el: &ElementData| -> bool {
+            matches!(
+                el.name.local,
+                local_name!("input")
+                    | local_name!("textarea")
+                    | local_name!("select")
+                    | local_name!("button")
+            ) && !(el.name.local == local_name!("input")
+                && el
+                    .attr(local_name!("type"))
+                    .is_some_and(|t| t.eq_ignore_ascii_case("hidden")))
+        };
+        let label_element = self.nodes.get(label_node_id)?.element_data()?;
         if let Some(target_element_dom_id) = label_element.attr(local_name!("for")) {
             if let Some(&id) = self.nodes_to_id.get(target_element_dom_id)
                 && let Some(node) = self.get_node(id)
-                && node
-                    .element_data()
-                    .is_some_and(|el| el.name.local == local_name!("input"))
+                && node.element_data().is_some_and(is_labelable)
             {
                 return Some(node);
             }
@@ -800,7 +816,7 @@ impl BaseDocument {
                 .filter_map(|id| {
                     let node = self.get_node(id)?;
                     let element_data = node.element_data()?;
-                    if element_data.name.local != local_name!("input") {
+                    if !is_labelable(element_data) {
                         return None;
                     }
                     let id = element_data.id.as_ref()?;
@@ -816,7 +832,7 @@ impl BaseDocument {
                 .filter_map(|child_id| {
                     let node = self.get_node(child_id)?;
                     let element_data = node.element_data()?;
-                    if element_data.name.local == local_name!("input") {
+                    if is_labelable(element_data) {
                         Some(node)
                     } else {
                         None
@@ -857,20 +873,23 @@ impl BaseDocument {
             }
         }
         for (i, checked) in to_toggle {
-            let changed = if let Some(is_checked) = self.nodes[i]
-                .data
-                .downcast_element_mut()
-                .and_then(|e| e.checkbox_input_checked_mut())
-            {
-                let old = *is_checked;
-                *is_checked = checked;
-                old != checked
-            } else {
-                false
-            };
-            if changed {
-                self.snapshot_node(i);
+            let will_change = self
+                .nodes
+                .get(i)
+                .and_then(|n| n.data.downcast_element())
+                .and_then(|e| e.checkbox_input_checked())
+                .is_some_and(|old| old != checked);
+            if will_change {
+                self.snapshot_state(i);
+                if let Some(is_checked) = self.nodes[i]
+                    .data
+                    .downcast_element_mut()
+                    .and_then(|e| e.checkbox_input_checked_mut())
+                {
+                    *is_checked = checked;
+                }
                 self.nodes[i].insert_damage(ALL_DAMAGE);
+                self.nodes[i].mark_ancestors_dirty();
             }
         }
     }
@@ -912,19 +931,20 @@ impl BaseDocument {
 
     /// Attach a sub-document (e.g. an iframe's document) to a node.
     pub fn set_sub_document(&mut self, node_id: usize, sub_document: Box<dyn Document>) {
-        self.nodes[node_id]
-            .element_data_mut()
-            .unwrap()
-            .set_sub_document(sub_document);
+        let Some(el) = self.nodes.get_mut(node_id).and_then(|n| n.element_data_mut()) else {
+            return;
+        };
+        el.set_sub_document(sub_document);
+        el.flush_is_focussable();
         self.sub_document_nodes.insert(node_id);
     }
 
     /// Remove a sub-document from a node.
     pub fn remove_sub_document(&mut self, node_id: usize) {
-        self.nodes[node_id]
-            .element_data_mut()
-            .unwrap()
-            .remove_sub_document();
+        if let Some(el) = self.nodes.get_mut(node_id).and_then(|n| n.element_data_mut()) {
+            el.remove_sub_document();
+            el.flush_is_focussable();
+        }
         self.sub_document_nodes.remove(&node_id);
     }
 
@@ -1100,6 +1120,32 @@ impl BaseDocument {
         node
     }
 
+    /// Clear any document-level interaction / selection references pointing to `node_id`.
+    fn clear_removed_node_refs(&mut self, node_id: usize) {
+        self.changed_nodes.remove(&node_id);
+        if self.hover_node_id == Some(node_id) {
+            self.hover_node_id = None;
+            self.hover_node_is_text = false;
+        }
+        if self.focus_node_id == Some(node_id) {
+            self.focus_node_id = None;
+        }
+        if self.active_node_id == Some(node_id) {
+            self.active_node_id = None;
+        }
+        if self.mousedown_node_id == Some(node_id) {
+            self.mousedown_node_id = None;
+        }
+        if self.pointer_lock_node_id == Some(node_id) {
+            self.pointer_lock_node_id = None;
+        }
+        if self.text_selection.anchor.node_or_parent == Some(node_id)
+            || self.text_selection.focus.node_or_parent == Some(node_id)
+        {
+            self.text_selection.clear();
+        }
+    }
+
     /// Remove the anonymous block wrappers among `children` (and any nested
     /// in them) from the slab. Pseudo-elements are anonymous blocks too, but
     /// their owner keeps them across collections, so they stay.
@@ -1122,7 +1168,7 @@ impl BaseDocument {
                 self.free_anonymous_wrappers(nested);
             }
             self.nodes.remove(child_id);
-            self.changed_nodes.remove(&child_id);
+            self.clear_removed_node_refs(child_id);
         }
     }
 
@@ -1172,11 +1218,17 @@ impl BaseDocument {
         new_node_id
     }
 
-    /// Remove and drop a pseudo-element node and its children.
+    /// Remove and drop a pseudo-element node and its children (detaching it from
+    /// any adopted out-of-flow `layout_parent` and freeing nested anonymous wrappers).
     pub(crate) fn remove_and_drop_pe(&mut self, node_id: usize) -> Option<Node> {
         fn remove_pe_ignoring_parent(doc: &mut BaseDocument, node_id: usize) -> Option<Node> {
             let mut node = doc.nodes.try_remove(node_id);
             if let Some(node) = &mut node {
+                let nested = node.layout_children.borrow_mut().take();
+                if let Some(nested) = nested {
+                    doc.free_anonymous_wrappers(nested);
+                }
+                doc.clear_removed_node_refs(node_id);
                 for &child in &node.children {
                     remove_pe_ignoring_parent(doc, child);
                 }
@@ -1186,10 +1238,23 @@ impl BaseDocument {
 
         let node = remove_pe_ignoring_parent(self, node_id);
 
-        // Update child_idx values
-        if let Some(parent_id) = node.as_ref().and_then(|node| node.parent) {
-            let parent = &mut self.nodes[parent_id];
-            parent.children.retain(|id| *id != node_id);
+        if let Some(ref removed) = node {
+            if let Some(parent_id) = removed.parent
+                && let Some(parent) = self.nodes.get_mut(parent_id)
+            {
+                parent.children.retain(|id| *id != node_id);
+            }
+            if let Some(lp) = removed.layout_parent.get()
+                && let Some(layout_parent) = self.nodes.get_mut(lp)
+            {
+                if let Some(ref mut lc) = *layout_parent.layout_children.borrow_mut() {
+                    lc.retain(|id| *id != node_id);
+                }
+                if let Some(ref mut pc) = *layout_parent.paint_children.borrow_mut() {
+                    pc.retain(|id| *id != node_id);
+                }
+                layout_parent.insert_damage(crate::layout::damage::CONSTRUCT_BOX);
+            }
         }
 
         node
@@ -1836,12 +1901,15 @@ impl BaseDocument {
 
     /// Take a snapshot of a node's current state for Stylo invalidation.
     pub fn snapshot_node(&mut self, node_id: usize) {
-        let node = &mut self.nodes[node_id];
+        let Some(node) = self.nodes.get_mut(node_id) else {
+            return;
+        };
         // Unstyled nodes have no prior ComputedValues to diff against; taking a
         // snapshot would enter Stylo's invalidator on a node with `primary == None`.
         if !node.stylo_element_data.get().is_some_and(|d| d.has_styles()) {
             return;
         }
+        let cur_state = style::dom::TElement::state(&&*node);
         let opaque_node_id = TNode::opaque(&&*node);
         node.has_snapshot = true;
         node.snapshot_handled
@@ -1889,7 +1957,7 @@ impl BaseDocument {
             self.snapshots.insert(
                 opaque_node_id,
                 ServoElementSnapshot {
-                    state: Some(node.element_state),
+                    state: Some(cur_state),
                     attrs,
                     changed_attrs,
                     class_changed: true,
@@ -1901,13 +1969,16 @@ impl BaseDocument {
     }
 
     /// Take a zero-allocation state-only snapshot before mutating ElementState
-    /// (`:hover`, `:active`, `:focus`, `:focus-within`), letting Stylo's
+    /// (`:hover`, `:active`, `:focus`, `:focus-within`, `:checked`), letting Stylo's
     /// `StateAndAttrInvalidationProcessor` prune unchanged subtrees.
     pub fn snapshot_state(&mut self, node_id: usize) {
-        let node = &mut self.nodes[node_id];
+        let Some(node) = self.nodes.get_mut(node_id) else {
+            return;
+        };
         if !node.stylo_element_data.get().is_some_and(|d| d.has_styles()) {
             return;
         }
+        let cur_state = style::dom::TElement::state(&&*node);
         let opaque_node_id = TNode::opaque(&&*node);
         node.has_snapshot = true;
         node.snapshot_handled
@@ -1915,13 +1986,13 @@ impl BaseDocument {
 
         if let Some(existing) = self.snapshots.get_mut(&opaque_node_id) {
             if existing.state.is_none() {
-                existing.state = Some(node.element_state);
+                existing.state = Some(cur_state);
             }
         } else {
             self.snapshots.insert(
                 opaque_node_id,
                 ServoElementSnapshot {
-                    state: Some(node.element_state),
+                    state: Some(cur_state),
                     attrs: None,
                     changed_attrs: Vec::new(),
                     class_changed: false,
@@ -1934,14 +2005,24 @@ impl BaseDocument {
 
     /// Take a state-only snapshot of a node then apply a state mutation callback.
     pub fn snapshot_state_and(&mut self, node_id: usize, cb: impl FnOnce(&mut Node)) {
+        if !self.nodes.contains(node_id) {
+            return;
+        }
         self.snapshot_state(node_id);
-        cb(&mut self.nodes[node_id]);
+        if let Some(node) = self.nodes.get_mut(node_id) {
+            cb(node);
+        }
     }
 
     /// Take a snapshot of a node then apply a mutation callback.
     pub fn snapshot_node_and(&mut self, node_id: usize, cb: impl FnOnce(&mut Node)) {
+        if !self.nodes.contains(node_id) {
+            return;
+        }
         self.snapshot_node(node_id);
-        cb(&mut self.nodes[node_id]);
+        if let Some(node) = self.nodes.get_mut(node_id) {
+            cb(node);
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1950,6 +2031,7 @@ impl BaseDocument {
 
     /// Hit-test the document at the given (x, y) coordinates (relative to the page).
     pub fn hit(&self, x: f32, y: f32) -> Option<HitResult> {
+        #[cfg_attr(not(feature = "tracing"), allow(clippy::question_mark))]
         if TDocument::as_node(&&self.nodes[0])
             .first_element_child()
             .is_none()
@@ -1985,8 +2067,21 @@ impl BaseDocument {
     }
 
     fn is_sequentially_focusable(&self, id: usize) -> bool {
-        let node = &self.nodes[id];
-        if !node.is_focussable() || crate::form::is_effectively_disabled(self, id) {
+        let Some(node) = self.nodes.get(id) else {
+            return false;
+        };
+        if !node.flags.is_in_document()
+            || node.flags.is_in_template()
+            || !node.is_focussable()
+            || crate::form::is_effectively_disabled(self, id)
+        {
+            return false;
+        }
+        let visible = node.primary_styles().is_some_and(|s| {
+            !s.clone_display().is_none()
+                && s.clone_visibility() == style::computed_values::visibility::T::Visible
+        });
+        if !visible {
             return false;
         }
         // Elements with an explicit negative `tabindex` (e.g. `tabindex="-1"`)
@@ -2070,6 +2165,9 @@ impl BaseDocument {
     }
 
     pub fn set_focus_to(&mut self, focus_node_id: usize) -> bool {
+        if !self.nodes.contains(focus_node_id) {
+            return false;
+        }
         if Some(focus_node_id) == self.focus_node_id {
             return false;
         }

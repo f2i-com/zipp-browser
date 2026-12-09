@@ -401,35 +401,6 @@ impl BaseDocument {
         content_box_inset.right += scrollbar_gutter.x;
         content_box_inset.bottom += scrollbar_gutter.y;
 
-        let has_styles_preventing_being_collapsed_through = !style.is_block()
-            || style.overflow().x.is_scroll_container()
-            || style.overflow().y.is_scroll_container()
-            || style.position() == Position::Absolute
-            || padding.top > 0.0
-            || padding.bottom > 0.0
-            || border.top > 0.0
-            || border.bottom > 0.0;
-        // || matches!(node_size.height, Some(h) if h > 0.0)
-        // || matches!(node_min_size.height, Some(h) if h > 0.0)
-        // || !inline_layout.text.is_empty();
-        // || !inline_layout.layout.inline_boxes().is_empty();
-
-        // Short circuit if inline context contains no text or inline boxes
-        if !has_styles_preventing_being_collapsed_through
-            && inline_layout.text.is_empty()
-            && inline_layout.layout.inline_boxes().is_empty()
-        {
-            // Put layout back
-            self.nodes[node_id]
-                .data
-                .downcast_element_mut()
-                .unwrap()
-                .inline_layout_data = Some(inline_layout);
-            return LayoutOutput::from_outer_size(
-                Size::ZERO.maybe_max(container_pb.sum_axes().map(Some)),
-            );
-        }
-
         // Resolve node's preferred/min/max sizes (width/heights) against the available space (percentages resolve to pixel values)
         // For ContentSize mode, we pretend that the node has no size styles as these should be ignored.
         let (node_size, node_min_size, node_max_size, aspect_ratio) = match sizing_mode {
@@ -461,6 +432,50 @@ impl BaseDocument {
                 (node_size, style_min_size, style_max_size, aspect_ratio)
             }
         };
+
+        let has_adopted_oof = !measuring
+            && self.nodes[node_id]
+                .layout_children
+                .borrow()
+                .as_ref()
+                .is_some_and(|children| {
+                    children
+                        .iter()
+                        .any(|&cid| self.nodes[cid].style.position == Position::Absolute)
+                });
+
+        let has_styles_preventing_being_collapsed_through = !style.is_block()
+            || style.overflow().x.is_scroll_container()
+            || style.overflow().y.is_scroll_container()
+            || style.position() == Position::Absolute
+            || padding.top > 0.0
+            || padding.bottom > 0.0
+            || border.top > 0.0
+            || border.bottom > 0.0
+            || matches!(known_dimensions.width, Some(w) if w > 0.0)
+            || matches!(known_dimensions.height, Some(h) if h > 0.0)
+            || matches!(node_size.width, Some(w) if w > 0.0)
+            || matches!(node_size.height, Some(h) if h > 0.0)
+            || matches!(node_min_size.width, Some(w) if w > 0.0)
+            || matches!(node_min_size.height, Some(h) if h > 0.0)
+            || aspect_ratio.is_some()
+            || has_adopted_oof;
+
+        // Short circuit if inline context contains no text, inline boxes, explicit sizing, or adopted OOF children
+        if !has_styles_preventing_being_collapsed_through
+            && inline_layout.text.is_empty()
+            && inline_layout.layout.inline_boxes().is_empty()
+        {
+            // Put layout back
+            self.nodes[node_id]
+                .data
+                .downcast_element_mut()
+                .unwrap()
+                .inline_layout_data = Some(inline_layout);
+            return LayoutOutput::from_outer_size(
+                Size::ZERO.maybe_max(container_pb.sum_axes().map(Some)),
+            );
+        }
 
         // Compute available space
         let available_space = Size {
@@ -950,6 +965,26 @@ impl BaseDocument {
             }
         };
 
+        // Compute final border-box & padding-box dimensions of the inline root so directly-nested
+        // `position: absolute` inline boxes resolve insets against the padding box and offset from border edge.
+        let container_border = border;
+        let pre_ar_height = if inputs.known_dimensions.height.is_none() && node_size.height.is_none() {
+            aspect_ratio
+                .map(|ratio| (clamped_size.width / ratio).maybe_clamp(node_min_size.height, node_max_size.height))
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        let container_outer_size = Size {
+            width: clamped_size.width,
+            height: f32_max(clamped_size.height, pre_ar_height),
+        }
+        .maybe_max(container_pb.sum_axes().map(Some));
+        let container_padding_box = Size {
+            width: (container_outer_size.width - container_border.left - container_border.right).max(0.0),
+            height: (container_outer_size.height - container_border.top - container_border.bottom).max(0.0),
+        };
+
         // Store sizes and positions of inline boxes (a real layout only, for the
         // same reason the lines are kept: a measurement must not move them).
         let mut laid_out_abs_ids: Vec<usize> = Vec::new();
@@ -977,27 +1012,28 @@ impl BaseDocument {
                         .margin
                         .resolve_or_zero(child_inputs.parent_size, resolve_calc_value);
 
-                    // Resolve inset
+                    // Resolve inset against the containing block's padding box per CSS 2.1 §10.1.
+                    let cb = container_padding_box;
                     let left = node
                         .style
                         .inset
                         .left
-                        .maybe_resolve(final_size.width, resolve_calc_value);
+                        .maybe_resolve(cb.width, resolve_calc_value);
                     let right = node
                         .style
                         .inset
                         .right
-                        .maybe_resolve(final_size.width, resolve_calc_value);
+                        .maybe_resolve(cb.width, resolve_calc_value);
                     let top = node
                         .style
                         .inset
                         .top
-                        .maybe_resolve(final_size.height, resolve_calc_value);
+                        .maybe_resolve(cb.height, resolve_calc_value);
                     let bottom = node
                         .style
                         .inset
                         .bottom
-                        .maybe_resolve(final_size.height, resolve_calc_value);
+                        .maybe_resolve(cb.height, resolve_calc_value);
 
                     #[cfg(feature = "floats")]
                     let is_floated = node.style.float != Float::None;
@@ -1009,9 +1045,9 @@ impl BaseDocument {
                         let raw_margin = self.nodes[ibox_id]
                             .style
                             .margin
-                            .map(|m| m.resolve_to_option(final_size.width, resolve_calc_value));
+                            .map(|m| m.resolve_to_option(cb.width, resolve_calc_value));
                         let output =
-                            self.layout_inline_absolute_child(ibox_id, final_size);
+                            self.layout_inline_absolute_child(ibox_id, cb);
 
                         let layout = &mut self.nodes[ibox_id].unrounded_layout;
                         layout.size = output.size;
@@ -1021,7 +1057,7 @@ impl BaseDocument {
                             (Some(l), Some(r)) => {
                                 let auto_cnt = raw_margin.left.is_none() as u8 + raw_margin.right.is_none() as u8;
                                 let non_auto = raw_margin.left.unwrap_or(0.0) + raw_margin.right.unwrap_or(0.0);
-                                let free_x = final_size.width - l - r - output.size.width - non_auto;
+                                let free_x = cb.width - l - r - output.size.width - non_auto;
                                 let auto_m = if auto_cnt == 2 && free_x <= 0.0 {
                                     0.0
                                 } else if auto_cnt > 0 {
@@ -1037,7 +1073,7 @@ impl BaseDocument {
                             (Some(t), Some(b)) => {
                                 let auto_cnt = raw_margin.top.is_none() as u8 + raw_margin.bottom.is_none() as u8;
                                 let non_auto = raw_margin.top.unwrap_or(0.0) + raw_margin.bottom.unwrap_or(0.0);
-                                let free_y = final_size.height - t - b - output.size.height - non_auto;
+                                let free_y = cb.height - t - b - output.size.height - non_auto;
                                 let auto_m = if auto_cnt == 2 && free_y <= 0.0 {
                                     0.0
                                 } else if auto_cnt > 0 {
@@ -1051,18 +1087,18 @@ impl BaseDocument {
                         };
 
                         layout.location.x = left
-                            .map(|left| left + resolved_ml)
+                            .map(|left| container_border.left + left + resolved_ml)
                             .or_else(|| {
                                 right.map(|right| {
-                                    final_size.width - right - output.size.width - resolved_mr
+                                    container_border.left + cb.width - right - output.size.width - resolved_mr
                                 })
                             })
                             .unwrap_or((ibox.x / scale) + margin.left + container_pb.left);
                         layout.location.y = top
-                            .map(|top| top + resolved_mt)
+                            .map(|top| container_border.top + top + resolved_mt)
                             .or_else(|| {
                                 bottom.map(|bottom| {
-                                    final_size.height - bottom - output.size.height - resolved_mb
+                                    container_border.top + cb.height - bottom - output.size.height - resolved_mb
                                 })
                             })
                             .unwrap_or((ibox.y / scale) + margin.top + container_pb.top);

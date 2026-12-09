@@ -476,7 +476,7 @@ mod wasapi_out {
 
     fn run_thread(ready: mpsc::SyncSender<Result<Arc<Output>, String>>) {
         let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
-        match init_wasapi() {
+        let fallback_out = match init_wasapi() {
             Ok((client, render, buffer_frames, rate, channels, is_float, bits_per_sample)) => {
                 let out = Arc::new(Output {
                     rate,
@@ -486,13 +486,19 @@ mod wasapi_out {
                 let _ = ready.send(Ok(out.clone()));
                 play_loop(&client, &render, buffer_frames, channels, is_float, bits_per_sample, &out);
                 let _ = unsafe { client.Stop() };
+                // Drop COM interfaces (`client`, `render`) before `CoUninitialize`, then keep silent clock.
+                Some(out)
             }
             Err(e) => {
                 let _ = ready.send(Err(e));
+                None
             }
-        }
+        };
         if com_ok {
             unsafe { CoUninitialize() };
+        }
+        if let Some(out) = fallback_out {
+            super::silent(&out);
         }
     }
 
@@ -552,7 +558,7 @@ mod wasapi_out {
                 Ok(p) => p,
                 Err(e) => {
                     crate::blog!("[AUDIO] WASAPI GetCurrentPadding failed ({e}): keeping time silently");
-                    return super::silent(out);
+                    return;
                 }
             };
             // Compute played frames BEFORE adding `avail` to `written`: `padding` is
@@ -649,13 +655,13 @@ mod wasapi_out {
                         drop(queue);
                         if let Err(e) = unsafe { render.ReleaseBuffer(avail, 0) } {
                             crate::blog!("[AUDIO] WASAPI ReleaseBuffer failed ({e}): keeping time silently");
-                            return super::silent(out);
+                            return;
                         }
                         written += avail as u64;
                     }
                     Err(e) => {
                         crate::blog!("[AUDIO] WASAPI GetBuffer failed ({e}): keeping time silently");
-                        return super::silent(out);
+                        return;
                     }
                 }
             }
@@ -701,6 +707,7 @@ fn decode(bytes: Vec<u8>) -> Result<Decoded, String> {
         }
     };
     let mut channels: Vec<Vec<f32>> = Vec::new();
+    let mut total_samples: usize = 0;
     loop {
         let packet = match format.next_packet() {
             Ok(packet) => packet,
@@ -719,11 +726,19 @@ fn decode(bytes: Vec<u8>) -> Result<Decoded, String> {
         let spec = *decoded.spec();
         rate = spec.rate;
         let count = spec.channels.count();
+        if count == 0 {
+            continue;
+        }
         if channels.len() < count {
             channels.resize(count, Vec::new());
         }
         let mut samples = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
         samples.copy_interleaved_ref(decoded);
+        let incoming = samples.samples().len();
+        total_samples = total_samples.saturating_add(incoming);
+        if total_samples > MAX_DECODED_TOTAL_SAMPLES {
+            return Err("QuotaExceededError: decoded audio exceeds buffer limit".into());
+        }
         for frame in samples.samples().chunks_exact(count) {
             for (channel, &sample) in channels.iter_mut().zip(frame) {
                 channel.push(sample);

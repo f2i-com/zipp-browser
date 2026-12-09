@@ -127,12 +127,16 @@ impl Node {
 }
 
 impl BaseDocument {
-    /// Collect the nodes into a chain by traversing upwards
+    /// Collect the nodes into a chain by traversing upwards (returns empty if `node_id` was freed).
     pub fn node_chain(&self, node_id: usize) -> Vec<usize> {
+        if !self.nodes.contains(node_id) {
+            return Vec::new();
+        }
         let mut chain = Vec::with_capacity(16);
         chain.push(node_id);
         chain.extend(
-            AncestorTraverser::new(self, node_id).filter(|id| self.nodes[*id].is_element()),
+            AncestorTraverser::new(self, node_id)
+                .filter(|id| self.nodes.get(*id).is_some_and(|n| n.is_element())),
         );
         chain
     }
@@ -466,7 +470,9 @@ impl BaseDocument {
     /// For anonymous blocks: returns (parent_id, Some(node_id))
     /// For regular nodes: returns (node_id, None)
     fn resolve_for_traversal(&self, node_id: usize) -> (usize, Option<usize>) {
-        let node = &self.nodes[node_id];
+        let Some(node) = self.nodes.get(node_id) else {
+            return (node_id, None);
+        };
         if node.is_anonymous() {
             (node.parent.unwrap_or(node_id), Some(node_id))
         } else {
@@ -477,7 +483,9 @@ impl BaseDocument {
     /// Collect anonymous block siblings between start and end (inclusive)
     /// Also recursively collects inline roots from any block children in between
     fn collect_anonymous_siblings(&self, parent_id: usize, start: usize, end: usize) -> Vec<usize> {
-        let parent = &self.nodes[parent_id];
+        let Some(parent) = self.nodes.get(parent_id) else {
+            return Vec::new();
+        };
         let layout_children = parent.layout_children.borrow();
         let Some(children) = layout_children.as_ref() else {
             return Vec::new();

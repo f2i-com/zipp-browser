@@ -7,8 +7,10 @@ use crate::net::{ImageHandler, ResourceHandler, StylesheetHandler};
 use crate::node::{CanvasData, NodeFlags, SpecialElementData};
 use crate::util::ImageType;
 use crate::{
-    Attribute, BaseDocument, Document, ElementData, Node, NodeData, QualName, local_name, qual_name,
+    Attribute, BaseDocument, Document, ElementData, Node, NodeData, QualName, local_name,
 };
+#[cfg(feature = "file_input")]
+use crate::qual_name;
 use crate::traits_src::net::Request;
 use crate::traits_src::shell::Viewport;
 use style::Atom;
@@ -123,6 +125,7 @@ impl DocumentMutator<'_> {
     pub fn rename_element_local(&mut self, node_id: usize, local: markup5ever::LocalName) {
         if let Some(el) = self.doc.nodes.get_mut(node_id).and_then(|n| n.element_data_mut()) {
             el.name.local = local;
+            el.flush_is_focussable();
         }
     }
 
@@ -262,13 +265,22 @@ impl DocumentMutator<'_> {
     }
 
     pub fn append_text_to_node(&mut self, node_id: usize, text: &str) -> Result<(), AppendTextErr> {
-        let node = &mut self.doc.nodes[node_id];
-        node.insert_damage(ALL_DAMAGE);
-        node.mark_ancestors_dirty();
+        let Some(node) = self.doc.nodes.get_mut(node_id) else {
+            return Err(AppendTextErr::NotTextNode);
+        };
         let parent_id = node.parent;
         match node.text_data_mut() {
             Some(data) => {
                 data.content += text;
+                node.insert_damage(ALL_DAMAGE);
+                node.mark_ancestors_dirty();
+                if let Some(pid) = parent_id {
+                    if let Some(parent) = self.doc.nodes.get_mut(pid) {
+                        parent.insert_damage(ALL_DAMAGE);
+                        parent.mark_ancestors_dirty();
+                    }
+                    self.maybe_record_node(pid);
+                }
                 let in_non_rendered = parent_id
                     .and_then(|pid| self.doc.nodes.get(pid))
                     .and_then(|p| p.element_data())
@@ -307,25 +319,67 @@ impl DocumentMutator<'_> {
     }
 
     pub fn set_attribute(&mut self, node_id: usize, name: QualName, value: &str) {
-        self.doc.snapshot_node(node_id);
+        let is_style_attr = name.local == local_name!("style");
+        let is_class_or_id = name.local == local_name!("class") || name.local == local_name!("id");
+        let is_flid = name.local.as_ref() == "data-flid";
 
-        let node = &mut self.doc.nodes[node_id];
-        if let Some(mut data) = node.stylo_element_data.get_mut() {
-            data.hint |= RestyleHint::restyle_subtree();
-            data.damage.insert(ALL_DAMAGE);
+        // Fast no-op exit when setting pure metadata / selector attributes to
+        // their existing value (frameworks frequently re-apply identical classes
+        // or aria/data attributes on re-renders). Never skip `style`, `value`,
+        // `src`, `srcset`, `href`, `checked`, or `selected`.
+        if is_class_or_id
+            || is_flid
+            || name.local.as_ref().starts_with("data-")
+            || name.local.as_ref().starts_with("aria-")
+            || matches!(
+                name.local,
+                local_name!("role") | local_name!("title") | local_name!("tabindex") | local_name!("alt")
+            )
+        {
+            if self
+                .doc
+                .nodes
+                .get(node_id)
+                .and_then(|n| n.element_data())
+                .is_some_and(|el| el.attr(name.local.clone()) == Some(value))
+            {
+                return;
+            }
         }
 
-        // Only propagate `restyle_subtree()` to parent (and `:has()` ancestors)
-        // when they participate in sibling/edge/empty/nth/relative selector invalidation.
-        let parent = node.parent;
-        if let Some(parent_id) = parent {
-            self.invalidate_parent_selectors(parent_id);
+        if !is_flid {
+            self.doc.snapshot_node(node_id);
         }
 
-        // Mark ancestors dirty so the style traversal visits this subtree.
-        // Without this, the traversal may skip nodes with pending RestyleHint/damage
-        // because it uses dirty_descendants flags to determine which subtrees to visit.
-        self.doc.nodes[node_id].mark_ancestors_dirty();
+        // `style` mutations are handled surgically via `mark_style_attr_updated`
+        // (`RESTYLE_STYLE_ATTRIBUTE` + snapshot invalidation for `[style]` rules),
+        // letting Stylo compute exact damage (`REPAINT` / `REBUILD_STACKING_CONTEXT`
+        // / `RELAYOUT` / `ALL_DAMAGE`) and only recascade descendants when
+        // inherited or custom properties actually change.
+        // `class` / `id` mutations still restyle the subtree for descendant rules
+        // without forcing `ALL_DAMAGE`, so color/theme/hover class toggles stay on
+        // the paint-only fast path. `data-flid` is internal bridge bookkeeping.
+        if !is_style_attr && !is_flid {
+            let node = &mut self.doc.nodes[node_id];
+            if let Some(mut data) = node.stylo_element_data.get_mut() {
+                data.hint |= RestyleHint::restyle_subtree();
+                if !is_class_or_id {
+                    data.damage.insert(ALL_DAMAGE);
+                }
+            }
+
+            // Only propagate `restyle_subtree()` to parent (and `:has()` ancestors)
+            // when they participate in sibling/edge/empty/nth/relative selector invalidation.
+            let parent = node.parent;
+            if let Some(parent_id) = parent {
+                self.invalidate_parent_selectors(parent_id);
+            }
+
+            // Mark ancestors dirty so the style traversal visits this subtree.
+            // Without this, the traversal may skip nodes with pending RestyleHint/damage
+            // because it uses dirty_descendants flags to determine which subtrees to visit.
+            self.doc.nodes[node_id].mark_ancestors_dirty();
+        }
 
         let node = &mut self.doc.nodes[node_id];
 
@@ -338,13 +392,21 @@ impl DocumentMutator<'_> {
         } else {
             None
         };
-        let is_flid = name.local.as_ref() == "data-flid";
         let old_flid = if is_flid {
             element.attr(name.local.clone()).and_then(|s| s.parse::<u32>().ok())
         } else {
             None
         };
         element.attrs.set(name.clone(), value);
+        if matches!(
+            name.local,
+            local_name!("disabled")
+                | local_name!("tabindex")
+                | local_name!("href")
+                | local_name!("type")
+        ) {
+            element.flush_is_focussable();
+        }
 
         let tag = &element.name.local;
         let attr = &name.local;
@@ -436,21 +498,31 @@ impl DocumentMutator<'_> {
             return;
         }
 
-        self.doc.snapshot_node(node_id);
+        let is_style_attr = name.local == local_name!("style");
+        let is_class_or_id = name.local == local_name!("class") || name.local == local_name!("id");
+        let is_flid = name.local.as_ref() == "data-flid";
 
-        let node = &mut self.doc.nodes[node_id];
-
-        if let Some(mut data) = node.stylo_element_data.get_mut() {
-            data.hint |= RestyleHint::restyle_subtree();
-            data.damage.insert(ALL_DAMAGE);
+        if !is_flid {
+            self.doc.snapshot_node(node_id);
         }
 
-        // Mark ancestors dirty so the style traversal visits this subtree.
-        // Without this, the traversal may skip nodes with pending RestyleHint/damage.
-        let parent_for_inval = node.parent;
-        node.mark_ancestors_dirty();
-        if let Some(parent_id) = parent_for_inval {
-            self.invalidate_parent_selectors(parent_id);
+        if !is_style_attr && !is_flid {
+            let node = &mut self.doc.nodes[node_id];
+
+            if let Some(mut data) = node.stylo_element_data.get_mut() {
+                data.hint |= RestyleHint::restyle_subtree();
+                if !is_class_or_id {
+                    data.damage.insert(ALL_DAMAGE);
+                }
+            }
+
+            // Mark ancestors dirty so the style traversal visits this subtree.
+            // Without this, the traversal may skip nodes with pending RestyleHint/damage.
+            let parent_for_inval = node.parent;
+            node.mark_ancestors_dirty();
+            if let Some(parent_id) = parent_for_inval {
+                self.invalidate_parent_selectors(parent_id);
+            }
         }
         let node = &mut self.doc.nodes[node_id];
 
@@ -463,6 +535,15 @@ impl DocumentMutator<'_> {
         let Some(removed_val) = removed_attr else {
             return;
         };
+        if matches!(
+            name.local,
+            local_name!("disabled")
+                | local_name!("tabindex")
+                | local_name!("href")
+                | local_name!("type")
+        ) {
+            element.flush_is_focussable();
+        }
 
         if name.local.as_ref() == "data-flid" && is_in_doc {
             if let Ok(flid) = removed_val.value.parse::<u32>()
@@ -757,7 +838,8 @@ impl DocumentMutator<'_> {
             new_parent.mark_ancestors_dirty();
         }
 
-        insert_children_fn(new_parent, child_ids);
+        let valid_ids: Vec<usize> = moved.iter().map(|&(id, _)| id).collect();
+        insert_children_fn(new_parent, &valid_ids);
         if new_parent_is_in_doc && !new_parent_is_template {
             self.invalidate_parent_selectors(parent_id);
         }
@@ -1463,11 +1545,11 @@ impl<'doc> DocumentMutator<'doc> {
                         qual_name!("button", html),
                         vec![
                             Attribute {
-                                name: qual_name!("type", html),
+                                name: QualName::new(None, markup5ever::ns!(), local_name!("type")),
                                 value: "button".to_string(),
                             },
                             Attribute {
-                                name: qual_name!("tabindex", html),
+                                name: QualName::new(None, markup5ever::ns!(), local_name!("tabindex")),
                                 value: "-1".to_string(),
                             },
                         ],
@@ -1494,7 +1576,10 @@ fn set_input_checked_state(element: &mut ElementData, value: String) {
         SpecialElementData::CheckboxInput(ref mut checked_mut) => *checked_mut = checked,
         SpecialElementData::None => {
             if checked {
-                element.attrs.set(qual_name!("checked", html), "checked");
+                element.attrs.set(
+                    QualName::new(None, markup5ever::ns!(), local_name!("checked")),
+                    "checked",
+                );
             }
         }
         _ => {}

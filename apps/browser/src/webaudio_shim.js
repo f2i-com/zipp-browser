@@ -122,7 +122,7 @@
     this.channelCountMode = "max";
     this.channelInterpretation = "speakers";
     this._frame = -1;
-    this._out = null;
+    this._out = SILENT;
   }
   AudioNode.prototype.connect = function (dest) {
     var into = dest instanceof AudioParam ? dest._inputs : dest._inputs;
@@ -165,9 +165,9 @@
     if (!this._inputs.length && !this._source && !this._tail) return SILENT;
     if (this._frame !== frame) {
       this._frame = frame;
-      this._out = this._process(frame, frame / this.context.sampleRate);
+      this._out = this._process(frame, frame / this.context.sampleRate) || SILENT;
     }
-    return this._out;
+    return this._out || SILENT;
   };
   AudioNode.prototype._mix = function (frame) {
     var out = silence();
@@ -323,27 +323,38 @@
   inherit(AudioBufferSourceNode, AudioScheduledSourceNode);
   AudioBufferSourceNode.prototype.start = function (when, offset, duration) {
     AudioScheduledSourceNode.prototype.start.call(this, when);
-    if (this.buffer) this._pos = (offset || 0) * this.buffer.sampleRate;
-    if (duration !== undefined) this._until = this._start + duration;
+    var off = Number(offset || 0);
+    if (!isFinite(off) || off < 0) off = 0;
+    if (this.buffer) this._pos = off * this.buffer.sampleRate;
+    if (duration !== undefined) {
+      var dur = Number(duration);
+      if (isFinite(dur)) this._until = this._start + Math.max(0, dur);
+    }
   };
   AudioBufferSourceNode.prototype._process = function (frame, t) {
     var out = silence(), buffer = this.buffer;
     if (t >= this._until) this._stop = Math.min(this._stop, this._until);
     var span = this._span(frame);
-    if (!buffer || span[0] >= span[1]) return out;
+    if (!buffer || buffer.length <= 0 || span[0] >= span[1]) return out;
     var rate = this.playbackRate._block(t, frame) * Math.pow(2, this.detune._block(t, frame) / 1200);
+    if (!isFinite(rate) || rate <= 0) return out;
     var step = (buffer.sampleRate / this.context.sampleRate) * rate;
+    if (!isFinite(step) || step <= 0) return out;
     var left = buffer._channels[0], right = buffer._channels[Math.min(1, buffer.numberOfChannels - 1)];
-    var n = buffer.length, loopStart = this.loopStart * buffer.sampleRate;
-    var loopEnd = this.loopEnd > 0 ? Math.min(n, this.loopEnd * buffer.sampleRate) : n;
-    var pos = this._pos;
+    var n = buffer.length;
+    var rawStart = Number(this.loopStart || 0) * buffer.sampleRate;
+    var loopStart = isFinite(rawStart) ? Math.max(0, Math.min(n - 1, rawStart)) : 0;
+    var rawEnd = Number(this.loopEnd || 0) * buffer.sampleRate;
+    var loopEnd = (isFinite(rawEnd) && rawEnd > loopStart) ? Math.min(n, rawEnd) : n;
+    var loopLen = Math.max(loopEnd - loopStart, 1);
+    var pos = isFinite(this._pos) ? Math.max(0, this._pos) : 0;
     for (var j = span[0]; j < span[1]; j++) {
-      if (this.loop && pos >= loopEnd) pos = loopStart + ((pos - loopStart) % Math.max(loopEnd - loopStart, 1));
+      if (this.loop && pos >= loopEnd) pos = loopStart + ((pos - loopStart) % loopLen);
       if (pos >= n) {
         this._end();
         break;
       }
-      var i = Math.floor(pos), f = pos - i, k = Math.min(i + 1, n - 1);
+      var i = Math.max(0, Math.min(n - 1, Math.floor(pos))), f = pos - i, k = Math.min(i + 1, n - 1);
       out[0][j] = left[i] + (left[k] - left[i]) * f;
       out[1][j] = right[i] + (right[k] - right[i]) * f;
       pos += step;
@@ -764,7 +775,27 @@
   Object.defineProperty(proto, "src", {
     configurable: true,
     get: function () { return this.getAttribute("src") || ""; },
-    set: function (v) { this.setAttribute("src", String(v)); },
+    set: function (v) {
+      var next = String(v);
+      var prev = this.getAttribute("src") || "";
+      this.setAttribute("src", next);
+      if (next !== prev) {
+        var m = media(this);
+        if (m.source) {
+          var old = m.source;
+          m.source = null;
+          try { old.stop(); } catch (e) {}
+          try { old.disconnect(); } catch (e) {}
+        }
+        m.want = false;
+        m.starting = null;
+        m.loading = null;
+        m.buffer = null;
+        m.offset = 0;
+        m.ended = false;
+        m.src = null;
+      }
+    },
   });
   proto.play = function () {
     var el = this, m = media(this);

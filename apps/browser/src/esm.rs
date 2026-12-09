@@ -395,6 +395,14 @@ fn rewrite_module(
     let allocator = Allocator::default();
     let ret = Parser::new(&allocator, source, SourceType::mjs()).parse();
     if !ret.errors.is_empty() {
+        if serde_json::from_str::<serde_json::Value>(source).is_ok() {
+            return Ok(Rewritten {
+                body: format!("const __zippDefault=JSON.parse({});", js_string(source)),
+                deps: Vec::new(),
+                export_calls: vec!["__exp(\"default\",()=>__zippDefault);".to_string()],
+                top_level_await: false,
+            });
+        }
         return Err(format!("{}", ret.errors[0]));
     }
     let program = &ret.program;
@@ -736,13 +744,24 @@ const MAX_LINKED_MODULES: usize = 512;
 
 /// Fetch and link the whole graph reachable from `entries` (including literal
 /// dynamic `import(...)` chunks). Used by Web Workers and tests.
+#[allow(dead_code)]
 pub fn link_graph(
     entries: &[String],
     fetch: &(dyn Fn(&str) -> Result<String, String> + Sync),
     resolve: &(dyn Fn(&str, &str) -> String + Sync),
 ) -> Linked {
     let fetch_pair = |u: &str| fetch(u).map(|s| (s, u.to_string()));
-    link_impl(entries, &[], &HashSet::new(), true, true, true, None, &fetch_pair, resolve)
+    link_impl(entries, &[], &HashSet::new(), &HashSet::new(), true, true, true, None, &fetch_pair, resolve)
+}
+
+/// Redirect-aware counterpart to [`link_graph`], preserving post-redirect final URLs
+/// for relative import resolution and `import.meta.url` (used by module Web Workers).
+pub fn link_graph_with_redirects(
+    entries: &[String],
+    fetch: RedirectFetcher<'_>,
+    resolve: &(dyn Fn(&str, &str) -> String + Sync),
+) -> Linked {
+    link_impl(entries, &[], &HashSet::new(), &HashSet::new(), true, true, true, None, fetch, resolve)
 }
 
 /// Fetch and link only static dependencies reachable from `entries`, deferring
@@ -755,7 +774,7 @@ pub fn link_graph_lazy(
     resolve: &(dyn Fn(&str, &str) -> String + Sync),
 ) -> Linked {
     let fetch_pair = |u: &str| fetch(u).map(|s| (s, u.to_string()));
-    link_impl(entries, &[], &HashSet::new(), true, false, true, Some(import_map_fp), &fetch_pair, resolve)
+    link_impl(entries, &[], &HashSet::new(), &HashSet::new(), true, false, true, Some(import_map_fp), &fetch_pair, resolve)
 }
 
 type FetchPairResult = Result<(String, String), String>;
@@ -775,7 +794,18 @@ pub fn link_graph_lazy_with_preloads(
     fetch: RedirectFetcher<'_>,
     resolve: &(dyn Fn(&str, &str) -> String + Sync),
 ) -> Linked {
-    link_impl(entries, modulepreloads, &HashSet::new(), true, false, false, Some(import_map_fp), fetch, resolve)
+    link_impl(
+        entries,
+        modulepreloads,
+        &HashSet::new(),
+        &HashSet::new(),
+        true,
+        false,
+        false,
+        Some(import_map_fp),
+        fetch,
+        resolve,
+    )
 }
 
 /// [`link_graph`], leaving out the modules in `linked` (the page has them),
@@ -789,7 +819,7 @@ pub fn link_more(
     resolve: &(dyn Fn(&str, &str) -> String + Sync),
 ) -> Linked {
     let fetch_pair = |u: &str| fetch(u).map(|s| (s, u.to_string()));
-    link_impl(entries, &[], linked, run, true, true, None, &fetch_pair, resolve)
+    link_impl(entries, &[], linked, &HashSet::new(), run, true, true, None, &fetch_pair, resolve)
 }
 
 /// Lazy counterpart to [`link_more`]: links only static dependencies of
@@ -805,19 +835,21 @@ pub fn link_more_lazy(
     resolve: &(dyn Fn(&str, &str) -> String + Sync),
 ) -> Linked {
     let fetch_pair = |u: &str| fetch(u).map(|s| (s, u.to_string()));
-    link_impl(entries, &[], linked, run, false, true, Some(import_map_fp), &fetch_pair, resolve)
+    link_impl(entries, &[], linked, &HashSet::new(), run, false, true, Some(import_map_fp), &fetch_pair, resolve)
 }
 
-/// Redirect-aware counterpart to [`link_more_lazy`].
+/// Redirect-aware counterpart to [`link_more_lazy`], also propagating already-linked
+/// async/TLA module URLs (`known_async`) into newly linked dependents.
 pub fn link_more_lazy_with_redirects(
     entries: &[String],
     linked: &HashSet<String>,
+    known_async: &HashSet<String>,
     run: bool,
     import_map_fp: u64,
     fetch: RedirectFetcher<'_>,
     resolve: &(dyn Fn(&str, &str) -> String + Sync),
 ) -> Linked {
-    link_impl(entries, &[], linked, run, false, true, Some(import_map_fp), fetch, resolve)
+    link_impl(entries, &[], linked, known_async, run, false, true, Some(import_map_fp), fetch, resolve)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -825,6 +857,7 @@ fn link_impl(
     entries: &[String],
     modulepreloads: &[String],
     linked: &HashSet<String>,
+    known_async: &HashSet<String>,
     run: bool,
     eager_dynamic: bool,
     build_combined: bool,
@@ -1064,10 +1097,15 @@ fn link_impl(
         .iter()
         .map(|(from, to)| (from.as_str(), to.as_str()))
         .collect();
-    let mut async_set: HashSet<String> = modules
+    let mut async_set: HashSet<String> = known_async
         .iter()
-        .filter(|(_, rw)| rw.top_level_await)
-        .map(|(u, _)| u.clone())
+        .cloned()
+        .chain(
+            modules
+                .iter()
+                .filter(|(_, rw)| rw.top_level_await)
+                .map(|(u, _)| u.clone()),
+        )
         .collect();
     if !async_set.is_empty() {
         let mut changed = true;
@@ -1130,7 +1168,11 @@ fn link_impl(
             def.push('\n');
         }
         def.push_str(&body);
-        def.push_str("\n});\n");
+        if is_async {
+            def.push_str("\n}, true);\n");
+        } else {
+            def.push_str("\n});\n");
+        }
         module_defs.push((url.clone(), def));
     }
 
@@ -1175,12 +1217,29 @@ pub const MODULE_RUNTIME_JS: &str = r#"
 // exports are defined as getters at the top of it, so an import cycle sees the
 // binding rather than an empty object — the same shape real ESM has.
 var __zippModuleDefs = {};
+var __zippModuleAsync = {};
 var __zippModuleNs = {};
 var __zippModulePromises = {};
 var __zippModuleErrors = {};
 var __zippModuleAliases = {};
-function __zippDefine(url, fn) { __zippModuleDefs[url] = fn; }
-function __zippAlias(from, to) { __zippModuleAliases[from] = to; }
+function __zippDefine(url, fn, isAsync) {
+    __zippModuleDefs[url] = fn;
+    if (isAsync) __zippModuleAsync[url] = 1;
+}
+function __zippAlias(from, to) {
+    __zippModuleAliases[from] = to;
+    if (Object.prototype.hasOwnProperty.call(__zippModuleAsync, to)) __zippModuleAsync[from] = 1;
+}
+function __zippAsyncModuleUrls() {
+    var out = Object.keys(__zippModuleAsync);
+    for (var alias in __zippModuleAliases) {
+        if (!Object.prototype.hasOwnProperty.call(__zippModuleAsync, alias)) {
+            var canon = __zippCanonicalModuleUrl(alias);
+            if (Object.prototype.hasOwnProperty.call(__zippModuleAsync, canon)) out.push(alias);
+        }
+    }
+    return out;
+}
 function __zippCanonicalModuleUrl(u) {
     var seen = 0;
     while (Object.prototype.hasOwnProperty.call(__zippModuleAliases, u) && seen < 8) {
@@ -1245,7 +1304,14 @@ function __zippImportModule(u) {
     var cu = __zippCanonicalModuleUrl(u);
     if (!Object.prototype.hasOwnProperty.call(__zippModuleDefs, cu)) {
         var src = '';
-        try { src = __zippHostCall('esm_link', u, JSON.stringify(Object.keys(__zippModuleDefs))); } catch (e) {}
+        try {
+            src = __zippHostCall(
+                'esm_link',
+                u,
+                JSON.stringify(Object.keys(__zippModuleDefs)),
+                JSON.stringify(__zippAsyncModuleUrls())
+            );
+        } catch (e) {}
         if (src) {
             try { (0, eval)(src); } catch (e) { env.log('error', 'module ' + u + ' could not be linked: ' + e); }
         }

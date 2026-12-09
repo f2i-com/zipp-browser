@@ -1191,8 +1191,11 @@ fn collect_complex_layout_children(
                 let node_id =
                     doc.create_node(NodeData::AnonymousBlock(ElementData::new(NAME, Vec::new())));
 
-                // Set style data
-                let parent_style = doc.nodes[container_node_id].primary_styles().unwrap();
+                // Set style data (guard against containers whose styles were cleared by `display: none`).
+                let Some(parent_style) = doc.nodes[container_node_id].primary_styles() else {
+                    doc.nodes.remove(node_id);
+                    return;
+                };
                 let read_guard = doc.guard.read();
                 let guards = StylesheetGuards::same(&read_guard);
                 let style = doc.stylist.style_for_anonymous::<&Node>(

@@ -1,3 +1,4 @@
+pub mod actor;
 pub mod backend;
 pub mod bundle;
 mod canvas;
@@ -843,5 +844,73 @@ echo json_encode(['error' => 'not found']);
             scroll_ms,
             scroll_ms / 50.0
         );
+    }
+
+    #[test]
+    fn audit_regression_actor_lifecycle_truncated_html_and_canvas2d_nonfinite() {
+        // 1. Truncated/UTF-8 `</style` and `</script` tags must never panic on byte slicing.
+        let bundle = make_zip(&[
+            (
+                "manifest.json",
+                r#"{"id":"test.audit","name":"Audit","version":"1.0.0","main":"index.html"}"#,
+            ),
+            (
+                "index.html",
+                "<!doctype html><html><head><style>body{color:#fff}</style   >é</head>\
+                 <body><p id=\"ok\">alive</p><script>window.__ok=1;</script\t>é\
+                 <style>p{margin:0}</style",
+            ),
+        ]);
+        let dir = temp_dir("actor_audit");
+        let (handle, info) = crate::actor::create(
+            bundle,
+            dir,
+            200,
+            200,
+            1.0,
+            HostDeviceInfo::default(),
+        )
+        .expect("actor::create should handle malformed closing tags cleanly");
+        assert!(handle > 0);
+        assert!(info.contains("test.audit"));
+
+        // 2. Multi-threaded actor render/tick/destroy lifecycle is safe and idempotent.
+        let mut rgba = vec![0u8; 200 * 200 * 4];
+        assert!(crate::actor::render_rgba(handle, &mut rgba));
+        assert!(crate::actor::tick(handle).is_some());
+        crate::actor::destroy(handle);
+        crate::actor::destroy(handle); // double-destroy must be a harmless no-op
+        assert!(!crate::actor::render_rgba(handle, &mut rgba));
+        assert!(crate::actor::tick(handle).is_none());
+
+        // 3. Canvas2D rejects non-finite / huge 1e40 coordinates without panicking.
+        let mut buf = Vec::new();
+        {
+            let mut zw = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("manifest.json", opts).unwrap();
+            zw.write_all(br#"{"id":"test.c2d","name":"C2D","version":"1.0.0","main":"index.html"}"#).unwrap();
+            zw.start_file("index.html", opts).unwrap();
+            zw.write_all(
+                br#"<!doctype html><html><body><canvas id="c" width="32" height="32"></canvas>
+                <script>
+                  var ctx = document.getElementById('c').getContext('2d');
+                  ctx.setTransform(1e40, 0, 0, 1e40, NaN, Infinity);
+                  ctx.fillRect(0, 0, 1e40, 1e40);
+                  ctx.arcTo(1e40, 1e40, 1e40, 1e40, 1e40);
+                  ctx.ellipse(0, 0, 1e40, 1e40, 0, 0, 1e40);
+                  ctx.isPointInPath(NaN, Infinity);
+                  ctx.setTransform(1, 0, 0, 1, 0, 0);
+                  ctx.fillStyle = '#00ff00';
+                  ctx.fillRect(0, 0, 32, 32);
+                </script></body></html>"#,
+            ).unwrap();
+            zw.finish().unwrap();
+        }
+        let dir2 = temp_dir("c2d_nonfinite");
+        let mut eng = SoftnMobileEngine::load_bundle(&buf, &dir2, 64, 64, 1.0, HostDeviceInfo::default())
+            .expect("canvas2d non-finite inputs must not panic");
+        let mut px = vec![0u8; 64 * 64 * 4];
+        assert!(eng.render_rgba(&mut px));
     }
 }
