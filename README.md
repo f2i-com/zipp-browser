@@ -190,7 +190,7 @@ cargo build --release --bin zipp-browser
 
 ### Syncing with the Latest ZIPP Release
 
-`zipp-browser` pins `zipp-vm` to a published `f2i-com/zipp.org` release tag (currently `v0.0.48`). CI caches compiled `zipp-vm` and dependency artifacts keyed by the ZIPP release tag so browser rebuilds skip recompiling ZIPP when the tag has not changed.
+`zipp-browser` pins `zipp-vm` to a published `f2i-com/zipp.org` release tag (currently `v0.0.49`). CI caches compiled `zipp-vm` and dependency artifacts keyed by the ZIPP release tag so browser rebuilds skip recompiling ZIPP when the tag has not changed.
 
 ```bash
 # Check pinned zipp-vm tag against f2i-com/zipp.org/releases/latest
